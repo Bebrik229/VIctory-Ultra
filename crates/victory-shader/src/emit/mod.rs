@@ -85,6 +85,7 @@
 
 mod bitcode;
 mod container;
+mod hash;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -124,7 +125,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use link::{link_mesh, mesh_fits};
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_export_clamp};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
@@ -777,9 +778,73 @@ thread_local! {
     static TEST_PAIRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`emit`] in every form but the paired one, with the wave size the result requires of the
-/// host; where an approximate form translates the program, the paired form instead if it
-/// does.
+thread_local! {
+    /// Scoped override requesting paired Wave64 first on this thread ([`with_wave_pairs`]).
+    static WAVE_PAIRS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Translations inside `f` on this thread try the paired wave64 form first when `on`.
+pub fn with_wave_pairs<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAVE_PAIRS_HERE.set(self.0);
+        }
+    }
+    let _restore = Restore(WAVE_PAIRS_HERE.replace(on));
+    f()
+}
+
+/// The compute programs that take the paired wave64 form unless `VICTORY_WAVE_PAIRS_ONLY`
+/// names others (`none` or `0`: no program). On hosts of 32-lane waves these programs'
+/// wave-wide sums, first-lane reads and LDS shared within a console wave are exact only in
+/// the paired form:
+/// - the shadow mask, `CS_ShadowRenderTiled*` (18 programs);
+/// - the water's transmission volumetrics, `CS_TransmissionVolumetrics_Tiled`,
+///   `_Tiled_LocalLights`, `_GenerateTiles`, `_Submerged`, plus untiled
+///   `CS_TransmissionVolumetrics` and `_VolumePortalsOnly` (`6871d6e4b3ac9a10`,
+///   `a10179ab7eda0dc3`);
+/// - the atmospheric diffusion and depth scan, `CS_GatherDiffusion`, `CS_ScanMip0..3`, with
+///   `CS_DeferredFallbacksAlpha_SkyProbe` and `CS_TemporalResolve2_Opaque_FrameStatistics`.
+const DEFAULT_WAVE_PAIRS_HASHES: [&str; 31] = [
+    // shadow mask
+    "191ecaed66eea3b1", "1d44a723bdebbf27", "20b78ee12ecdb57d", "240cb516c1af0bc3",
+    "31d703207b51549a", "466ec41d3f9d24c0", "56f3bf2d9388e5a7", "65de113e23fa4fdd",
+    "804b342cb4b9d1e9", "922e1d0ee1e19a85", "ab5455fc6abb804f", "abd7a22106898c66",
+    "b4b0427232707598", "be6ce5d849d51127", "ce79e9eba7ae0348", "d7db57731ada919b",
+    "f133e35efed2a48a", "fa0bd10a35bfef3c",
+    // water
+    "5dc3b25986622949", "6f225b641c5b0708", "926c46bab3b86bd6", "1aa247ed3653b616",
+    "6871d6e4b3ac9a10", "a10179ab7eda0dc3",
+    // diffusion / sky
+    "ce2378e5e8711aad", "b7953a05b189dfc1", "71883e40620a567a",
+    "3c196d81eca7ff15", "acf14a70f37fb012", "f79824724d8e2daf", "f0aa2b1e79275592",
+];
+
+fn paired_by_default(input: &[u8]) -> bool {
+    let hex = hash::hex16(input);
+    DEFAULT_WAVE_PAIRS_HASHES.contains(&hex.as_str())
+}
+
+fn wave_pairs_listed_for(override_list: Option<&std::ffi::OsStr>, input: &[u8]) -> bool {
+    match override_list {
+        Some(list) if list == "none" || list == "0" => false,
+        Some(list) if !list.is_empty() => {
+            let hex = hash::hex16(input);
+            list.to_str()
+                .is_some_and(|s| s.split(',').any(|name| name.trim().eq_ignore_ascii_case(&hex)))
+        }
+        _ => paired_by_default(input),
+    }
+}
+
+fn wave_pairs_listed(input: &[u8]) -> bool {
+    wave_pairs_listed_for(std::env::var_os("VICTORY_WAVE_PAIRS_ONLY").as_deref(), input)
+}
+
+/// [`emit`] in every form but the paired fallback, with the wave size the result requires of
+/// the host; listed wave64 programs take the paired form first, and where an approximate form
+/// translates the program, the paired form is tried before it when `VICTORY_WAVE_PAIRS_FIRST=1`.
 fn emit_forms(
     c: &Container,
     native: &NativeProgram,
@@ -792,6 +857,52 @@ fn emit_forms(
     // soldsawn's `ir::without_pops_wait`, not ported.)
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // A console wave64 compute program whose wave operations are only the
+    // allocation idiom (`idiom::wave_local`) runs exactly as plain 32-lane
+    // host waves, each on its own: no exchange between the two halves
+    // through group memory, no barriers for it. Tried first (`VICTORY_WAVE_NATIVE=0`:
+    // only as a retry, below).
+    let wave32_compute =
+        native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    if wave32_compute
+        && std::env::var_os("VICTORY_WAVE_NATIVE").is_none_or(|v| v != "0")
+        && idiom::wave_local(p, st).is_ok()
+    {
+        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        if let Ok((shader, wave)) = local
+            && wave != Some(64)
+        {
+            if std::env::var_os("VICTORY_WAVE_LOG").is_some() {
+                eprintln!("WAVE-NATIVE local 32-lane waves (allocation idiom)");
+            }
+            return Ok((shader, wave));
+        }
+        lower::take_needs();
+    }
+    // Paired Wave64 for listed programs (water, shadows, sky) after the plain
+    // 32-lane allocation-idiom form above.
+    let listed = WAVE_PAIRS_HERE.get() || wave_pairs_listed(c.input);
+    if listed && wave32_compute && pairs_on() {
+        let tried = paired(c, native, p, io, res);
+        match tried {
+            Ok((shader, Some(32))) => {
+                if std::env::var_os("VICTORY_WAVE_LOG").is_some()
+                    || std::env::var_os("VICTORY_WAVE_WHY").is_some()
+                {
+                    eprintln!("WAVE64-PAIRS-ONLY translated with paired Wave64");
+                }
+                return Ok((shader, Some(32)));
+            }
+            Ok((_, wave)) if std::env::var_os("VICTORY_WAVE_WHY").is_some() => {
+                eprintln!("WAVE64-PAIRS-ONLY unexpected wave {wave:?}; falling back");
+            }
+            Err(e) if std::env::var_os("VICTORY_WAVE_WHY").is_some() => {
+                eprintln!("WAVE64-PAIRS-ONLY refused: {e}; falling back");
+            }
+            _ => {}
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -1057,6 +1168,20 @@ fn emit_forms(
                 }
             }
         }
+        // `VICTORY_WAVE_WIDE_LAST=1`, last of all with `VICTORY_WAVE_WIDE` not set: the
+        // wave-wide branches ([`widen`]) for a program still stuck, which a 32-lane host
+        // would refuse. Programs that translate otherwise never get here and keep their forms.
+        let wide_last = std::env::var_os("VICTORY_WAVE_WIDE_LAST").is_some_and(|v| v == "1");
+        if !wide_on && !driver_loop && wide_last {
+            let bases = [forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why, false);
+                report("wave-wide branches (last resort)", &again);
+                if done(&again) {
+                    return again;
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -1315,6 +1440,28 @@ fn paired(
     lower::with_paired_lanes(|| emit_program(c, native, p, &st, io, res))
 }
 
+/// The title's tiled-lighting SRVs it reads as unsigned integers (light
+/// lists and masks), by container digest: (root slot, table dword, view
+/// kind). Read as floats they turn into denormals, so no lamp reaches a tile.
+pub(crate) fn tiled_lighting_uint_srvs(digest: [u8; 16]) -> &'static [(u8, u32, u32)] {
+    const DIRECTIONAL_EYE: &[(u8, u32, u32)] =
+        &[(0, 32, 10), (0, 968, 2), (0, 1160, 2), (1, 72, 2), (1, 80, 4)];
+    // (`VICTORY_UINT_LIGHTS=0`: all read as floats again, for comparison)
+    if std::env::var_os("VICTORY_UINT_LIGHTS").is_some_and(|v| v == "0") {
+        return &[];
+    }
+    match u128::from_be_bytes(digest) {
+        0x8386ec5b_47a3b2de_49309239_7987b35d => &[(1, 48, 2), (1, 56, 2)],
+        0x46545633_f601b707_19765403_267442c5
+        | 0xa3c6e3b5_a1226f1b_3b08afe2_ac7b6c3d
+        | 0x58795ccc_1d3237cf_683a8a7a_a88391fd => DIRECTIONAL_EYE,
+        0x56d5f614_619f530c_f1cf2b90_43b580e8
+        | 0xbd4ac3d8_98dc88e0_c0d0f252_2fbe6341
+        | 0x50d20881_47c267aa_c6ec8d21_9970b21b => &DIRECTIONAL_EYE[1..],
+        _ => &[],
+    }
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -1387,6 +1534,7 @@ fn emit_program(
         }
         _ => 0,
     };
+    lower::set_uint_srvs(tiled_lighting_uint_srvs(c.digest));
     let l = lower::lower(&lower::Parts {
         native,
         p,
@@ -4216,5 +4364,57 @@ mod barycentric_tests {
             )
             .unwrap();
         assert_eq!(out[0][0], 0x1234_5678, "got {out:x?}");
+    }
+
+    #[test]
+    fn listed_wave_pairs_scope_is_restored() {
+        assert!(!super::WAVE_PAIRS_HERE.get());
+        super::with_wave_pairs(true, || {
+            assert!(super::WAVE_PAIRS_HERE.get());
+            super::with_wave_pairs(false, || assert!(!super::WAVE_PAIRS_HERE.get()));
+            assert!(super::WAVE_PAIRS_HERE.get());
+        });
+        assert!(!super::WAVE_PAIRS_HERE.get());
+    }
+
+    #[test]
+    fn default_wave_pairs_hashes_include_untiled_water_and_honor_override() {
+        use std::ffi::OsStr;
+        assert_eq!(super::DEFAULT_WAVE_PAIRS_HASHES.len(), 31);
+        assert!(super::DEFAULT_WAVE_PAIRS_HASHES.contains(&"6871d6e4b3ac9a10"));
+        assert!(super::DEFAULT_WAVE_PAIRS_HASHES.contains(&"a10179ab7eda0dc3"));
+        assert!(super::DEFAULT_WAVE_PAIRS_HASHES.contains(&"5dc3b25986622949"));
+        assert!(super::DEFAULT_WAVE_PAIRS_HASHES.contains(&"6f225b641c5b0708"));
+
+        let sample = b"synthetic shader container";
+        let hex = super::hash::hex16(sample);
+        assert!(!super::wave_pairs_listed_for(None, sample));
+        assert!(super::wave_pairs_listed_for(Some(OsStr::new(&hex)), sample));
+        assert!(!super::wave_pairs_listed_for(Some(OsStr::new("none")), sample));
+        assert!(!super::wave_pairs_listed_for(Some(OsStr::new("0")), sample));
+    }
+
+    #[test]
+    fn tiled_lighting_uint_srvs_maps_known_digests() {
+        let d0 = 0x8386ec5b_47a3b2de_49309239_7987b35du128.to_be_bytes();
+        assert_eq!(super::tiled_lighting_uint_srvs(d0), &[(1, 48, 2), (1, 56, 2)]);
+        let d1 = 0x46545633_f601b707_19765403_267442c5u128.to_be_bytes();
+        assert_eq!(super::tiled_lighting_uint_srvs(d1).len(), 5);
+        let d2 = 0x56d5f614_619f530c_f1cf2b90_43b580e8u128.to_be_bytes();
+        assert_eq!(super::tiled_lighting_uint_srvs(d2).len(), 4);
+        assert!(super::tiled_lighting_uint_srvs([0; 16]).is_empty());
+    }
+
+    #[test]
+    fn export_clamp_caps_finite_f16_overflow_and_restores_scope() {
+        let [e0, e1] = exp_mrt0(4);
+        let words = [v_add_f32(4, 0, 1), e0, e1, 0xBF81_0000];
+        let plain = pixel(&words, PERSP_CENTER).unwrap();
+        let clamped = super::with_export_clamp(|| pixel(&words, PERSP_CENTER).unwrap());
+        let after = pixel(&words, PERSP_CENTER).unwrap();
+        assert_ne!(plain.dxil, clamped.dxil, "clamped PS must add finite f16 range guard");
+        assert_eq!(plain.dxil, after.dxil, "with_export_clamp scope must restore");
+        validate(&plain);
+        validate(&clamped);
     }
 }

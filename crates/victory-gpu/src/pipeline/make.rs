@@ -40,6 +40,10 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// The host pipeline for the console's rectangles, made the first time
+    /// a rectangle draw asks for it while `made` has no rectangle geometry
+    /// stage ([`ready_rects`]).
+    rects: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -192,7 +196,7 @@ fn required_initialization(shaders: &[Arc<Shader>]) -> bool {
 }
 
 /// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
+/// and `_Tiled_LocalLights` in the title): programs of one 64-lane wave a group, which a
 /// host of 32-lane waves gets in the wave-wide form only (`victory_shader::emit`). In that
 /// form they leave whole tiles of open water dark, around boats, along shores and under
 /// bridges, and take about 15 ms of the card a frame (trustno1-coder/VIctory-NVIDIA, RTX 5070:
@@ -245,6 +249,19 @@ fn left_out(
     }
     if super::skipped_in_list(shaders, skip_hashes).is_some() {
         return Some("skipped by VICTORY_SKIP_PIPELINES");
+    }
+    static NAMED: OnceLock<Vec<String>> = OnceLock::new();
+    let named_skips = NAMED.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_NAMED")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    if named_skips.iter().any(|t| named(shaders, t.as_bytes())) {
+        return Some("skipped by VICTORY_SKIP_NAMED");
     }
     None
 }
@@ -313,6 +330,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            rects: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             reported_pending: AtomicBool::new(false),
@@ -448,6 +466,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             "persistent initialization pipeline resolved before its first dispatch");
     }
     p.made.get()?.as_ref()
+}
+
+/// As [`ready`], for a draw of the console's rectangles: a graphics
+/// pipeline made without the rectangle geometry stage (a precompiled one,
+/// whose layout names triangles) gets a second host pipeline with it, made
+/// on this thread the first time.
+#[allow(dead_code)]
+pub(crate) fn ready_rects(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    let base = ready(p)?;
+    if base.rects || base.compute || base.mesh {
+        return Some(base);
+    }
+    let Some(g) = p.graphics.as_deref() else {
+        return Some(base);
+    };
+    let made = p.rects.get_or_init(|| {
+        let made = HostPipeline::new(&p.shaders, Some(&g.as_rectangles())).filter(|r| r.rects);
+        tracing::info!(shaders = ?p.shaders, made = made.is_some(), "rectangle form of a pipeline");
+        made
+    });
+    Some(made.as_ref().unwrap_or(base))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -951,6 +990,7 @@ mod tests {
                 hair: false,
                 ambient: None,
                 translated: OnceLock::from(None),
+                clamped: OnceLock::new(),
             })
         };
         let skips: std::collections::HashSet<String> =
@@ -1110,6 +1150,7 @@ mod tests {
                 hair: false,
                 ambient: None,
                 translated: OnceLock::from(None),
+                clamped: OnceLock::new(),
             })
         };
         let empty_skips = std::collections::HashSet::new();
