@@ -844,8 +844,40 @@ impl RtvRecord {
     pub(crate) fn desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 4;
-        self.host_desc(TEXTURE_2D)
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        if self.described != 0 {
+            return self.explicit_desc();
+        }
+        let (format, resource) = self.default_shape()?;
+        let slices = u32::from(resource.DepthOrArraySize);
+        let mut view = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        match resource.Dimension {
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D if slices > 1 => {
+                view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+                view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices };
+            }
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D => view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if resource.SampleDesc.Count > 1 && slices > 1 => {
+                view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+                view.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_RTV { FirstArraySlice: 0, ArraySize: slices };
+            }
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if resource.SampleDesc.Count > 1 => view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if slices > 1 => {
+                view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices, PlaneSlice: 0 };
+            }
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D => view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+                view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: 0, FirstWSlice: 0, WSize: slices };
+            }
+            _ => return None,
+        }
+        Some(view)
     }
 
     /// The depth view description in the host's type (the same layout).
@@ -853,28 +885,56 @@ impl RtvRecord {
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
-        const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        if self.described != 0 {
+            return self.explicit_desc();
+        }
+        let (format, resource) = self.default_shape()?;
+        let slices = u32::from(resource.DepthOrArraySize);
+        let mut view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        match resource.Dimension {
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D if slices > 1 => {
+                view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
+                view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices };
+            }
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D => view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if resource.SampleDesc.Count > 1 && slices > 1 => {
+                view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+                view.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_DSV { FirstArraySlice: 0, ArraySize: slices };
+            }
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if resource.SampleDesc.Count > 1 => view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D if slices > 1 => {
+                view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices };
+            }
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D => view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D,
+            _ => return None,
+        }
+        Some(view)
     }
 
-    /// The description words as a host type, the format as the host has it.
-    /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// the title's format, which the host needs spelled out.
+    /// Default view needed only when host texture is typeless. Its typed
+    /// format comes from the title; its shape comes from the live host copy.
+    /// (From AScriver/Vice-Tay 5c2b96c, g6-vt4.)
     #[cfg(windows)]
-    fn host_desc<T>(&self, dimension: u32) -> Option<T> {
+    fn default_shape(&self) -> Option<(u32, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC)> {
+        let format = crate::resource::view_format(self.resource)?;
+        let resource = crate::resource::host_resource(self.resource)?;
+        // SAFETY: the host copy remains live while the guest resource does.
+        let desc = unsafe { resource.GetDesc() };
+        Some((crate::resource::target_format(crate::resource::pc_format(format)), desc))
+    }
+
+    /// Explicit description keeps the title's dimension and subresource
+    /// range; only its format needs host translation.
+    #[cfg(windows)]
+    fn explicit_desc<T>(&self) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
-        let mut words = if self.described != 0 {
-            self.desc
-        } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
-        };
+        let mut words = self.desc;
         // A target or depth view: of a target, in its stand-in format.
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
         // SAFETY: both host view descriptions are 24 bytes in this layout.
@@ -1431,10 +1491,10 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    // Marvisak/VIctory #2449: a null description clears the previous binding.
+    let [lo, hi, size, _] = words(desc).unwrap_or([0; 4]);
+    let address = u64::from(lo) | u64::from(hi) << 32;
+    record(handle, View::Constant(address, size));
 }
 
 /// Device method.
@@ -1845,6 +1905,21 @@ mod tests {
     }
 
     #[test]
+    fn null_cbv_clears_a_stale_view() {
+        let mut slot = [0u64; 4];
+        let handle = slot.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        create_cbv(null, &[0x1000, 1, 256, 0], handle);
+        assert_eq!(view(handle), Some(View::Constant(0x1_0000_1000, 256)));
+        create_cbv(null, null.cast(), handle);
+        assert_eq!(view(handle), Some(View::Constant(0, 0)));
+        create_srv(null, null, std::ptr::null(), handle);
+        assert_eq!(view(handle), Some(View::Shader(0, None)));
+        create_cbv(null, null.cast(), handle);
+        assert_eq!(view(handle), Some(View::Constant(0, 0)));
+    }
+
+    #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();
         let mut heap = vec![0u64; 4 * 8]; // four 32-byte slots
@@ -2003,3 +2078,7 @@ mod tests {
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "descriptor/default_view_tests.rs"]
+mod default_view_tests;

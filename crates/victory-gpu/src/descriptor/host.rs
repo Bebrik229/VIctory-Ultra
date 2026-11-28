@@ -4706,6 +4706,55 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+/// The title's implicit view of an sRGB UAV texture needs its typed format:
+/// the host copy is typeless, so the host's null-description default is invalid.
+/// Do not apply this to depth or arbitrary typeless formats (a typed depth
+/// format would not itself be a legal shader view).
+/// (From AScriver/Vice-Tay 6340864, g6-vt4.)
+fn implicit_srgb_srv(format: Option<u32>, shape: &D3D12_RESOURCE_DESC) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let format = format?;
+    if !crate::resource::SRGB.iter().any(|&(srgb, _)| srgb == format)
+        || shape.Format.0 as u32 != crate::resource::family(format)
+        || shape.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
+        || shape.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0
+        || shape.SampleDesc.Count != 1
+        || shape.MipLevels == 0
+    {
+        return None;
+    }
+    let mips = u32::from(shape.MipLevels);
+    let slices = u32::from(shape.DepthOrArraySize);
+    let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(format as i32),
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    match shape.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D if slices > 1 => {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: mips, FirstArraySlice: 0, ArraySize: slices, ResourceMinLODClamp: 0.0 };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            view.Anonymous.Texture1D = D3D12_TEX1D_SRV { MostDetailedMip: 0, MipLevels: mips, ResourceMinLODClamp: 0.0 };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if slices > 1 => {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: mips, FirstArraySlice: 0, ArraySize: slices, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: mips, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            view.Anonymous.Texture3D = D3D12_TEX3D_SRV { MostDetailedMip: 0, MipLevels: mips, ResourceMinLODClamp: 0.0 };
+        }
+        _ => return None,
+    }
+    Some(view)
+}
+
 fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
@@ -5480,7 +5529,9 @@ fn make_twinned_srv(
                         }
                     }
                 }
-                let mut desc = desc.as_ref().map(srv_desc);
+                let mut desc = desc.as_ref().map(srv_desc).or_else(|| {
+                    implicit_srgb_srv(crate::resource::view_format(resource), &unsafe { texture.GetDesc() })
+                });
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
@@ -7379,6 +7430,10 @@ mod tests {
         drop(held_101);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "implicit_srv_tests.rs"]
+mod implicit_srv_tests;
 
 /// What is known of a record a list's tables hold, in that recording of the
 /// list ([`HostHeap::make_listed`]).

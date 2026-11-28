@@ -1372,18 +1372,47 @@ fn read_back(
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").is_none_or(|v| v != "0")) {
         return Err("switched off");
     }
-    if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
+    if dst.kind != FOOTPRINT || src.kind != 0 {
         return Err("not a texture subresource into a placed footprint");
     }
-    if (x, y, z) != (0, 0, 0) {
-        return Err("a destination corner other than the footprint's");
+    // Empty source box copies nothing, as the native API does.
+    if let Some(&[left, top, front, right, bottom, back]) = unsafe { source_box.as_ref() }
+        && (left == right || top == bottom || front == back)
+    {
+        return Ok(());
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
-    let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    let (footprint, [size, row, _, _]) = dst.footprint.host_rows().ok_or("an unknown format")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // A subresource index occupies only the low 32 bits of the native union.
+    let index = src.footprint.offset as u32;
+    let mut source_footprint = windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    // SAFETY: a live texture and one output for the selected native
+    // subresource (including the selected depth/stencil plane).
+    unsafe {
+        host.device.GetCopyableFootprints(&texture.GetDesc(), index, 1, 0, Some(&mut source_footprint), None, None, None);
+    }
+    // SAFETY: the title supplies a whole box or null, as for the native call.
+    let source_box_ptr = source_box;
+    let source_box = unsafe { source_box_ptr.as_ref().copied() };
+    let source_shape = source_footprint.Footprint;
+    let region = dst
+        .footprint
+        .readback_region(
+            source_shape.Format.0 as u32,
+            [source_shape.Width, source_shape.Height, source_shape.Depth],
+            source_box,
+            [x, y, z],
+            row.max(1).next_multiple_of(256),
+            size,
+        )
+        .ok_or("a read-back region outside its footprints")?;
+    let destination = dst
+        .footprint
+        .offset
+        .checked_add(region.destination_offset)
+        .ok_or("a destination outside its buffer")?;
+    let data = buffer_range(dst.resource, destination, region.destination_span()).ok_or("a destination outside its buffer")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1397,12 +1426,18 @@ fn read_back(
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    let host_box = source_box.map(|_| source_box_ptr.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
-            "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
-            src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
+            "read back of {:?} sub {} into buffer {:?}+{:#x}: {} slices of {} rows of {} bytes",
+            src.resource,
+            src.footprint.offset as u32,
+            dst.resource,
+            dst.footprint.offset,
+            region.slices,
+            region.rows,
+            region.row_bytes
         )
     });
     // SAFETY: an open list; both locations in the host's layout (asserted
@@ -1410,9 +1445,9 @@ fn read_back(
     // the list keeps until it is reset; the box is the title's.
     unsafe {
         list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+            .CopyTextureRegion((&raw const to).cast(), x, y, z, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, data, region);
     Ok(())
 }
 
@@ -1792,9 +1827,11 @@ impl Upload {
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+        tracing::warn!(size, alignment, "upload memory asked of a size too large: none given");
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
+        tracing::warn!(size, alignment, "upload memory asked with no list or an alignment that is no power of two: none given");
         return std::ptr::null_mut();
     }
     let Some(mut block) = Upload::new(len) else {
@@ -3251,3 +3288,7 @@ mod native_barrier_tests {
         assert_eq!(thin::unpack_barrier_groups(packed_noskip), (u32::MAX, false));
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "list/readback_region_tests.rs"]
+mod readback_region_tests;

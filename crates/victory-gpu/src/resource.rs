@@ -738,13 +738,41 @@ pub(crate) struct PlacedFootprint {
     row_pitch: u32,
 }
 
+/// Exact bytes a texture-to-buffer readback changes inside the full native
+/// staging footprint. Offsets are relative to that footprint and to the
+/// title buffer's footprint, respectively. (From AScriver/Vice-Tay a7c4396,
+/// g6-vt4: before it, a readback landed its whole footprint in title memory,
+/// over texels the copy never touched.)
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadBackRegion {
+    pub staging_offset: usize,
+    pub destination_offset: u64,
+    pub row_bytes: usize,
+    pub rows: usize,
+    pub slices: usize,
+    pub staging_row_pitch: usize,
+    pub staging_slice_pitch: usize,
+    pub destination_row_pitch: usize,
+    pub destination_slice_pitch: usize,
+    pub destination_span: usize,
+}
+
+#[cfg(windows)]
+impl ReadBackRegion {
+    /// Last byte touched, relative to `dst` (the first byte).
+    pub(crate) fn destination_span(self) -> u64 {
+        self.destination_span as u64
+    }
+}
+
 impl PlacedFootprint {
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
-        let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
-        let last = u64::from(self.width).div_ceil(block) * element;
-        Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
+        let lines = u64::from(self.height).div_ceil(block).checked_mul(u64::from(self.depth))?;
+        let last = u64::from(self.width).div_ceil(block).checked_mul(element)?;
+        u64::from(self.row_pitch).checked_mul(lines.saturating_sub(1))?.checked_add(last)
     }
 
     /// For a read back through a host buffer: this footprint at offset 0
@@ -753,18 +781,117 @@ impl PlacedFootprint {
     /// rows, and the title's own pitch.
     pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
         let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
-        let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
+        let lines = u64::from(self.height).div_ceil(block).checked_mul(u64::from(self.depth))?.max(1);
+        let row = u64::from(self.width).div_ceil(block).checked_mul(element)?;
+        let pitch = row.max(1).checked_add(255)? / 256 * 256;
         let host = PlacedFootprint {
             offset: 0,
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        Some((host, [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)]))
+    }
+
+    /// Region copied from a selected native source subresource. Native copy
+    /// still uses the full staging footprint and the caller's original box.
+    /// Compressed texels count in source blocks; each block maps to one
+    /// destination block of the same byte size (which may be one texel).
+    #[cfg(windows)]
+    pub(crate) fn readback_region(
+        &self,
+        source_format: u32,
+        source_extent: [u32; 3],
+        source_box: Option<[u32; 6]>,
+        corner: [u32; 3],
+        staging_row_pitch: u64,
+        staging_size: u64,
+    ) -> Option<ReadBackRegion> {
+        let (source_bytes, source_block) = element(source_format)?;
+        let (destination_bytes, destination_block) = element(self.format)?;
+        if source_bytes != destination_bytes || self.width == 0 || self.height == 0 || self.depth == 0 {
+            return None;
+        }
+        let [left, top, front, right, bottom, back] = source_box.unwrap_or([
+            0, 0, 0, source_extent[0], source_extent[1], source_extent[2],
+        ]);
+        if left >= right
+            || top >= bottom
+            || front >= back
+            || right > source_extent[0]
+            || bottom > source_extent[1]
+            || back > source_extent[2]
+            || u64::from(left) % source_block != 0
+            || u64::from(top) % source_block != 0
+        {
+            return None;
+        }
+        let [x, y, z] = corner.map(u64::from);
+        if x % destination_block != 0 || y % destination_block != 0 {
+            return None;
+        }
+        let columns = u64::from(right - left).div_ceil(source_block);
+        let rows = u64::from(bottom - top).div_ceil(source_block);
+        let slices = u64::from(back - front);
+        let dst_rows = u64::from(self.height).div_ceil(destination_block);
+        let dst_columns = u64::from(self.width).div_ceil(destination_block);
+        let dst_x = x / destination_block;
+        let dst_y = y / destination_block;
+        if dst_x.checked_add(columns)? > dst_columns
+            || dst_y.checked_add(rows)? > dst_rows
+            || z.checked_add(slices)? > u64::from(self.depth)
+        {
+            return None;
+        }
+        let row_bytes = columns.checked_mul(source_bytes)?;
+        let full_row = dst_columns.checked_mul(destination_bytes)?;
+        let destination_row_pitch = u64::from(self.row_pitch);
+        if destination_row_pitch < full_row || staging_row_pitch < full_row {
+            return None;
+        }
+        let staging_slice_pitch = staging_row_pitch.checked_mul(dst_rows)?;
+        let destination_slice_pitch = destination_row_pitch.checked_mul(dst_rows)?;
+        let staging_offset = z
+            .checked_mul(staging_slice_pitch)?
+            .checked_add(dst_y.checked_mul(staging_row_pitch)?)?
+            .checked_add(dst_x.checked_mul(destination_bytes)?)?;
+        let destination_offset = z
+            .checked_mul(destination_slice_pitch)?
+            .checked_add(dst_y.checked_mul(destination_row_pitch)?)?
+            .checked_add(dst_x.checked_mul(destination_bytes)?)?;
+        let staging_span = (slices - 1)
+            .checked_mul(staging_slice_pitch)?
+            .checked_add((rows - 1).checked_mul(staging_row_pitch)?)?
+            .checked_add(row_bytes)?;
+        let destination_span = (slices - 1)
+            .checked_mul(destination_slice_pitch)?
+            .checked_add((rows - 1).checked_mul(destination_row_pitch)?)?
+            .checked_add(row_bytes)?;
+        let staging_end = staging_offset.checked_add(staging_span)?;
+        let destination_end = destination_offset.checked_add(destination_span)?;
+        if staging_end > staging_size || destination_end > self.bytes()? {
+            return None;
+        }
+        usize::try_from(staging_end).ok()?;
+        usize::try_from(destination_end).ok()?;
+        Some(ReadBackRegion {
+            staging_offset: usize::try_from(staging_offset).ok()?,
+            destination_offset,
+            row_bytes: usize::try_from(row_bytes).ok()?,
+            rows: usize::try_from(rows).ok()?,
+            slices: usize::try_from(slices).ok()?,
+            staging_row_pitch: usize::try_from(staging_row_pitch).ok()?,
+            staging_slice_pitch: usize::try_from(staging_slice_pitch).ok()?,
+            destination_row_pitch: usize::try_from(destination_row_pitch).ok()?,
+            destination_slice_pitch: usize::try_from(destination_slice_pitch).ok()?,
+            destination_span: usize::try_from(destination_span).ok()?,
+        })
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
+
+#[cfg(all(test, windows))]
+#[path = "resource/readback_region_tests.rs"]
+mod readback_region_tests;
 
 const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     offset: u64::MAX,
@@ -2134,20 +2261,49 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Copies of title buffers made past the card's room line
+    // (`VICTORY_CARD_BUFFERS_FIRST=1`): that many bytes of the textures idle
+    // longest go now, those idle a second and more.
+    let wanted = room_wanted();
+    let (idle_ms, most) = if wanted > 0 {
+        (idle_ms.min(1_000), wanted.max(if most == u64::MAX { 0 } else { most }))
+    } else {
+        (idle_ms, most)
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
-    // With a limit, the longest idle first.
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole = *WHOLE.get_or_init(|| {
+        std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole")
+            || std::env::var_os("VICTORY_SWEEP_WHOLE").is_some_and(|v| v == "1")
+    });
+    // With a limit, the longest idle first. g6-vt4: of a part of the table at
+    // each look, the next part at the next (as without a limit below): the
+    // whole table (over 100,000 textures in the world) took 8 ms a second on
+    // the submitting thread with this lock held, which every texture the title
+    // makes or looks up waits for (run sweep-time-20261127-201912: average 8.0,
+    // at most 13.8 ms; the card at 88-95 % of its budget, so every second).
+    const AGE_PART: usize = 16384;
+    static AGE_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
-        for &at in all.iter() {
+        let (from, limit) = if whole { (0, usize::MAX) } else { (AGE_FROM.load(Relaxed), AGE_PART) };
+        let mut seen = 0;
+        let mut last = 0;
+        for at in sweep_batch(&all, from, limit) {
+            seen += 1;
+            last = at;
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
             }
+        }
+        if !whole {
+            AGE_FROM.store(if seen == AGE_PART { last + 1 } else { 0 }, Relaxed);
         }
         by_age.sort_unstable();
     }
@@ -2156,8 +2312,6 @@ pub(crate) fn let_go_idle() {
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
     } else if whole || idle_ms < 60_000 {
@@ -2213,6 +2367,19 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    if wanted > 0 {
+        room_given(bytes);
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::info!(
+                wanted_mb = wanted >> 20,
+                let_go_mb = bytes >> 20,
+                textures = went,
+                "textures let go for copies of title buffers made past the card's room line (VICTORY_CARD_BUFFERS_FIRST=1)"
+            );
+        }
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2225,6 +2392,22 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// Bytes the card is over its room line for buffer copies made past it
+/// (`VICTORY_CARD_BUFFERS_FIRST=1`): what [`let_go_idle`] is to let go.
+#[cfg(windows)]
+pub(crate) static ROOM_WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn room_wanted() -> u64 {
+    ROOM_WANTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub(crate) fn room_given(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = ROOM_WANTED.fetch_update(Relaxed, Relaxed, |w| Some(w.saturating_sub(bytes)));
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the

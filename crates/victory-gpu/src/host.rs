@@ -348,11 +348,45 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Whether new memory is given a residency priority by its use
+/// (`VICTORY_RESIDENCY_PRIORITY=1`; off by default).
+fn priorities_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RESIDENCY_PRIORITY"))
+}
+
+/// With [`priorities_on`]: what the system keeps on the card first when
+/// this process is over its budget there. High: buffers (the copies of the
+/// title's buffers shaders read and write every frame) and render and depth
+/// targets, which every frame draws into; normal: the rest, mostly textures
+/// the title fills, of which many are read now and then. Over the budget
+/// the system moves memory into the PC's, read over the bus from then on: a
+/// frame that drew into such memory took 290 ms on the card (run cfAK, 98 %
+/// of the budget in use); with these, rarely read textures go there first.
+fn prioritize(device: &ID3D12Device, object: &impl Interface) {
+    if !priorities_on() {
+        return;
+    }
+    let (Ok(resource), Ok(device1)) = (object.cast::<ID3D12Resource>(), device.cast::<ID3D12Device1>()) else {
+        return;
+    };
+    // SAFETY: a live resource of the device's.
+    let desc = unsafe { resource.GetDesc() };
+    let hot = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
+    let priority = if hot { D3D12_RESIDENCY_PRIORITY_HIGH } else { D3D12_RESIDENCY_PRIORITY_NORMAL };
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        // SAFETY: one live pageable object and its priority.
+        let _ = unsafe { device1.SetResidencyPriority(1, &Some(pageable), &priority) };
+    }
+}
+
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    prioritize(device, object);
     if !wait_resident() {
         return Ok(());
     }
@@ -468,23 +502,83 @@ fn sweep() {
     {
         return;
     }
+    // g6-vt4: each part timed; a sweep over 8 ms says which part took it (one
+    // of 61 ms stood in a frame's way in trace tl-v4 at 210 s).
+    let mut parts = [0u32; 8];
+    let mut at = std::time::Instant::now();
+    let mut mark = |i: usize| {
+        let now = std::time::Instant::now();
+        parts[i] = (now - at).as_micros() as u32;
+        at = now;
+    };
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    mark(0);
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    mark(1);
+    let memory = host().and_then(|h| h.video_memory());
+    mark(2);
+    crate::pool::room(memory);
+    mark(3);
     crate::pipeline::trim_library();
+    mark(4);
     crate::shadow::let_go_idle();
+    mark(5);
     crate::texture::let_go_idle();
+    mark(6);
     crate::resource::let_go_idle();
+    mark(7);
+    let total: u32 = parts.iter().sum();
+    if total > 8_000 {
+        let ms = parts.map(|us| us as f64 / 1000.0);
+        tracing::info!(
+            "slow sweep {:.1} ms: book {:.1}, residency {:.1}, video memory {:.1}, pool room {:.1}, \
+             pipeline library {:.1}, copies let go {:.1}, textures let go {:.1}, resources let go {:.1}",
+            total as f64 / 1000.0, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7]
+        );
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+}
+
+fn insert_retired(queue: &mut std::collections::VecDeque<(u64, Retired)>, entry: (u64, Retired)) {
+    if queue.back().is_none_or(|(at, _)| *at <= entry.0) {
+        queue.push_back(entry);
+    } else {
+        let index = queue.partition_point(|(at, _)| *at <= entry.0);
+        queue.insert(index, entry);
+    }
+}
+
+/// Keep each shard ordered by the original submission stamp. A worker can
+/// hand off an older batch after that shard has already received newer entries.
+fn merge_retired_batch(queue: &mut std::collections::VecDeque<(u64, Retired)>, batch: &mut Vec<(u64, Retired)>) {
+    if batch.is_empty() {
+        return;
+    }
+    batch.sort_by_key(|(at, _)| *at);
+    let oldest = batch[0].0;
+    if queue.back().is_none_or(|(at, _)| *at <= oldest) {
+        queue.extend(batch.drain(..));
+        return;
+    }
+
+    let index = queue.partition_point(|(at, _)| *at <= oldest);
+    let mut tail = queue.split_off(index).into_iter().peekable();
+    for entry in batch.drain(..) {
+        while tail.peek().is_some_and(|(at, _)| *at <= entry.0) {
+            queue.push_back(tail.next().unwrap());
+        }
+        queue.push_back(entry);
+    }
+    queue.extend(tail);
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -499,15 +593,32 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired_shard()
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
+    insert_retired(&mut shard, (started, Retired::Any(Box::new(object))));
+}
+
+/// Whether list-translation worker threads accumulate retired `ID3D12Resource`s
+/// in a thread-local batch (`VICTORY_BATCH_RETIRE=1`, opt-in, off by default;
+/// `VICTORY_AB` can flip it live in `diagnostics` builds).
+fn batch_retire_enabled() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_BATCH_RETIRE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_batch_retire_switch(std::env::var("VICTORY_BATCH_RETIRE").ok().as_deref()))
+}
+
+fn parse_batch_retire_switch(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
 }
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
+    retire_resource_with(object, batch_retire_enabled());
+}
+
+fn retire_resource_with(object: ID3D12Resource, batch_on: bool) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
@@ -516,11 +627,90 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired_shard()
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Resource(object)));
+    let mut entry = Some((started, Retired::Resource(object)));
+    if !batch_on {
+        flush_retired();
+        if let Some(back) = entry {
+            let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
+            insert_retired(&mut shard, back);
+        }
+        return;
+    }
+    let flush = BATCH.try_with(|b| {
+        let taken = entry.take().expect("entry present");
+        let mut guard = b.borrow_mut();
+        let target = guard.eligible.then_some(&mut guard.entries);
+        into_batch(target, taken, BATCH_MOST)
+    });
+    match flush {
+        Ok(Err(back)) => {
+            let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
+            insert_retired(&mut shard, back);
+        }
+        Ok(Ok(true)) => flush_retired(),
+        Ok(Ok(false)) => {}
+        Err(_) => {
+            if let Some(back) = entry {
+                let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
+                insert_retired(&mut shard, back);
+            }
+        }
+    }
+}
+
+fn into_batch<T>(batch: Option<&mut Vec<T>>, entry: T, most: usize) -> Result<bool, T> {
+    match batch {
+        Some(batch) => {
+            batch.push(entry);
+            Ok(batch.len() >= most)
+        }
+        None => Err(entry),
+    }
+}
+
+const BATCH_MOST: usize = 256;
+
+struct RetiredBatch {
+    eligible: bool,
+    entries: Vec<(u64, Retired)>,
+}
+
+impl Drop for RetiredBatch {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
+            merge_retired_batch(&mut shard, &mut self.entries);
+        }
+    }
+}
+
+thread_local! {
+    static BATCH: std::cell::RefCell<RetiredBatch> = const {
+        std::cell::RefCell::new(RetiredBatch { eligible: false, entries: Vec::new() })
+    };
+}
+
+pub(crate) fn retire_in_batches() {
+    let _ = BATCH.try_with(|b| {
+        let mut guard = b.borrow_mut();
+        if !guard.eligible {
+            guard.eligible = true;
+            if guard.entries.capacity() < BATCH_MOST {
+                let need = BATCH_MOST.saturating_sub(guard.entries.len());
+                guard.entries.reserve(need);
+            }
+        }
+    });
+}
+
+pub(crate) fn flush_retired() {
+    let _ = BATCH.try_with(|b| {
+        let mut guard = b.borrow_mut();
+        if !guard.entries.is_empty() {
+            let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
+            merge_retired_batch(&mut shard, &mut guard.entries);
+        }
+    });
 }
 
 /// Retires a batch of resources under one shard lock.
@@ -537,11 +727,55 @@ pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
         return;
     }
     RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
-    retired_shard()
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(objects.into_iter().map(|object| (started, Retired::Resource(object))));
+    let mut batch: Vec<(u64, Retired)> = objects.into_iter().map(|object| (started, Retired::Resource(object))).collect();
+    let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
+    merge_retired_batch(&mut shard, &mut batch);
+}
+
+#[cfg(test)]
+mod retire_batch_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_batch_does_not_hide_eligible_retirements() {
+        let item = |stamp| (stamp, Retired::Any(Box::new(())));
+        let mut queue = std::collections::VecDeque::new();
+        insert_retired(&mut queue, item(10));
+        insert_retired(&mut queue, item(14));
+        insert_retired(&mut queue, item(9));
+
+        let mut pending = vec![item(13), item(8), item(12)];
+        merge_retired_batch(&mut queue, &mut pending);
+
+        assert!(pending.is_empty());
+        let stamps = queue.iter().map(|(stamp, _)| *stamp).collect::<Vec<_>>();
+        assert_eq!(stamps, [8, 9, 10, 12, 13, 14]);
+        assert_eq!(queue.iter().take_while(|(stamp, _)| *stamp <= 10).count(), 3);
+
+        pending.push(item(16));
+        merge_retired_batch(&mut queue, &mut pending);
+        assert_eq!(queue.back().unwrap().0, 16);
+    }
+
+    #[test]
+    fn batch_retire_switch_defaults_off_and_accepts_only_one() {
+        assert!(!parse_batch_retire_switch(None));
+        assert!(!parse_batch_retire_switch(Some("0")));
+        assert!(!parse_batch_retire_switch(Some("")));
+        assert!(!parse_batch_retire_switch(Some("false")));
+        assert!(!parse_batch_retire_switch(Some("2")));
+        assert!(parse_batch_retire_switch(Some("1")));
+        assert!(parse_batch_retire_switch(Some(" 1 ")));
+    }
+
+    #[test]
+    fn a_thread_without_a_batch_keeps_nothing_and_a_full_batch_signals_flush() {
+        assert_eq!(into_batch(None, 7, 2), Err(7));
+        let mut batch = Vec::new();
+        assert_eq!(into_batch(Some(&mut batch), 7, 2), Ok(false));
+        assert_eq!(into_batch(Some(&mut batch), 8, 2), Ok(true));
+        assert_eq!(batch, [7, 8]);
+    }
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -889,11 +1123,15 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
-            None
+    HOST.get_or_init(|| {
+        // Before the title's streaming fills [4 GiB, 2^37) (g6-vt2).
+        crate::upload::claim();
+        match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
+                None
+            }
         }
     })
     .as_ref()
@@ -982,8 +1220,21 @@ fn create() -> windows::core::Result<Host> {
                 None,
                 None,
             );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
+            match set {
+                Ok(()) => tracing::info!("the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)"),
+                Err(e) => tracing::warn!(
+                    error = format_args!("{:#010x} {}", e.code().0, e.message()),
+                    "the host's background shader work could not be switched off (VICTORY_D3D12_BACKGROUND=0)"
+                ),
+            }
         }
+        // `VICTORY_D3D12_BACKGROUND_LOW=1`: the runtime's "D3D Background
+        // Thread"s run at the lowest priority, so that the driver compiles
+        // shaders again only on cores nobody else wants.
+        if crate::switch::on("VICTORY_D3D12_BACKGROUND_LOW") {
+            background_threads_low();
+        }
+        vram_hog(&device);
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1068,6 +1319,109 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+}
+
+/// `VICTORY_VRAM_HOG_MB`: buffers of the card's own memory, that many MB,
+/// made at start and kept, as another program's would be (a test).
+fn vram_hog(device: &ID3D12Device) {
+    static HELD: std::sync::Mutex<Vec<ID3D12Resource>> = std::sync::Mutex::new(Vec::new());
+    let Some(mb) = std::env::var("VICTORY_VRAM_HOG_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+        return;
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut left = mb << 20;
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    while left > 0 {
+        let size = left.min(256 << 20);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer nothing uses.
+        let made = unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        };
+        match (made, buffer) {
+            (Ok(()), Some(b)) => {
+                if let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), b.cast::<ID3D12Pageable>()) {
+                    // SAFETY: one live pageable object and its priority.
+                    let _ = unsafe { device1.SetResidencyPriority(1, &Some(pageable), &D3D12_RESIDENCY_PRIORITY_MAXIMUM) };
+                }
+                held.push(b)
+            }
+            _ => break,
+        }
+        left -= size;
+    }
+    tracing::info!(asked_mb = mb, held_mb = (mb - (left >> 20)), "card memory held for the run (VICTORY_VRAM_HOG_MB, a test)");
+}
+
+/// Whether a thread's name is one of the D3D runtime's background threads.
+fn is_background_thread(name: &str) -> bool {
+    name.starts_with("D3D Background Thread")
+}
+
+/// Puts the runtime's background threads ([`is_background_thread`]) of this
+/// process at the lowest priority, now and every 2 s from a thread of its
+/// own (the runtime starts them as it goes). Each thread is lowered once.
+fn background_threads_low() {
+    std::thread::Builder::new()
+        .name("victory-bg-low".into())
+        .spawn(|| {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+            };
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+                THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+            };
+            let mut lowered = std::collections::HashSet::new();
+            loop {
+                // SAFETY: plain system calls on this process's threads; the
+                // handles opened are closed, the name freed.
+                unsafe {
+                    let pid = GetCurrentProcessId();
+                    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                    if snap != INVALID_HANDLE_VALUE {
+                        let mut entry: THREADENTRY32 = std::mem::zeroed();
+                        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                        let mut more = Thread32First(snap, &mut entry) != 0;
+                        while more {
+                            let id = entry.th32ThreadID;
+                            if entry.th32OwnerProcessID == pid && !lowered.contains(&id) {
+                                let thread =
+                                    OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, id);
+                                if !thread.is_null() {
+                                    let mut name: windows_sys::core::PWSTR = std::ptr::null_mut();
+                                    if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                                        let n = (0..).take_while(|&i| *name.add(i) != 0).count();
+                                        let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, n));
+                                        windows_sys::Win32::Foundation::LocalFree(name.cast());
+                                        if is_background_thread(&text) && SetThreadPriority(thread, THREAD_PRIORITY_LOWEST) != 0 {
+                                            lowered.insert(id);
+                                            tracing::info!(thread = id, name = %text, "a D3D background thread put at the lowest priority (VICTORY_D3D12_BACKGROUND_LOW=1)");
+                                        }
+                                    }
+                                    CloseHandle(thread);
+                                }
+                            }
+                            more = Thread32Next(snap, &mut entry) != 0;
+                        }
+                        CloseHandle(snap);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        })
+        .ok();
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
@@ -2406,7 +2760,13 @@ fn trim_spare_chunks() {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    // g6-vt4: let go on a thread of its own, not in the sweep on the
+    // submitting thread: hundreds of MB of host resources released at once
+    // stood in a frame's way for up to 194 ms (run sweep-time-20261127-201912,
+    // the PC's memory pressured from frame 1904 on, so every second).
+    if std::thread::Builder::new().name("victory-trim".into()).spawn(move || drop(freed)).is_err() {
+        // (no thread: freed here, as before)
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -3085,10 +3445,12 @@ struct Deferred {
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
     /// Textures read back (texture to buffer copies), done once the list
-    /// has run: the host buffer the list copies the texels into, the title
-    /// memory they go to, the bytes of a row, the rows, the title's row
-    /// pitch.
+    /// has run: `(staging_buffer, dst_addr, [destination_span, 1, 0])` kept in
+    /// `[row, rows, pitch]` shape so `host::card_steps` computes the exact
+    /// `[at, at + destination_span)` span without touching `card_steps.rs`.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    /// Exact row/slice geometry corresponding 1:1 with `backs`.
+    back_regions: Vec<crate::resource::ReadBackRegion>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3105,6 +3467,14 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// Title memory updated when these texture readbacks land.
+    fn readback_ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.backs
+            .iter()
+            .map(|&(_, at, [span, ..])| (at, at + span))
+            .chain(self.texture_backs.iter().map(crate::texback::Back::range))
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3130,6 +3500,7 @@ impl Deferred {
         self.textures.clear();
         self.writes.clear();
         self.backs.clear();
+        self.back_regions.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
@@ -3995,7 +4366,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.readback_ranges());
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -4662,6 +5033,43 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 mod late_tests {
     use super::{continues, join_ranges, touches};
 
+    #[test]
+    fn a_pending_readback_range_includes_its_last_slice() {
+        use super::{WHY_READ, blocked_by, host};
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; last-slice dependency not tested");
+            return;
+        };
+        let mut title = [0u8; 256];
+        let producer = host.new_list().unwrap();
+        let readback = host.read_back_buffer(1024).unwrap();
+        let first = unsafe { title.as_mut_ptr().add(16) };
+        producer.defer_read_back(
+            readback,
+            first,
+            crate::resource::ReadBackRegion {
+                staging_offset: 0,
+                destination_offset: 0,
+                row_bytes: 8,
+                rows: 2,
+                slices: 2,
+                staging_row_pitch: 256,
+                staging_slice_pitch: 512,
+                destination_row_pitch: 32,
+                destination_slice_pitch: 128,
+                destination_span: 168,
+            },
+        );
+        let ranges: Vec<_> = producer.deferred().readback_ranges().collect();
+        assert_eq!(ranges, [(first as usize, first as usize + 168)]);
+        let consumer = host.new_list().unwrap();
+        let mut taken = [0u8; 8];
+        consumer.defer_copy(taken.as_mut_ptr(), title[16 + 128 + 32..].as_ptr(), taken.len());
+        assert_eq!(blocked_by(&ranges, &[&consumer], false), Some(WHY_READ));
+        producer.close();
+        consumer.close();
+    }
+
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
     #[test]
@@ -4810,27 +5218,34 @@ fn read_backs(list: &HostList, scratch: &mut crate::texback::Scratch) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back, scratch);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    let deferred = list.deferred();
+    for ((buffer, at, _), region) in deferred.backs.iter().zip(&deferred.back_regions) {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
         // copy was recorded).
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                let from = data.cast::<u8>().cast_const().add(region.staging_offset);
+                for slice in 0..region.slices {
+                    for line in 0..region.rows {
+                        std::ptr::copy_nonoverlapping(
+                            from.add(slice * region.staging_slice_pitch + line * region.staging_row_pitch),
+                            (*at as *mut u8).add(slice * region.destination_slice_pitch + line * region.destination_row_pitch),
+                            region.row_bytes,
+                        );
+                    }
                 }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
+                if walls_trace() && region.slices == 1 && region.rows == 1 && region.row_bytes <= 96 {
                     let mut values = [0f32; 24];
-                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
+                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), region.row_bytes & !3);
                     tracing::info!(
                         frame = crate::frame::current(),
                         to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
+                        bytes = region.row_bytes,
+                        values = ?&values[..region.row_bytes / 4],
                         "walls trace: a read-back lands in title memory"
                     );
                 }
@@ -6793,7 +7208,7 @@ impl Host {
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                texture_back_ranges.extend(list.deferred().readback_ranges());
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -8143,12 +8558,12 @@ impl HostList {
         }
     }
 
-    /// A read back: once the list has run, `rows` rows of `row` bytes go
-    /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
-    /// to title memory at `dst`, pitched `pitch`. The buffer lives until
-    /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    /// A read back: once the list has run, copy exactly the selected rows
+    /// and slices. The staging buffer lives until the list is reset.
+    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, region: crate::resource::ReadBackRegion) {
+        let mut deferred = self.deferred();
+        deferred.backs.push((buffer, dst as usize, [region.destination_span, 1, 0]));
+        deferred.back_regions.push(region);
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -11303,6 +11718,8 @@ fn title_window() -> Option<HWND> {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
+                && !is_victory_window(hwnd)
+                && !is_console_window(hwnd)
             {
                 *(found.0 as *mut Option<HWND>) = Some(hwnd);
                 return false.into();
@@ -11314,6 +11731,28 @@ fn title_window() -> Option<HWND> {
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     found
+}
+
+/// Whether `hwnd` is the console's window this process was started from
+/// (classic or pseudo console). Its process is ours too, so before the
+/// title made its own window the swap chain went to the terminal, and the
+/// title's window stayed black.
+fn is_console_window(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    // SAFETY: a window handle and a buffer of ours.
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) };
+    let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+    class == "ConsoleWindowClass" || class == "PseudoConsoleWindow" || class.starts_with("CASCADIA_HOSTING")
+}
+
+/// Whether `hwnd` is one of VIctory's own windows (class "Victory...": the
+/// start-up splash), which the title's picture must not go to (bound to the
+/// splash, the swap chain showed a white window).
+fn is_victory_window(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    // SAFETY: a window handle and a buffer of ours.
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) };
+    String::from_utf16_lossy(&class[..n.max(0) as usize]).starts_with("Victory")
 }
 
 /// `state` without the bits the host texture's flags forbid: the console

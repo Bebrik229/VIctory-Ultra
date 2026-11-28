@@ -703,6 +703,51 @@ fn log_memory_map() {
         started.elapsed().as_millis(),
         text.join("; ")
     );
+    // g6-vt4: the big mapped allocations one by one, as the kinds above
+    // cannot tell the title's views of its pages from our own views of a
+    // whole section (`VICTORY_HIGH_VIEWS=0` places those at console
+    // addresses too): address, whole size, committed and in memory.
+    let mapped: std::collections::HashSet<usize> =
+        regions.iter().filter(|r| r.4 == MEM_MAPPED).map(|r| r.0).collect();
+    let mut big: Vec<usize> =
+        mapped.into_iter().filter(|b| whole.get(b).is_some_and(|&s| s >= 256 << 20)).collect();
+    big.sort_unstable();
+    let mut each = Vec::new();
+    for chunk in big.chunks(10) {
+        let mut done = [0u64; 10];
+        let mut here = [0u64; 10];
+        for r in regions.iter().filter(|r| r.3) {
+            let Some(i) = chunk.iter().position(|&b| b == r.0) else {
+                continue;
+            };
+            done[i] += r.2 as u64;
+            let mut offset = 0;
+            while offset < r.2 {
+                asked.push([r.1 + offset, 0]);
+                stands.push((i, STEP.min(r.2 - offset) as u64));
+                if asked.len() == 4096 {
+                    in_memory(&mut asked, &mut stands, &mut here);
+                }
+                offset += STEP;
+            }
+        }
+        if !asked.is_empty() {
+            in_memory(&mut asked, &mut stands, &mut here);
+        }
+        for (i, b) in chunk.iter().enumerate() {
+            let first = regions.iter().find(|r| r.0 == *b && r.3);
+            each.push(format!(
+                "{b:#x} {} MB ({} MB committed, {} MB in memory; {})",
+                whole.get(b).copied().unwrap_or(0) >> 20,
+                done[i] >> 20,
+                here[i] >> 20,
+                first.map_or_else(|| "nothing committed".to_owned(), |r| who_maps(r.1, r.5))
+            ));
+        }
+    }
+    if !each.is_empty() {
+        tracing::info!("memory map, mapped allocations of 256 MB and more: {}", each.join("; "));
+    }
     // The private allocations the kinds above leave as "other" (and the
     // write-combined ones), grouped by their size: the sizes name their
     // owners (the pipeline library's file to the byte, a snapshot buffer
@@ -741,6 +786,29 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+}
+
+/// g6-vt4: what a mapped allocation is, to tell whose it is: the file it
+/// maps (none: a pagefile section), its protection, and of its first page the
+/// working set's word (bit 0 in memory, 15 shared, 22 locked, 23 large page).
+fn who_maps(at: usize, protect: u32) -> String {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetMappedFileNameW, K32QueryWorkingSetEx};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut name = [0u16; 260];
+    // SAFETY: our own process; the buffer's length is passed.
+    let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), at as *const _, name.as_mut_ptr(), name.len() as u32) };
+    let file = if n == 0 { "no file".to_owned() } else { String::from_utf16_lossy(&name[..n as usize]) };
+    let mut asked = [at, 0usize];
+    // SAFETY: one entry of two words, as the call fills it in.
+    let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), 16) } != 0;
+    let word = if ok { format!("{:#x}", asked[1]) } else { "?".to_owned() };
+    let bits = |b: u32| asked[1] >> b & 1 == 1;
+    format!(
+        "{file}, protection {protect:#x}, first page {word}{}{}{}",
+        if bits(15) { " shared" } else { "" },
+        if bits(22) { " locked" } else { "" },
+        if bits(23) { " large" } else { "" }
+    )
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate

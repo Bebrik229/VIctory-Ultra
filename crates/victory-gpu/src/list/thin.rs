@@ -305,6 +305,7 @@ fn start() {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            crate::host::retire_in_batches();
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -318,6 +319,8 @@ fn start() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
+                // Hand over retired resources before the worker may sleep.
+                crate::host::flush_retired();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
@@ -523,13 +526,16 @@ extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _fl
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+        tracing::warn!(size, alignment, "upload memory asked of a size too large: none given");
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
+        tracing::warn!(size, alignment, "upload memory asked with no list or an alignment that is no power of two: none given");
         return std::ptr::null_mut();
     }
     let front = front(this);
     if front.closed || front.recording.is_none() {
+        tracing::warn!(size, alignment, closed = front.closed, recording = front.recording.is_some(), "upload memory asked of a list that is not recording: none given");
         return std::ptr::null_mut();
     }
     let Some(mut block) = Upload::new(len) else {

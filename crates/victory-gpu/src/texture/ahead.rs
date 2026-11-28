@@ -43,7 +43,13 @@ pub(crate) fn on() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
+    // Not with lazy GPU page-mapping copies (`VICTORY_LAZY_ALIAS`, cool_fox): read ahead, a
+    // texture in lazy pages came out stale and spread over the surfaces that sample it (runs
+    // vt-smear-*: smeared with both on, clean with this off, 12.1 fps and a 1% low of 3.6).
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0")
+            && std::env::var_os("VICTORY_LAZY_ALIAS").is_none_or(|v| v == "0")
+    })
 }
 
 /// An upload on its way.

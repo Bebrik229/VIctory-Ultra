@@ -32,15 +32,16 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
 }
 
 /// The bytes of the last-level cache each processor set of group 0 shares,
-/// by set id (none known: empty).
-fn l3_of_sets() -> Vec<(u32, u32)> {
+/// and that cache's processors (a mask: which cache it is), by set id (none
+/// known: empty).
+fn l3_of_sets() -> Vec<(u32, u32, u64)> {
     use windows_sys::Win32::System::SystemInformation::{
         GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // The largest cache of each logical processor of group 0, by its index.
-    let mut by_processor = [0u32; 64];
+    let mut by_processor = [(0u32, 0u64); 64];
     let mut bytes = 0u32;
     // SAFETY: a size query, then the call into a buffer of that size.
     unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
@@ -59,9 +60,9 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
             let cache = unsafe { &info.Anonymous.Cache };
             let mask = unsafe { cache.Anonymous.GroupMask };
             if mask.Group == 0 {
-                for (p, size) in by_processor.iter_mut().enumerate() {
-                    if mask.Mask >> p & 1 != 0 {
-                        *size = (*size).max(cache.CacheSize);
+                for (p, largest) in by_processor.iter_mut().enumerate() {
+                    if mask.Mask >> p & 1 != 0 && cache.CacheSize > largest.0 {
+                        *largest = (cache.CacheSize, mask.Mask as u64);
                     }
                 }
             }
@@ -85,8 +86,8 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
         }
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
-        if set.Group == 0 && let Some(&size) = by_processor.get(set.LogicalProcessorIndex as usize) {
-            sizes.push((set.Id, size));
+        if set.Group == 0 && let Some(&(size, cache)) = by_processor.get(set.LogicalProcessorIndex as usize) {
+            sizes.push((set.Id, size, cache));
         }
         at += info.Size as usize;
     }
@@ -119,7 +120,7 @@ fn fast_by_class(sets: &[(u32, u8, u8)]) -> Vec<u32> {
 
 /// The sets on the largest last-level cache (`l3`: bytes by set id), if
 /// another one is smaller and the largest serves at least eight sets.
-fn fast_by_cache(sets: &[(u32, u8, u8)], l3: &[(u32, u32)]) -> Vec<u32> {
+fn fast_by_cache(sets: &[(u32, u8, u8)], l3: &[(u32, u32, u64)]) -> Vec<u32> {
     let size = |id: u32| l3.iter().find(|s| s.0 == id).map_or(0, |s| s.1);
     let sizes: Vec<u32> = sets.iter().map(|s| size(s.0)).collect();
     let (Some(&most), Some(&least)) = (sizes.iter().max(), sizes.iter().min()) else {
@@ -132,16 +133,67 @@ fn fast_by_cache(sets: &[(u32, u8, u8)], l3: &[(u32, u32)]) -> Vec<u32> {
     if fast.len() < 8 { Vec::new() } else { fast }
 }
 
+/// `VICTORY_SPLIT_CCDS` (g6-vt3): on a processor of one core class whose
+/// last-level caches are alike, two or more of them (Ryzen 5900X, 5950X,
+/// 7900X, 7950X: two complexes of 6 or 8 cores), where nothing above picks
+/// cores: 1: our threads that ask keep to the first cache's cores; 2: and
+/// every thread that does not ask (the title's, the driver's) to the
+/// others'. The title is written for about seven cores and our threads
+/// share tens of megabytes a frame, so each side keeps a cache of its own
+/// and nobody's work is moved between complexes. 0 (the default): nothing.
+/// With `VICTORY_AB` the switch flips between off and the level asked (2 if
+/// none). Not with `VICTORY_LANE_CORE`, whose core may be on either side.
+fn split() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let level = *LEVEL.get_or_init(|| std::env::var("VICTORY_SPLIT_CCDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SPLIT_CCDS") {
+        return if on { if level == 0 { 2 } else { level } } else { 0 };
+    }
+    level
+}
+
+/// The sets of the first last-level cache and those of all the others,
+/// where there are two or more caches alike of at least six sets each.
+fn halves(sets: &[(u32, u8, u8)], l3: &[(u32, u32, u64)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let cache = |id: u32| l3.iter().find(|s| s.0 == id).map(|s| (s.1, s.2));
+    let mut caches: Vec<(u32, u64)> = sets.iter().filter_map(|s| cache(s.0)).collect();
+    caches.sort_unstable_by_key(|c| c.1);
+    caches.dedup();
+    if caches.len() < 2 || caches.iter().any(|c| c.0 == 0 || c.0 != caches[0].0) {
+        return None;
+    }
+    let first = caches[0].1;
+    let (ours, title): (Vec<u32>, Vec<u32>) =
+        sets.iter().map(|s| s.0).partition(|&id| cache(id).is_some_and(|c| c.1 == first));
+    (ours.len() >= 6 && title.len() >= 6).then_some((ours, title))
+}
+
+/// The processor caches, read once.
+fn l3() -> &'static [(u32, u32, u64)] {
+    static L3: std::sync::OnceLock<Vec<(u32, u32, u64)>> = std::sync::OnceLock::new();
+    L3.get_or_init(l3_of_sets)
+}
+
 /// The fast sets: those of the fastest class if there are slower ones, else
-/// those of the largest cache ([`cache_cores`]). `now`: as things are at this
-/// moment (else whether there could be any, for threads to ask at all).
+/// those of the largest cache ([`cache_cores`]), else the first cache's
+/// ([`split`]). `now`: as things are at this moment (else whether there
+/// could be any, for threads to ask at all).
 fn fast_sets(sets: &[(u32, u8, u8)], now: bool) -> Vec<u32> {
     let by_class = fast_by_class(sets);
-    if !by_class.is_empty() || (now && !cache_cores()) {
+    if !by_class.is_empty() {
         return by_class;
     }
-    static L3: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
-    fast_by_cache(sets, L3.get_or_init(l3_of_sets))
+    if !now || cache_cores() {
+        let by_cache = fast_by_cache(sets, l3());
+        if !by_cache.is_empty() {
+            return by_cache;
+        }
+    }
+    if !now || split() >= 1 {
+        return halves(sets, l3()).map(|h| h.0).unwrap_or_default();
+    }
+    Vec::new()
 }
 
 fn fast_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
@@ -186,7 +238,12 @@ pub(crate) fn settle() {
     let sets = cpu_sets();
     let fast = fast_of(&sets);
     let one = one_core(&sets).filter(|_| lane_core());
-    let others: &[u32] = one.as_ref().map_or(&[], |o| &o.1);
+    // [`split`] 2: what does not ask goes to the other caches' cores.
+    let title_half = (one.is_none() && split() >= 2 && fast_by_class(&sets).is_empty() && !fast.is_empty())
+        .then(|| halves(&sets, l3()).map(|h| h.1))
+        .flatten()
+        .unwrap_or_default();
+    let others: &[u32] = one.as_ref().map_or(&title_half, |o| &o.1);
     let null = std::ptr::null::<u32>();
     // SAFETY: our own process and the system's own set ids (none: all).
     unsafe {
@@ -202,8 +259,9 @@ pub(crate) fn settle() {
             Some((own, _)) if lane => own,
             _ => &helpers,
         };
-        // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        // SAFETY: a handle kept open, and the system's own set ids (none: cleared).
+        let at = if sets.is_empty() { null } else { sets.as_ptr() };
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
     }
     tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VICTORY_LANE_CORE)");
     tracing::info!(
@@ -211,7 +269,9 @@ pub(crate) fn settle() {
         of = sets.len(),
         by_cache = fast_by_class(&sets).is_empty() && !fast.is_empty(),
         threads = ASKED.lock().unwrap_or_else(|e| e.into_inner()).len(),
-        "our threads' processors (VICTORY_CACHE_CORES)"
+        split = split(),
+        title = title_half.len(),
+        "our threads' processors (VICTORY_CACHE_CORES, VICTORY_SPLIT_CCDS)"
     );
 }
 
@@ -382,23 +442,38 @@ mod tests {
     fn the_largest_cache_is_fast_only_where_the_caches_differ() {
         // Two complexes, one with the stacked cache (9950X3D: 16 sets each).
         let sets = alike(32);
-        let l3: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 16 { 96 * MB } else { 32 * MB })).collect();
+        let l3: Vec<(u32, u32, u64)> = (0..32).map(|i| (256 + i, if i < 16 { 96 * MB } else { 32 * MB }, 1 + (i / 16) as u64)).collect();
         assert_eq!(fast_by_cache(&sets, &l3), (256..272).collect::<Vec<_>>());
         // The stacked cache on the second complex: that one.
-        let flipped: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 16 { 32 * MB } else { 96 * MB })).collect();
+        let flipped: Vec<(u32, u32, u64)> = (0..32).map(|i| (256 + i, if i < 16 { 32 * MB } else { 96 * MB }, 1 + (i / 16) as u64)).collect();
         assert_eq!(fast_by_cache(&sets, &flipped), (272..288).collect::<Vec<_>>());
         // Two complexes alike (9950X): nothing.
-        let even: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, 32 * MB)).collect();
+        let even: Vec<(u32, u32, u64)> = (0..32).map(|i| (256 + i, 32 * MB, 1 + (i / 16) as u64)).collect();
         assert!(fast_by_cache(&sets, &even).is_empty());
         // One complex (7800X3D, 9800X3D): nothing.
-        let one: Vec<(u32, u32)> = (0..16).map(|i| (256 + i, 96 * MB)).collect();
+        let one: Vec<(u32, u32, u64)> = (0..16).map(|i| (256 + i, 96 * MB, 1)).collect();
         assert!(fast_by_cache(&alike(16), &one).is_empty());
         // Caches not known: nothing.
         assert!(fast_by_cache(&sets, &[]).is_empty());
         assert!(fast_by_cache(&sets, &l3[..16]).is_empty());
         // A larger cache of under eight sets: nothing.
-        let few: Vec<(u32, u32)> = (0..32).map(|i| (256 + i, if i < 4 { 64 * MB } else { 32 * MB })).collect();
+        let few: Vec<(u32, u32, u64)> = (0..32).map(|i| (256 + i, if i < 4 { 64 * MB } else { 32 * MB }, 1 + (i / 16) as u64)).collect();
         assert!(fast_by_cache(&sets, &few).is_empty());
+    }
+
+    #[test]
+    fn alike_caches_split_into_ours_and_the_titles() {
+        // Two complexes alike (5950X: 16 sets each): the first is ours.
+        let sets = alike(32);
+        let even: Vec<(u32, u32, u64)> = (0..32).map(|i| (256 + i, 32 * MB, 0xffff << (16 * (i / 16)))).collect();
+        let (ours, title) = halves(&sets, &even).unwrap();
+        assert_eq!((ours, title), ((256..272).collect::<Vec<_>>(), (272..288).collect::<Vec<_>>()));
+        // One complex, or caches that differ, or not known: no halves.
+        let one: Vec<(u32, u32, u64)> = (0..16).map(|i| (256 + i, 32 * MB, 0xffff)).collect();
+        assert!(halves(&alike(16), &one).is_none());
+        let stacked: Vec<(u32, u32, u64)> = (0..32).map(|i| (256 + i, if i < 16 { 96 * MB } else { 32 * MB }, 0xffff << (16 * (i / 16)))).collect();
+        assert!(halves(&sets, &stacked).is_none());
+        assert!(halves(&sets, &[]).is_none());
     }
 
     #[test]
