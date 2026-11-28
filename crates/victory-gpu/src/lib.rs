@@ -38,8 +38,12 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
+pub mod external;
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+pub mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
@@ -117,6 +121,8 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// scripted keys too (its own thread only sees the real keyboard).
 pub static SCRIPTED_KEYS: std::sync::OnceLock<fn() -> Vec<u8>> = std::sync::OnceLock::new();
 
+#[cfg(windows)]
+pub use external::{panel_upscaled, panel_upscaler};
 #[cfg(windows)]
 pub use host::on_failure;
 

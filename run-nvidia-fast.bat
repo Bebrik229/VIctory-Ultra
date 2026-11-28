@@ -12,6 +12,14 @@ set "GAME_EXE="
 set "CONSOLE=series-x"
 set "OUTPUT=2560x1440"
 set "SCALE=1"
+set "DLSS=off"
+set "DLSS_DIR="
+rem --- Native NVIDIA DLSS Super Resolution presets (requires nvngx_dlss.dll in game dir or DLSS_DIR):
+rem   Series S 1080p DLSS Quality (720p -> 1080p, 12 GB budget):
+rem     set "CONSOLE=series-s" & set "OUTPUT=1920x1080" & set "DLSS=quality"
+rem   Series X 4K DLSS Performance (1080p -> 4K) or Ultra-Performance (720p -> 4K):
+rem     set "CONSOLE=series-x" & set "DLSS=performance"
+rem     set "CONSOLE=series-x" & set "DLSS=ultra-performance"
 set "SMOOTH_MOTION=0"
 set "QUALITY=0"
 set "HAIR=0"
@@ -100,6 +108,8 @@ goto collect_args
 :args_done
 
 set "PS_SWITCHES="
+if /I not "%DLSS%"=="off" if not "%DLSS%"=="" set "PS_SWITCHES=%PS_SWITCHES% -Dlss %DLSS%"
+if defined DLSS_DIR set "PS_SWITCHES=%PS_SWITCHES% -DlssDir ""%DLSS_DIR%"""
 if /I "%SMOOTH_MOTION%"=="1" set "PS_SWITCHES=%PS_SWITCHES% -SmoothMotion"
 if /I "%QUALITY%"=="1" set "PS_SWITCHES=%PS_SWITCHES% -Quality"
 if /I "%HAIR%"=="1" set "PS_SWITCHES=%PS_SWITCHES% -Hair"

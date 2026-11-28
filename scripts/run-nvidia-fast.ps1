@@ -11,9 +11,12 @@ param(
     [string]$CacheDir = '',
     [ValidateSet('series-s', 'series-x')]
     [string]$Console = 'series-s',
-    [ValidateSet('1920x1080', '2560x1440')]
+    [ValidateSet('1920x1080', '2560x1440', '3840x2160')]
     [string]$Output = '1920x1080',
     [double]$Scale = 0.5,
+    [ValidateSet('off', 'quality', 'balanced', 'performance', 'ultra-performance')]
+    [string]$Dlss = 'off',
+    [string]$DlssDir = '',
     [switch]$Quality,
     [switch]$Hair,
     [switch]$SmoothMotion,
@@ -27,6 +30,7 @@ $ExePath = $null
 if (-not $RepoRoot) {
     $standaloneExe = Join-Path $LocalRepoRoot 'victory.exe'
     $localExe = Join-Path $LocalRepoRoot 'target\release\victory.exe'
+    $cargoTargetExe = if ($env:CARGO_TARGET_DIR) { Join-Path $env:CARGO_TARGET_DIR 'release\victory.exe' } else { $null }
     $fallbackRepo = 'D:\gta6-re\vicky-cgbj'
     $fallbackExe = Join-Path $fallbackRepo 'target\release\victory.exe'
     if (Test-Path $standaloneExe) {
@@ -34,6 +38,9 @@ if (-not $RepoRoot) {
         $ExePath = $standaloneExe
     } elseif (Test-Path $localExe) {
         $RepoRoot = $LocalRepoRoot
+    } elseif ($cargoTargetExe -and (Test-Path $cargoTargetExe)) {
+        $RepoRoot = $LocalRepoRoot
+        $ExePath = $cargoTargetExe
     } elseif (Test-Path $fallbackExe) {
         $RepoRoot = $fallbackRepo
         Write-Host "[run-nvidia-fast] Using existing build at $RepoRoot (build this repo with: cargo build --release -j 1 -p victory)" -ForegroundColor Yellow
@@ -300,12 +307,60 @@ if (Test-Path $SettingsFile) {
         Write-Host "[run-nvidia-fast] F1 menu settings from ${SettingsFile}: $($applied -join ' ')"
     }
 }
+# Native NVIDIA DLSS Super Resolution setup (after F1 settings so Console & preset stay consistent).
+if ($PSBoundParameters.ContainsKey('Dlss') -and $Dlss -eq 'off') {
+    Remove-Item Env:VICTORY_DLSS, Env:VICTORY_DLSS_4K -ErrorAction SilentlyContinue
+}
+$activeDlss = if ($Dlss -ne 'off') {
+    $Dlss.ToLowerInvariant()
+} elseif ($Console -eq 'series-s' -and $env:VICTORY_DLSS -and $env:VICTORY_DLSS -ne '0') {
+    $env:VICTORY_DLSS.ToLowerInvariant()
+} elseif ($Console -eq 'series-x' -and $env:VICTORY_DLSS_4K -and $env:VICTORY_DLSS_4K -ne '0') {
+    $env:VICTORY_DLSS_4K.ToLowerInvariant()
+} else {
+    'off'
+}
+$dlssSummary = 'off'
+if ($activeDlss -ne 'off') {
+    $dlssCandidates = @()
+    if ($DlssDir) { $dlssCandidates += $DlssDir }
+    if ($env:VICTORY_DLSS_DIR) { $dlssCandidates += $env:VICTORY_DLSS_DIR }
+    $dlssCandidates += (Split-Path -Parent $TitleExe)
+    $dlssCandidates += (Split-Path -Parent $ExePath)
+    $dlssCandidates += (Join-Path $LocalRepoRoot 'dlss')
+    $resolvedDlssDir = $dlssCandidates |
+        Where-Object { $_ -and (Test-Path (Join-Path $_ 'nvngx_dlss.dll')) } |
+        Select-Object -First 1
+    if ($DlssDir) {
+        $env:VICTORY_DLSS_DIR = $DlssDir
+    } elseif ($resolvedDlssDir) {
+        $env:VICTORY_DLSS_DIR = $resolvedDlssDir
+    }
+    if (-not $resolvedDlssDir) {
+        Write-Host "[run-nvidia-fast] Warning: nvngx_dlss.dll not found in game folder or -DlssDir; copy nvngx_dlss.dll next to the title exe or pass -DlssDir <folder>." -ForegroundColor Yellow
+    }
+    Remove-Item Env:VICTORY_UPSCALER, Env:VICTORY_RENDER_SCALE, Env:VICTORY_FFX_SCALE, Env:VICTORY_FSR, Env:VICTORY_FSR_4K, Env:VICTORY_FRAMEGEN -ErrorAction SilentlyContinue
+    $env:VICTORY_THIN = '0'
+    if ($Console -eq 'series-s') {
+        $env:VICTORY_DLSS = $activeDlss
+        Remove-Item Env:VICTORY_DLSS_4K -ErrorAction SilentlyContinue
+    } else {
+        $env:VICTORY_DLSS_4K = $activeDlss
+        Remove-Item Env:VICTORY_DLSS -ErrorAction SilentlyContinue
+        if (-not $PSBoundParameters.ContainsKey('Output')) {
+            Remove-Item Env:VICTORY_OUTPUT -ErrorAction SilentlyContinue
+        }
+    }
+    $dlssDirLabel = if ($env:VICTORY_DLSS_DIR) { $env:VICTORY_DLSS_DIR } else { 'unset' }
+    $dlssSummary = "$activeDlss (dir=$dlssDirLabel)"
+}
+
 # What the F1 menu shows and saves to, and how it starts this launcher again.
 $env:VICTORY_MENU_CONSOLE = $Console
 $env:VICTORY_MENU_FILE = $SettingsFile
 $env:VICTORY_MENU_PLAY = $PSCommandPath
 $menuArgs = @('-Console', $Console, '-Output', $Output, '-Scale', ([string]$Scale).Replace(',', '.'))
-foreach ($name in @('TitleExe', 'RepoRoot', 'CacheDir')) {
+foreach ($name in @('TitleExe', 'RepoRoot', 'CacheDir', 'Dlss', 'DlssDir')) {
     if ($PSBoundParameters.ContainsKey($name)) {
         $value = (Get-Variable -Name $name -ValueOnly) -replace "'", "''"
         $menuArgs += @("-$name", "'$value'")
@@ -325,7 +380,9 @@ if ($SmoothMotion) {
     $LaunchExe = $smPath
 }
 
-Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $($env:VICTORY_OUTPUT) | Scale: $($env:VICTORY_RENDER_SCALE) | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
+$outputSummary = if ($env:VICTORY_OUTPUT) { $env:VICTORY_OUTPUT } elseif ($activeDlss -ne 'off' -and $Console -eq 'series-x') { '3840x2160 (DLSS 4K)' } else { $Output }
+$scaleSummary = if ($env:VICTORY_RENDER_SCALE) { $env:VICTORY_RENDER_SCALE } elseif ($activeDlss -ne 'off') { "dlss-$activeDlss" } else { ([string]$Scale).Replace(',', '.') }
+Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $outputSummary | Scale: $scaleSummary | DLSS: $dlssSummary | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
 
 $argList = @('run')
 if (-not $DryRun) { $argList += '--execute' }
@@ -338,12 +395,14 @@ $proc = Start-Process -FilePath $LaunchExe `
     -RedirectStandardError $ErrPath `
     -PassThru `
     -WindowStyle Normal
+$null = $proc.Handle
 try { $proc.PriorityClass = 'AboveNormal' } catch {}
 
 if ($DryRun) {
     $proc.WaitForExit()
-    Write-Host "[run-nvidia-fast] DryRun exit code: $($proc.ExitCode)"
-    exit $proc.ExitCode
+    $exitCode = [int]$proc.ExitCode
+    Write-Host "[run-nvidia-fast] DryRun exit code: $exitCode"
+    exit $exitCode
 }
 
 Start-Sleep -Seconds 2
