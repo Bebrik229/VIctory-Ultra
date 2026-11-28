@@ -275,6 +275,16 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    let env_dir = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    println!("dlss_dir    : {}", status(&env_dir("VICTORY_DLSS_DIR")));
+    println!(
+        "ffx_dir     : {}",
+        status(&env_dir("VICTORY_FIDELITYFX_DIR"))
+    );
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
