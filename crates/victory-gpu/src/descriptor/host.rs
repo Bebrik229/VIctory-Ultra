@@ -285,9 +285,26 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
-    /// Lock-free tracker of title slots currently recorded in `placed`, so
-    /// non-placed slots (`None`, buffers, object textures) avoid locking `placed`.
+    /// Lock-free tracker of title slots that may be recorded in `placed`, so
+    /// non-placed slots (`None`, buffers, object textures) avoid locking `placed`
+    /// ([`spans_quick`]).
     placed_slots: Slots,
+}
+
+/// Since the last frame line: writes that left `placed` alone
+/// ([`spans_quick`]), writes that took its lock.
+pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a slot's write of no placed texture view leaves `placed` alone
+/// when the slot is not in it ([`HostHeap::placed_slots`];
+/// `VICTORY_SPANS_QUICK=0` turns it off; on by default).
+fn spans_quick() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SPANS_QUICK") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -3233,34 +3250,36 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = if placed_view.is_some() || self.placed_slots.remove(index) {
+        // (Under the slot's lock, as every write of it: whether it is in
+        // `placed_slots` changes only here.)
+        let stale = if placed_view.is_none() && !self.placed_slots.has(index) && spans_quick() {
+            SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        } else {
             use std::sync::atomic::Ordering::Relaxed;
+            SPANS_QUICK[1].fetch_add(1, Relaxed);
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
             });
             match span {
                 Some((start, end, first, held)) => {
-                    self.placed_slots.put(index);
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
+                    self.placed_slots.put(index);
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first, held);
-                    for &s in &stale {
-                        self.placed_slots.remove(s);
-                    }
                     // (Under the lock of `placed`: a later write of one of
                     // them comes by here before it makes the slot.)
                     stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
                 }
                 None => {
                     placed.forget(index);
+                    self.placed_slots.remove(index);
                     Vec::new()
                 }
             }
-        } else {
-            Vec::new()
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -3277,14 +3296,25 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
-        let was = if stride.is_some() {
-            self.buffers.put(index);
-            true
+        // Without `port_cbv` raw twins (`self.raw == 0` on the 1M NVIDIA heap),
+        // `buffer_copy(&View::Constant(..))` is always `None` and table CBVs go
+        // to 256B scratch in `draw.rs`: keeping `View::Constant` out of
+        // `buffers` and `changed` avoids wasted `heap_buffer_pass` churn.
+        let skip_cbv = matches!(view, Some(View::Constant(..)))
+            && (!crate::port_cbv::on() || self.raw == 0);
+        if skip_cbv {
+            self.buffers.remove(index);
+            self.changed.remove(index);
         } else {
-            self.buffers.remove(index)
-        };
-        if was {
-            self.changed.put(index);
+            let was = if stride.is_some() {
+                self.buffers.put(index);
+                true
+            } else {
+                self.buffers.remove(index)
+            };
+            if was {
+                self.changed.put(index);
+            }
         }
         stale
     }
@@ -5065,19 +5095,21 @@ fn buffer_srv(
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     if window.is_none() {
         if element == 0 || offset % element != 0 {
-            let pipe = crate::telemetry::active_label();
-            crate::telemetry::note_view_anomaly(
-                "srv_off_element",
-                &format!("addr={address:#x} offset={offset} element={element} fmt={}", desc.Format.0),
-            );
-            once!(
-                address = format_args!("{address:#x}"),
-                offset,
-                element,
-                format = desc.Format.0,
-                pipeline = %pipe,
-                "buffer view not on an element of its host copy"
-            );
+            if start.is_multiple_of(4) {
+                let pipe = crate::telemetry::active_label();
+                crate::telemetry::note_view_anomaly(
+                    "srv_off_element",
+                    &format!("addr={address:#x} offset={offset} element={element} fmt={}", desc.Format.0),
+                );
+                once!(
+                    address = format_args!("{address:#x}"),
+                    offset,
+                    element,
+                    format = desc.Format.0,
+                    pipeline = %pipe,
+                    "buffer view not on an element of its host copy"
+                );
+            }
             return None;
         }
         buffer.FirstElement += offset / element;
@@ -5203,19 +5235,21 @@ fn buffer_uav(
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
         if element == 0 || offset % element != 0 {
-            let pipe = crate::telemetry::active_label();
-            crate::telemetry::note_view_anomaly(
-                "uav_off_element",
-                &format!("addr={address:#x} offset={offset} element={element} fmt={}", desc.Format.0),
-            );
-            once!(
-                address = format_args!("{address:#x}"),
-                offset,
-                element,
-                format = desc.Format.0,
-                pipeline = %pipe,
-                "unordered buffer view not on an element of its host copy"
-            );
+            if start.is_multiple_of(4) {
+                let pipe = crate::telemetry::active_label();
+                crate::telemetry::note_view_anomaly(
+                    "uav_off_element",
+                    &format!("addr={address:#x} offset={offset} element={element} fmt={}", desc.Format.0),
+                );
+                once!(
+                    address = format_args!("{address:#x}"),
+                    offset,
+                    element,
+                    format = desc.Format.0,
+                    pipeline = %pipe,
+                    "unordered buffer view not on an element of its host copy"
+                );
+            }
             return None;
         }
         buffer.FirstElement += offset / element;
@@ -5973,6 +6007,48 @@ impl Copied<'_> {
         // SAFETY: within the records held; the caller's slots alone.
         let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(at), end - at) };
         changed_records(last, &records[..end - at], self.step, first, out);
+    }
+
+    /// As [`Copied::changes`] for the `count` records of title memory at
+    /// `title` (slot `first` on), 32 bytes each, read where they are, each
+    /// once ([`crate::safecopy::changed`]); `bits` is room. False when a page
+    /// of them could not be read: those before it are done, the others
+    /// stay as last seen.
+    ///
+    /// # Safety
+    /// As [`Copied::changes`]; `title` is title memory (read by a copy that
+    /// fails where a page is not there).
+    pub(crate) unsafe fn changes_in_place(&self, first: u32, title: *const u8, count: usize, bits: &mut Vec<u64>, out: &mut Vec<u32>) -> bool {
+        let at = first as usize * self.step;
+        let count = count.min(self.len.saturating_sub(at) / 32);
+        if self.step != 32 || count == 0 {
+            return true;
+        }
+        bits.clear();
+        bits.resize(count.div_ceil(64), 0);
+        // SAFETY: within the records held; the caller's slots alone.
+        let whole = unsafe { crate::safecopy::changed(title, self.at.add(at), count, bits) };
+        for (n, &word) in bits.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                out.push(first + (n * 64) as u32 + word.trailing_zeros());
+                word &= word - 1;
+            }
+        }
+        whole
+    }
+
+    /// The `count` records last seen from slot `first` on (fewer where the
+    /// heap ends).
+    ///
+    /// # Safety
+    /// As [`Copied::changes`]: no other call beside this one has any of
+    /// these slots.
+    pub(crate) unsafe fn seen(&self, first: u32, count: usize) -> &[u8] {
+        let at = (first as usize * self.step).min(self.len);
+        let len = (count * self.step).min(self.len - at);
+        // SAFETY: within the records held; the caller's slots alone.
+        unsafe { std::slice::from_raw_parts(self.at.add(at), len) }
     }
 }
 
@@ -7199,6 +7275,58 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// A write of no placed texture view forgets the slot in the spans
+    /// whether it goes by their lock or not (`spans_quick`): slots that are
+    /// in them stay marked, also one another's view made stale.
+    #[test]
+    fn writes_of_other_views_leave_the_spans_as_under_their_lock() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let marked = |slot: u32| heap.placed_slots.has(slot);
+        let at = 0x7fed_0000_0000u64;
+        let view = |address: u64, width: u32| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, width, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        assert!(heap.note_buffer(1, Some(&view(at, 64)), false).is_empty());
+        assert!(marked(1) && !marked(2));
+        // Slot 1 made stale by slot 2: out of `by_slot`, still in `first`.
+        assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
+        assert!(marked(1) && marked(2));
+        assert!(heap.placed.lock().unwrap().first.contains_key(&1));
+        // Written with no view: forgotten, under the lock, and unmarked.
+        assert!(heap.note_buffer(1, None, false).is_empty());
+        assert!(!marked(1) && !heap.placed.lock().unwrap().first.contains_key(&1));
+        // A slot never in the spans: nothing there to change.
+        assert!(heap.note_buffer(3, None, false).is_empty());
+        assert!(heap.note_buffer(2, None, false).is_empty());
+        let spans = heap.placed.lock().unwrap();
+        assert!(spans.by_slot.is_empty() && spans.by_start.is_empty() && spans.first.is_empty());
+        assert!(heap.placed_slots.all(|_| true).is_empty());
+    }
+
+    #[test]
+    fn constant_views_without_port_cbv_twins_skip_buffer_sets() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        if crate::port_cbv::on() && heap.raw != 0 {
+            return;
+        }
+        let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[12, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+        desc[10] = 0x1000;
+        let placed_buf = View::Placed(false, resource, desc);
+        heap.note_buffer(3, Some(&placed_buf), false);
+        assert!(heap.buffers.has(3));
+        heap.note_buffer(3, Some(&View::Constant(0x1007, 256)), false);
+        assert!(!heap.buffers.has(3));
+        assert!(!heap.changed.has(3));
     }
 
     #[test]

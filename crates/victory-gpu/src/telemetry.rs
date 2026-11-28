@@ -123,6 +123,9 @@ pub(crate) fn record_pipeline_drop(pipeline: This, site: &'static str) {
 pub(crate) fn note_unimpl_pipeline(slot: usize, calls: u32, decoded: &str) {
     let idx = usize::from(slot == 0x218);
     UNIMPL_PIPELINE_CALLS[idx].fetch_add(1, Relaxed);
+    if decoded == "throttled" {
+        return;
+    }
     emit_jsonl(|out| {
         let _ = write!(
             out,
@@ -136,13 +139,27 @@ pub(crate) fn note_unimpl_pipeline(slot: usize, calls: u32, decoded: &str) {
 }
 
 pub(crate) fn note_view_anomaly(kind: &'static str, detail: &str) {
+    static SEEN: Mutex<BTreeMap<(&'static str, String), u64>> = Mutex::new(BTreeMap::new());
     let pipe = active_label();
+    let count = {
+        let mut map = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 256 && !map.contains_key(&(kind, pipe.clone())) {
+            return;
+        }
+        let n = map.entry((kind, pipe.clone())).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if !matches!(count, 1 | 10 | 100 | 1_000) {
+        return;
+    }
     emit_jsonl(|out| {
         let _ = write!(
             out,
-            "{{\"kind\":\"view_anomaly\",\"frame\":{},\"anomaly\":\"{}\",\"pipeline\":\"{}\",\"detail\":\"{}\"}}",
+            "{{\"kind\":\"view_anomaly\",\"frame\":{},\"anomaly\":\"{}\",\"count\":{},\"pipeline\":\"{}\",\"detail\":\"{}\"}}",
             crate::frame::current(),
             json_escape(kind),
+            count,
             json_escape(&pipe),
             json_escape(detail)
         );

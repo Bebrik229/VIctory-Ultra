@@ -61,11 +61,26 @@ pub(crate) enum Role {
     /// Resolves the traced reflections (`CS_TemporalResolve2_Opaque`,
     /// `CS_TemporalResolve1_Alpha`).
     Reflect,
+    /// Gives the reflection rays that found nothing the sky's light
+    /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
+    Miss,
 }
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     role_in(container, reflect_in())
+}
+
+/// `CS_RayMiss_` and the eight hex digits of a variant's hash.
+fn is_miss(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RayMiss_";
+    container.windows(NAME.len() + 8).enumerate().any(|(i, w)| {
+        w.starts_with(NAME)
+            && w[NAME.len()..].iter().all(u8::is_ascii_hexdigit)
+            && !container
+                .get(i + NAME.len() + 8)
+                .is_some_and(|b| b.is_ascii_alphabetic() && !b.is_ascii_hexdigit())
+    })
 }
 
 /// [`role`], with the texts that name the reflections' resolves (looked
@@ -80,11 +95,58 @@ fn role_in(container: &[u8], reflect_in: &[String]) -> Option<Role> {
         Some(Role::Air)
     } else if has(b"CS_ReconstructRaymarchClassified") {
         Some(Role::March)
+    } else if is_miss(container) {
+        Some(Role::Miss)
     } else if reflect_in.iter().any(|name| has(name.as_bytes())) {
         Some(Role::Reflect)
     } else {
         None
     }
+}
+
+/// The miss program's first root constant: which surfaces its rays are of.
+pub(crate) const MISS_OPAQUE: u32 = 0;
+pub(crate) const MISS_ALPHA: u32 = 1;
+
+fn raymiss_keep() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"))
+}
+
+const fn sky_miss_left_out_for(
+    role: Option<Role>,
+    builder_runs: bool,
+    keep: bool,
+    first_constant: Option<u32>,
+) -> bool {
+    matches!(role, Some(Role::Miss))
+        && !builder_runs
+        && !keep
+        && matches!(first_constant, Some(MISS_OPAQUE | MISS_ALPHA))
+}
+
+/// Whether a dispatch of `role` with `first_constant` is the reflections' miss
+/// program (`sr_tracing:CS_RayMiss`) for opaque (`0`) or transparent (`1`)
+/// surfaces without ray-tracing structures, which is left out unless
+/// `VICTORY_RAYMISS_KEEP=1`. Water's dispatches still run.
+pub(crate) fn sky_miss_left_out(role: Option<Role>, first_constant: Option<u32>) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    if !sky_miss_left_out_for(
+        role,
+        crate::pipeline::builder_runs(),
+        raymiss_keep(),
+        first_constant,
+    ) {
+        return false;
+    }
+    if SKIPPED.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            first_constant,
+            "reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)"
+        );
+    }
+    true
 }
 
 /// Root parameter and place in its table, in dwords.
@@ -865,7 +927,7 @@ pub(crate) fn after(
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
-    if role == Role::March || role == Role::Air && air() == 0.0 {
+    if role == Role::March || role == Role::Miss || role == Role::Air && air() == 0.0 {
         return false;
     }
     if role == Role::Reflect {
@@ -952,7 +1014,7 @@ pub(crate) fn after(
                 views.size[1].div_ceil(8),
                 views.slices.div_ceil(2),
             ),
-            Role::March => {}
+            Role::March | Role::Miss => {}
             Role::Reflect => {
                 let groups = views.size.map(|size| size.div_ceil(8));
                 if let Some((args, _, pso)) = indirect {
@@ -1139,6 +1201,25 @@ mod tests {
             role(b"CS_ReconstructRaymarchClassifiedNoAlpha_2d384eab"),
             Some(Role::March)
         );
+        assert_eq!(
+            role(b"..CS_RayMiss_de6b91a6_Wrapped.."),
+            Some(Role::Miss)
+        );
+        assert_eq!(
+            role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."),
+            None
+        );
+        assert_eq!(
+            role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."),
+            None
+        );
+        assert!(sky_miss_left_out_for(Some(Role::Miss), false, false, Some(0)));
+        assert!(sky_miss_left_out_for(Some(Role::Miss), false, false, Some(1)));
+        assert!(!sky_miss_left_out_for(Some(Role::Miss), false, false, Some(2)));
+        assert!(!sky_miss_left_out_for(Some(Role::Miss), false, false, None));
+        assert!(!sky_miss_left_out_for(Some(Role::Miss), true, false, Some(0)));
+        assert!(!sky_miss_left_out_for(Some(Role::Miss), false, true, Some(0)));
+        assert!(!sky_miss_left_out_for(Some(Role::Resolve), false, false, Some(0)));
         let reflect = ["ResolveA".to_owned(), "ResolveB".to_owned()];
         assert_eq!(role_in(b"..ResolveA_1..", &reflect), Some(Role::Reflect));
         assert_eq!(role_in(b"..ResolveB..", &reflect), Some(Role::Reflect));

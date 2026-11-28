@@ -317,13 +317,18 @@ impl Shader {
 #[cfg(windows)]
 mod motion_blur;
 
-/// `VICTORY_EXPORT_CLAMP` (on by default unless `=0`): pixel shaders of
-/// pipelines with no 32-bit float target get [`Shader::translated_clamped`]
-/// (float exports held at ±65504 so `+Inf` never explodes bloom or DLSS).
+/// `VICTORY_EXPORT_CLAMP`: pixel shaders of pipelines with no 32-bit float
+/// target get [`Shader::translated_clamped`] (float exports held at ±65504).
+/// Off by default when `VICTORY_NAN_SCRUB` is active (which scrubs both `NaN`
+/// and `±Inf` to `0.0` without saturating single RGB channels to `+65504`
+/// rainbow glints); explicitly setting `VICTORY_EXPORT_CLAMP=1` forces it on.
 #[cfg(windows)]
 pub(crate) fn export_clamp_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EXPORT_CLAMP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_EXPORT_CLAMP") {
+        Some(v) => v != "0" && !v.is_empty(),
+        None => std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "0"),
+    })
 }
 
 #[cfg(windows)]

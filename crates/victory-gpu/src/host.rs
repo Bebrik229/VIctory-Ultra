@@ -515,12 +515,16 @@ fn sweep() {
     crate::book::check();
     mark(0);
     crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
-    }
     mark(1);
     let memory = host().and_then(|h| h.video_memory());
     mark(2);
+    static BY_ROOM: OnceLock<bool> = OnceLock::new();
+    let by_room = *BY_ROOM.get_or_init(|| {
+        std::env::var_os("VICTORY_SWEEP_PRESS_BY_ROOM").is_none_or(|v| v != "0")
+    });
+    if crate::residency::pressured() || (by_room && !crate::resource::room(memory)) {
+        trim_spare_chunks();
+    }
     crate::pool::room(memory);
     mark(3);
     crate::pipeline::trim_library();

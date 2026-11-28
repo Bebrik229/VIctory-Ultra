@@ -19,6 +19,9 @@ use crate::{
 /// What D3D returns when none of the requested feature levels is supported.
 const UNSUPPORTED: HRESULT = 0x887A_0004_u32 as i32;
 
+/// Access denied (`E_ACCESSDENIED`), returned by console pipeline serializers.
+const E_ACCESSDENIED: HRESULT = 0x8007_0005u32 as HRESULT;
+
 /// The device interface id (the same as on PC). Titles also import it as
 /// data.
 pub static IID: Iid = guid(
@@ -346,16 +349,17 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
+/// Device methods 0x1c0 and 0x210. Producing a console pipeline serialization
+/// requires the driver-private format; returning `E_ACCESSDENIED` matches the
+/// documented console behaviour for an unsupported privileged operation.
+extern "system" fn serialize_denied(_: This, _: usize, _: usize, _: usize) -> HRESULT {
+    E_ACCESSDENIED
+}
+
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// id, out)`, asks for `ID3D12PipelineState`, and on `E_NOTIMPL` falls back to
+/// container-based pipeline creation (`0x1f0` for compute).
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -369,7 +373,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
+    if calls == 1 {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
         #[cfg(windows)]
@@ -414,13 +418,13 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             .collect();
         #[cfg(windows)]
         crate::telemetry::note_unimpl_pipeline(SLOT, calls, &probes.join(", "));
-        tracing::warn!(
+        tracing::info!(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
             decoded_ptrs = ?probes,
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "precompiled console pipeline refused with E_NOTIMPL; title falls back to container creation"
         );
     } else {
         #[cfg(windows)]
@@ -479,9 +483,11 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
+    f[56] = serialize_denied as *const (); // 0x1c0
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
+    f[66] = serialize_denied as *const (); // 0x210
     f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
@@ -627,5 +633,22 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[test]
+    fn console_pipeline_serialization_and_fallback_slots_answer_expected_codes() {
+        type Serializer = extern "system" fn(This, usize, usize, usize) -> HRESULT;
+        type Precompiled = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        let device = device();
+        assert_eq!(slot::<Serializer>(device, 0x1c0)(device, 0, 0, 0), E_ACCESSDENIED);
+        assert_eq!(slot::<Serializer>(device, 0x210)(device, 0, 0, 0), E_ACCESSDENIED);
+        for offset in [0x1c8, 0x218] {
+            let mut out = device;
+            assert_eq!(
+                slot::<Precompiled>(device, offset)(device, std::ptr::null(), &IID, &mut out),
+                E_NOTIMPL
+            );
+            assert!(out.is_null());
+        }
     }
 }

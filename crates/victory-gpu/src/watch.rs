@@ -1190,6 +1190,28 @@ fn guard_blocks_parallel(spans: &[(usize, usize)]) -> (Vec<usize>, bool) {
     (out, any_some)
 }
 
+/// Of `spans`, the sub-ranges whose blocks are clean or known absent now:
+/// blocks left open (for example because an alias has a kernel or DirectStorage
+/// write under way) are excluded so `Journal::ahead` never caches them as clean.
+fn clean_spans(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let g = guards_shared();
+    let mut out = Vec::new();
+    for &(first, last) in spans {
+        let mut start = None;
+        for block in first..last {
+            if g.clean.contains(block) || g.absent.contains(block) {
+                start.get_or_insert(block);
+            } else if let Some(s) = start.take() {
+                out.push((s, block));
+            }
+        }
+        if let Some(s) = start {
+            out.push((s, last));
+        }
+    }
+    out
+}
+
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_once_submission(ranges, &[]);
 }
@@ -1345,7 +1367,7 @@ pub(crate) fn ask_once_submission(ranges: &[(usize, usize)], guarded_in: &[(usiz
         written.extend(blocks.iter().map(|&b| (b, WHOLE)));
         armed.extend(blocks);
         if mode == 1 && any_some {
-            asked.extend(merged);
+            asked.extend(clean_spans(&merged));
         }
         early_found(&armed, found, false);
     }
@@ -1355,7 +1377,7 @@ pub(crate) fn ask_once_submission(ranges: &[(usize, usize)], guarded_in: &[(usiz
         extra_armed = blocks;
         early_found(&extra_armed, extra_armed.len() as u64, false);
         if mode == 1 && any_some && !asked.is_empty() {
-            asked.extend(extra_merged);
+            asked.extend(clean_spans(&extra_merged));
         }
     }
     note_hot(&written);
@@ -1470,7 +1492,7 @@ pub(crate) fn ask_once_guarded(ranges: &[(usize, usize)]) {
         }
         if mode == 1 && j.kept && any_some {
             let mut ahead = j.ahead.take();
-            ahead.extend(merged);
+            ahead.extend(clean_spans(&merged));
             j.ahead.set(ahead);
         }
     }
@@ -3466,7 +3488,7 @@ fn protect_run(g: &Guards, from: usize, to: usize, claims: &mut Claims) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to);
-    cover(g, from, to, Some(claims));
+    cover_range(g, from, to, Some(claims));
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -3523,7 +3545,7 @@ fn protect(g: &Guards, from: usize, to: usize) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to);
-    cover(g, from, to, None);
+    cover_range(g, from, to, None);
 }
 
 /// Views of one page past which its views are not guarded together.
@@ -3571,6 +3593,38 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
         }
     }
     all
+}
+
+/// Guards every other view of the protected blocks in `[from, to)`, then marks
+/// a block clean only if all of its aliases could be guarded (`136e39d09a14`).
+/// Marking `clean` after alias protection ensures concurrent `guard_shared`
+/// readers never observe a block as clean while an alias is still open for a
+/// kernel or DirectStorage write.
+fn cover_range(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) {
+    let mut uncovered: Vec<usize> = Vec::new();
+    for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
+        let block = page / BLOCK;
+        if !g.protected.contains(block) {
+            continue; // not there, or not ours to guard
+        }
+        #[cfg(feature = "diagnostics")]
+        ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        g.aliased.insert(block);
+        let mut covered = true;
+        for other in others {
+            covered &= protect_alias(g, other / BLOCK, claims.as_deref_mut());
+        }
+        if !covered {
+            g.clean.remove(block);
+            uncovered.push(block);
+        }
+    }
+    uncovered.sort_unstable();
+    for block in from..to {
+        if g.protected.contains(block) && uncovered.binary_search(&block).is_err() {
+            g.clean.insert(block);
+        }
+    }
 }
 
 /// Makes `block` read-only: another view of a page a copy is about to take
@@ -3654,7 +3708,6 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     };
     let note = |g: &Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
-        g.clean.insert_all(from..to);
         for block in from..to {
             KNOWN_VIEW.set(block);
         }
@@ -4248,6 +4301,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::shadow::write_combined_freed(at, len);
     let first = at / BLOCK;
     let clear_end = if len != 0 {
         at.saturating_add(len).div_ceil(BLOCK)
@@ -5702,6 +5756,50 @@ mod tests {
         unsafe { ((two + 8) as *mut u8).write(1) };
         assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// While a kernel or DirectStorage write is under way on another mapping of
+    /// a page, taking the page through its tracked mapping leaves it changed
+    /// until the write ends, and aliasing a busy mapping onto a guarded page
+    /// marks the tracked page changed (`136e39d09a14`).
+    #[test]
+    fn a_busy_alias_leaves_the_page_changed() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let (section, a, b) = two_views(BLOCK);
+        let t = track(a, BLOCK, true).expect("views are tracked");
+        assert_eq!(t.take(a, a + BLOCK), [(a, a + BLOCK)]);
+        assert!(t.take(a, a + BLOCK).is_empty());
+        let write = kernel_writing(b, 16);
+        assert_eq!(t.take(a, a + BLOCK), [(a, a + BLOCK)], "busy alias marks page changed");
+        assert_eq!(t.take(a, a + BLOCK), [(a, a + BLOCK)], "take must leave the page changed");
+        // SAFETY: the second view of the page, kept open by `write`.
+        unsafe { (b as *mut u32).write_volatile(0x1234) };
+        assert_eq!(t.take(a, a + BLOCK), [(a, a + BLOCK)]);
+        drop(write);
+        assert_eq!(t.take(a, a + BLOCK), [(a, a + BLOCK)]);
+        assert!(t.take(a, a + BLOCK).is_empty(), "taken once the write ended");
+
+        // Aliasing a busy mapping to a guarded one marks the guarded page changed.
+        // SAFETY: a third view of the same section.
+        let c = unsafe { MapViewOfFile(section as _, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize };
+        assert_ne!(c, 0);
+        title_memory_remapped(c, BLOCK);
+        let busy_c = kernel_writing(c, 16);
+        crate::inplace::title_memory_view(c, BLOCK, section, 0);
+        assert_eq!(
+            t.take(a, a + BLOCK),
+            [(a, a + BLOCK)],
+            "aliasing a busy page marks the tracked one"
+        );
+        assert_eq!(
+            t.take(a, a + BLOCK),
+            [(a, a + BLOCK)],
+            "page stays changed while the new alias is busy"
+        );
+        drop(busy_c);
+        assert_eq!(t.take(a, a + BLOCK), [(a, a + BLOCK)]);
+        assert!(t.take(a, a + BLOCK).is_empty());
+        drop_views(section, &[a, b, c], BLOCK);
     }
 
     /// What shaders wrote, put in past the guards and told at one view, is

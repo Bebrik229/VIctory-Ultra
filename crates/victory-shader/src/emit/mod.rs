@@ -713,7 +713,7 @@ fn emit_any(
     // paired form, each console wave run by one host wave (`paired`; `VICTORY_WAVE_PAIRS=0`
     // turns it off).
     let refused = match &r {
-        Ok((_, wave)) => *wave == Some(64),
+        Ok((_, wave)) => too_wide(*wave),
         Err(e) => matches!(e, ShaderError::Unsupported { .. }),
     };
     if refused
@@ -749,6 +749,12 @@ pub(crate) fn base_switch(name: &'static str) -> bool {
 fn pairs_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| base_switch("VICTORY_WAVE_PAIRS_FIRST"))
+}
+
+/// Whether a translation asks for wider waves than the host's: 64 lanes on a host of
+/// 32-lane waves, which [`emit`] refuses.
+fn too_wide(wave: Option<u32>) -> bool {
+    wave == Some(64) && lower::host_max_wave() == 32
 }
 
 /// (cool_fox 8cc31ab, D1 T3) `VICTORY_WAVE64_REFUSE` (default 1; =0: a 64-lane result is
@@ -870,7 +876,7 @@ fn emit_forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if let Ok((shader, wave)) = local
-            && wave != Some(64)
+            && !too_wide(wave)
         {
             if std::env::var_os("VICTORY_WAVE_LOG").is_some() {
                 eprintln!("WAVE-NATIVE local 32-lane waves (allocation idiom)");
@@ -910,7 +916,7 @@ fn emit_forms(
     // ([`ir::without_early_outs`]), which is what usually keeps the whole
     // body from being a block every lane runs.
     let stuck = match &original {
-        Ok((_, wave)) => *wave == Some(64),
+        Ok((_, wave)) => too_wide(*wave),
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
@@ -927,7 +933,7 @@ fn emit_forms(
                 }
             }
         };
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if !too_wide(*wave));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -1038,7 +1044,7 @@ fn emit_forms(
             if pairs_on() && pairs_first() {
                 let again = paired(c, native, p, io, res);
                 report("paired lanes, before an approximate form", &again);
-                if again.is_ok() {
+                if done(&again) {
                     return again;
                 }
             }
@@ -1194,8 +1200,8 @@ fn emit_forms(
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
-                Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                Ok((_, wave)) if !too_wide(wave) => again,
+                _ => emit_program(c, native, p, st, io, res),
             }
         }
         other => other,
@@ -1213,7 +1219,7 @@ fn emit_forms(
     // (cool_fox 8cc31ab; `VICTORY_WAVE64_REFUSE=0`: handed over as a 64-lane shader, which
     // the driver then refuses, as victory-dev before D1)
     let supported = |(shader, wave): (HostShader, Option<u32>)| {
-        if wave == Some(64) && lower::host_max_wave() == 32 && wave64_refuse() {
+        if too_wide(wave) && wave64_refuse() {
             Err(ShaderError::Unsupported {
                 offset: 0,
                 what: "no wave32 lowering for this wave64 program",

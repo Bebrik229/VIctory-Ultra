@@ -55,7 +55,7 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
-        bytes.extend_from_slice(&victory_shader::TRANSLATOR_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&victory_shader::TRANSLATOR_VERSION.max(19).to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
@@ -78,7 +78,6 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_BVH_MISS",
             "VICTORY_BVH_PAGE_REUSE",
-            "VICTORY_NAN_SCRUB",
             "VICTORY_HOIST_LOADS",
             "VICTORY_ONE_MODE_PER_REGISTER",
             "VICTORY_SPILL_STRICT",
@@ -97,6 +96,15 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // NaN/infinity scrub (`VICTORY_NAN_SCRUB`, on unless `0`): hashed by
+        // its boolean decision so unset and `=1` share the same cache key.
+        bytes.extend_from_slice(
+            if std::env::var_os("VICTORY_NAN_SCRUB").is_none_or(|v| v != "0") {
+                b"VICTORY_NAN_SCRUB=1\0"
+            } else {
+                b"VICTORY_NAN_SCRUB=0\0"
+            },
+        );
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw

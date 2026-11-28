@@ -731,11 +731,11 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
-    format: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
-    row_pitch: u32,
+    pub(crate) format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) row_pitch: u32,
 }
 
 /// Exact bytes a texture-to-buffer readback changes inside the full native
@@ -1913,24 +1913,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: sized to `1.5x` the peak render-target bytes observed this
+/// run (at least 256 MiB, capped at `VICTORY_CARD_ROOM_FOR_TARGETS_MB`,
+/// default 3,072 MiB; setting that switch explicitly keeps a flat cap), less
+/// what such copies hold now.
 ///
-/// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
-/// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
-/// on, none of them idle (run 198's census). They are made with no room
-/// test, in the same frame as the card copies of title buffers (762 MB),
-/// after the texture queue has filled the card to its line with textures
-/// written while the world loaded (7.3 GB of them at the first world frame
-/// of run 193, of which 2.3 GB were let go again within 13 seconds). The
-/// card then stood at 99 to 100.5 % of its budget, buffer copies were
-/// turned down for good (31 of 95 made: the frame 355 ms where 95 give
-/// 238), and the queue was refused from the first world frame on. With
-/// their room kept, the queue stops that much earlier while the world
-/// loads and gets it back as the targets are made.
+/// Once the world's render targets hold at least `(most / 4).min(1 GiB)` and
+/// have not grown by 64 MiB for `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS`
+/// (20,000; 0: never settles), the remaining reserve is released to `0` and
+/// logged; growth of 64 MiB in a new scene restores it for another settle
+/// window.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
@@ -1938,9 +1933,106 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
+    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let settle = *SETTLE.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(20_000)
+    });
+    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let flat = *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some());
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    // The most the targets have held this run: what the room is sized by
+    // (`targets_kept_from_peak`), unless the switch above set it flat.
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+    let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
+    // The targets' bytes at their last change of 64 MiB or more, and when
+    // they last grew by that much.
+    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms();
+    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
+    let (last, since) = targets_seen(last, since, targets, now);
+    GREW[0].store(last, Relaxed);
+    GREW[1].store(since, Relaxed);
+    let still_ms = now.saturating_sub(since);
+    let settled = targets_settled(most, targets, still_ms, settle);
+    static SETTLED: AtomicBool = AtomicBool::new(false);
+    if settled != SETTLED.swap(settled, Relaxed) {
+        let base_kept = if flat {
+            most.saturating_sub(targets)
+        } else {
+            targets_kept_from_peak(most, targets, peak)
+        };
+        if settled {
+            tracing::info!(
+                targets_mib = targets >> 20,
+                peak_mib = peak >> 20,
+                released_mib = base_kept >> 20,
+                settle_ms = settle,
+                "render-target reserve settled; releasing reserve to texture budget"
+            );
+        } else {
+            tracing::info!(
+                targets_mib = targets >> 20,
+                peak_mib = peak >> 20,
+                kept_mib = base_kept >> 20,
+                "render-target growth resumed; restoring render-target reserve"
+            );
+        }
+    }
+    if flat {
+        targets_kept(most, targets, still_ms, settle)
+    } else if settled {
+        0
+    } else {
+        targets_kept_from_peak(most, targets, peak)
+    }
+}
+
+/// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
+/// when they last grew by 64 MiB (`since`, ms), with `targets` now: a fall
+/// of 64 MiB lowers the record (so that growing back counts as growth), a
+/// growth of 64 MiB raises it and restarts the clock.
+#[cfg(any(windows, test))]
+fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
+    const STEP: u64 = 64 << 20;
+    if targets >= last.saturating_add(STEP) {
+        (targets, now)
+    } else if targets.saturating_add(STEP) <= last {
+        (targets, since)
+    } else {
+        (last, since)
+    }
+}
+
+/// Whether world render targets have reached `(most / 4).min(1 GiB)` and
+/// gone `settle` ms without growing by 64 MiB (`settle` 0: never settles).
+#[cfg(any(windows, test))]
+fn targets_settled(most: u64, targets: u64, still_ms: u64, settle: u64) -> bool {
+    let world_floor = (most / 4).min(1 << 30);
+    settle > 0 && most > 0 && targets >= world_floor && still_ms >= settle
+}
+
+/// What [`targets_room_kept`] keeps of a flat `most`: what the targets do not
+/// hold yet, or nothing once [`targets_settled`] holds.
+#[cfg(any(windows, test))]
+fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+    if targets_settled(most, targets, still_ms, settle) {
+        0
+    } else {
+        most.saturating_sub(targets)
+    }
+}
+
+/// What [`targets_room_kept`] keeps of `most` without the flat switch: half
+/// as much again as the targets have held at their most (`peak`), and at
+/// least 256 MiB, never more than `most`.
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+    const LEAST: u64 = 256 << 20;
+    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2229,6 +2321,80 @@ fn sweep_batch(all: &std::collections::BTreeSet<usize>, from: usize, limit: usiz
     batch.take(limit).copied()
 }
 
+/// `VICTORY_TEXTURE_SOFT_MB`: past this many bytes of host copies of
+/// textures the title fills, the sweep lets go of those idle
+/// [`SOFT_IDLE_MS`] and more down to it ([`soft_keep`]). Unset: none.
+/// Unlike `VICTORY_TEXTURE_BUDGET_MB` it never refuses a new copy.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn soft_budget() -> Option<u64> {
+    static SOFT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SOFT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_SOFT_MB").ok()?.trim().parse::<u64>().ok()?;
+        (mb > 0).then_some(mb << 20)
+    })
+}
+
+/// Idle time of a copy that may go past the soft budget.
+#[cfg(any(windows, test))]
+const SOFT_IDLE_MS: u64 = 5_000;
+
+/// Sweeps that went past the soft budget ([`soft_budget`]), since the start.
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The sweep's idle time and bytes at most (`kept`) with `filled` bytes of
+/// copies against a soft budget of `soft`: under it as they are; over it,
+/// the copies idle [`SOFT_IDLE_MS`] go down to it at least, and what the
+/// card's own rule lets go as well.
+#[cfg(any(windows, test))]
+fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
+    let (idle_ms, most) = kept;
+    if filled <= soft {
+        return kept;
+    }
+    let over = filled - soft;
+    if idle_ms > SOFT_IDLE_MS {
+        (SOFT_IDLE_MS, over)
+    } else {
+        (idle_ms, most.max(over))
+    }
+}
+
+/// Idle window (1-5 s) after which placed host textures whose title pages were
+/// completely unmapped are reclaimed under host memory or VRAM pressure instead
+/// of staying resident for 600 s (`VICTORY_HOST_TEXTURE_SWEEP=0` disables).
+#[cfg(windows)]
+fn unmapped_texture_idle_ms(memory: Option<[u64; 4]>) -> Option<u64> {
+    if !crate::residency::host_texture_sweep_on() {
+        return None;
+    }
+    let host_ms = crate::residency::host_texture_idle_ms();
+    let vram_ms = memory.and_then(|[budget, used, ..]| {
+        if budget == 0 {
+            return None;
+        }
+        let weighed = used.saturating_sub(crate::pool::texture_room())
+            + crate::shadow::card_room_kept()
+            + targets_room_kept();
+        let line = budget / 100 * room_percent();
+        if weighed >= line || used >= budget {
+            Some(1_000)
+        } else if weighed >= budget / 4 * 3 {
+            Some(5_000)
+        } else {
+            None
+        }
+    });
+    match (host_ms, vram_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2261,6 +2427,19 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Past the soft budget the copies idle for a while go down to it, as on
+    // a full card; nothing is refused for it ([`room`] stands).
+    let (idle_ms, most) = match soft_budget() {
+        Some(soft) => {
+            let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+            let kept = soft_keep(filled, soft, (idle_ms, most));
+            if kept != (idle_ms, most) {
+                SOFT_SWEEPS.fetch_add(1, Relaxed);
+            }
+            kept
+        }
+        None => (idle_ms, most),
+    };
     // Copies of title buffers made past the card's room line
     // (`VICTORY_CARD_BUFFERS_FIRST=1`): that many bytes of the textures idle
     // longest go now, those idle a second and more.
@@ -2270,9 +2449,13 @@ pub(crate) fn let_go_idle() {
     } else {
         (idle_ms, most)
     };
+    // Under host memory or VRAM pressure, placed textures whose title memory is
+    // no longer mapped at all are reclaimed after 1-5 s without disturbing
+    // mapped, hot textures' 600 s cache or starving VRAM `most` eviction.
+    let unmapped_idle = unmapped_texture_idle_ms(memory);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
-    let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let (mut went, mut bytes, mut card_bytes, mut first) = (0u64, 0u64, 0u64, None);
     let all = textures();
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| {
@@ -2313,8 +2496,8 @@ pub(crate) fn let_go_idle() {
     const PART: usize = 8192;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let part = if most != u64::MAX {
-        0
-    } else if whole || idle_ms < 60_000 {
+        if unmapped_idle.is_some() { PART } else { 0 }
+    } else if whole || (idle_ms < 60_000 && unmapped_idle.is_none()) {
         usize::MAX
     } else {
         PART
@@ -2322,34 +2505,67 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in sweep_batch(&all, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
+    for (from_batch, at) in sweep_batch(&all, from, part)
+        .map(|at| (true, at))
+        .chain(by_age.iter().map(|&(_, at)| (false, at)))
+    {
+        if !from_batch && card_bytes >= most {
             break;
         }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if from_batch && card_bytes >= most && unmapped_idle.is_none() {
+            break;
+        }
+        if from_batch {
+            looked += 1;
+            if part == PART {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            }
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
             continue;
         }
+        let card_eligible = (!from_batch || most == u64::MAX)
+            && card_bytes < most
+            && crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+        let unmapped_eligible = !card_eligible
+            && unmapped_idle.is_some_and(|u_ms| {
+                // All of the placed texture's range, not just its first page:
+                // a smaller-but-mapped part would be lost with the copy. With
+                // neither end committed this is two queries and no walk
+                // (`texture::mapped_bytes`); a mapped first page answers at once.
+                crate::host::long_ago(used, u_ms, IDLE_FRAMES)
+                    && r.host.placed.load(Relaxed)
+                    && footprint(&r.desc).is_some_and(|f| {
+                        f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
+                    })
+            });
+        if !card_eligible && !unmapped_eligible {
+            continue;
+        }
+        let min_idle_ms = if card_eligible {
+            idle_ms
+        } else {
+            unmapped_idle.unwrap_or(idle_ms)
+        };
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                crate::host::long_ago(r.host.used.load(Relaxed), min_idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
                 // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
+                // state of the texture let go (it says "uploaded"), and
+                // clearing `used` keeps future sweeps from re-querying it.
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None
@@ -2361,6 +2577,13 @@ pub(crate) fn let_go_idle() {
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
             bytes += host.bytes;
+            if card_eligible {
+                card_bytes += host.bytes;
+            }
+            if unmapped_eligible {
+                HOST_PRESSURE[0].fetch_add(1, Relaxed);
+                HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+            }
             if first.is_none() {
                 first = Some(at);
             }
@@ -2414,6 +2637,20 @@ pub(crate) fn room_given(bytes: u64) {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Host copies of unmapped placed textures the sweep let go early under host
+/// or VRAM pressure, and their bytes, since the start.
+#[cfg(windows)]
+static HOST_PRESSURE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn host_pressure_reclaimed() -> [u64; 2] {
+    [
+        HOST_PRESSURE[0].load(std::sync::atomic::Ordering::Relaxed),
+        HOST_PRESSURE[1].load(std::sync::atomic::Ordering::Relaxed),
+    ]
+}
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the
@@ -5019,6 +5256,43 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn room_for_targets_is_sized_by_peak_and_given_up_once_settled() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // Series S / 720p profile: targets stay at 390 MB, keeping 195 MB (1.5x peak - targets).
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB), 325 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
+        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+
+        // Before the world (< (most / 4).min(1 GiB) = 768 MiB): never settles prematurely.
+        assert!(!targets_settled(most, 652 * MIB, 300_000, 20_000));
+        assert_eq!(targets_kept(most, 652 * MIB, 300_000, 20_000), 2420 * MIB);
+        // World render targets at DLSS / 1080p / 1440p (>= 768 MiB) settle after 20 s.
+        assert_eq!(targets_kept(most, 1185 * MIB, 25_000, 20_000), 0);
+        assert_eq!(targets_kept(most, 2083 * MIB, 5_000, 20_000), 989 * MIB);
+        assert_eq!(targets_kept(most, 2432 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept(most, 2432 * MIB, 600_000, 0), 640 * MIB);
+
+        // Growth of 64 MiB restarts the settle clock; smaller jitter does not.
+        assert_eq!(targets_seen(2000 * MIB, 1_000, 2050 * MIB, 9_000), (2000 * MIB, 1_000));
+        assert_eq!(targets_seen(2000 * MIB, 1_000, 2064 * MIB, 9_000), (2064 * MIB, 9_000));
+        let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
+        assert_eq!((last, since), (1000 * MIB, 1_000));
+        assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+    }
+
+    #[test]
+    fn past_the_soft_budget_idle_copies_go_down_to_it() {
+        let gb = 1u64 << 30;
+        assert_eq!(soft_keep(6 * gb, 7 * gb, (600_000, u64::MAX)), (600_000, u64::MAX));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (600_000, u64::MAX)), (SOFT_IDLE_MS, 2 * gb));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (1_500, 3 * gb)), (1_500, 3 * gb));
+        assert_eq!(soft_keep(9 * gb, 7 * gb, (5_000, gb)), (5_000, 2 * gb));
     }
 
     /// A placed texture viewed from a later level has a host copy of that
