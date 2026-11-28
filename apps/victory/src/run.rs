@@ -258,13 +258,6 @@ pub fn run(
         }
         series_s_upscaler(&cfg, title_dir, preset, series_s_dlss.is_some())?;
     }
-    if fidelityfx::serving() && std::env::var_os("VICTORY_THIN").is_some_and(|v| v != "0") {
-        tracing::info!(
-            "FidelityFX/DLSS active: setting VICTORY_THIN=0 so command lists keep direct host backing"
-        );
-        // SAFETY: before any D3D12 command list or title thread is created.
-        unsafe { std::env::set_var("VICTORY_THIN", "0") };
-    }
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in

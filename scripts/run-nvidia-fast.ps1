@@ -340,7 +340,6 @@ if ($activeDlss -ne 'off') {
         Write-Host "[run-nvidia-fast] Warning: nvngx_dlss.dll not found in game folder or -DlssDir; copy nvngx_dlss.dll next to the title exe or pass -DlssDir <folder>." -ForegroundColor Yellow
     }
     Remove-Item Env:VICTORY_UPSCALER, Env:VICTORY_RENDER_SCALE, Env:VICTORY_FFX_SCALE, Env:VICTORY_FSR, Env:VICTORY_FSR_4K, Env:VICTORY_FRAMEGEN -ErrorAction SilentlyContinue
-    $env:VICTORY_THIN = '0'
     if ($Console -eq 'series-s') {
         $env:VICTORY_DLSS = $activeDlss
         Remove-Item Env:VICTORY_DLSS_4K -ErrorAction SilentlyContinue

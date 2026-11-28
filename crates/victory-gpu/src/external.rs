@@ -3,7 +3,6 @@
 //! the host device, a title texture's host copy in the state the library is
 //! told, and the host list itself.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -12,61 +11,6 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use crate::object::This;
-
-/// Per-host-list state tracker for textures bound through [`Recording`].
-/// Cleared automatically whenever a [`crate::host::HostList`] resets (its
-/// epoch advances or `has_recorded_work()` is false).
-static TRACKED_STATES: OnceLock<Mutex<HashMap<usize, (u64, HashMap<usize, u32>)>>> =
-    OnceLock::new();
-
-fn states_map() -> &'static Mutex<HashMap<usize, (u64, HashMap<usize, u32>)>> {
-    TRACKED_STATES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn host_list_key(host: &crate::host::HostList) -> usize {
-    std::ptr::from_ref(host) as usize
-}
-
-fn sync_tracked_list(host: &crate::host::HostList) {
-    let key = host_list_key(host);
-    let epoch = host.epoch();
-    let empty = !host.has_recorded_work();
-    let mut all = states_map().lock().unwrap_or_else(|e| e.into_inner());
-    match all.get_mut(&key) {
-        Some((saved_epoch, map)) if *saved_epoch != epoch || empty => {
-            *saved_epoch = epoch;
-            map.clear();
-        }
-        None => {
-            all.insert(key, (epoch, HashMap::new()));
-        }
-        Some(_) => {}
-    }
-}
-
-fn tracked_state(host: &crate::host::HostList, backing: usize) -> Option<u32> {
-    let key = host_list_key(host);
-    let epoch = host.epoch();
-    if !host.has_recorded_work() {
-        return None;
-    }
-    let all = states_map().lock().unwrap_or_else(|e| e.into_inner());
-    all.get(&key)
-        .filter(|(saved_epoch, _)| *saved_epoch == epoch)
-        .and_then(|(_, map)| map.get(&backing).copied())
-}
-
-fn record_tracked_state(host: &crate::host::HostList, backing: usize, state: u32) {
-    let key = host_list_key(host);
-    let epoch = host.epoch();
-    let mut all = states_map().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = all.entry(key).or_insert_with(|| (epoch, HashMap::new()));
-    if entry.0 != epoch {
-        entry.0 = epoch;
-        entry.1.clear();
-    }
-    entry.1.insert(backing, state);
-}
 
 static PANEL_LABEL: OnceLock<Mutex<String>> = OnceLock::new();
 static PANEL_KIND: AtomicU8 = AtomicU8::new(0);
@@ -157,15 +101,13 @@ impl Recording<'_> {
     /// The backing and its last state on this list, without recording a barrier.
     pub fn texture_binding(&self, resource: This) -> Option<(usize, Option<u32>)> {
         let copy = crate::resource::host_copy(resource)?;
-        let key = Arc::as_ptr(&copy) as usize;
-        Some((key, tracked_state(self.host, key)))
+        Some(self.host.texture_binding(&copy))
     }
 
     /// A failed external recording must not allocate a missing backing on rollback.
     pub fn existing_texture_binding(&self, resource: This) -> Option<(usize, Option<u32>)> {
         let copy = crate::resource::made_copy(resource)?;
-        let key = Arc::as_ptr(&copy) as usize;
-        Some((key, tracked_state(self.host, key)))
+        Some(self.host.texture_binding(&copy))
     }
 
     /// Move a title texture to the state the provider will see. The list
@@ -174,9 +116,6 @@ impl Recording<'_> {
         let texture = crate::resource::host_resource(resource)?.clone();
         crate::list::ensure_state(self.host, resource, state);
         let state = crate::host::legal_state(&texture, state);
-        if let Some(copy) = crate::resource::made_copy(resource) {
-            record_tracked_state(self.host, Arc::as_ptr(&copy) as usize, state);
-        }
         Some((texture, state))
     }
 
@@ -224,13 +163,19 @@ pub fn finish_submitted() {
 }
 
 /// Runs `f` with the host list behind the title list `list` (open for
-/// recording); `None` without one.
+/// recording); `None` without one. What `f` binds (descriptor heaps, root
+/// signatures, pipeline) is replaced before the list's next draw or
+/// dispatch.
 pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
-    let host = crate::list::host_list(list)?;
-    sync_tracked_list(host);
-    let recording = Recording {
-        host,
-        title_list: list,
-    };
-    Some(f(&recording))
+    let recording = crate::list::thin::for_external(list)?;
+    let mut out = None;
+    crate::list::with_state(recording, |host, state| {
+        let recording = Recording {
+            host,
+            title_list: list,
+        };
+        out = Some(f(&recording));
+        state.external_compute();
+    });
+    out
 }
