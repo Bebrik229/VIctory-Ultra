@@ -417,12 +417,21 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let list = std::env::var_os("VICTORY_SHADER_LIST").map(PathBuf::from);
+    if let Some(path) = &list {
+        victory_core::ensure_outside_repo(path)?;
+    }
+    if let Some(dir) = std::env::var_os("VICTORY_SHADER_EXPORT") {
+        victory_core::ensure_outside_repo(Path::new(&dir))?;
+    }
+    let lines = Mutex::new(Vec::<String>::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
+            let path = entry.path();
+            let Ok(data) = std::fs::read(path) else {
                 continue;
             };
             let jobs = sources(&data);
@@ -436,16 +445,51 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
+                            // g6-vt4: `VICTORY_SHADER_EXPORT=<dir>` with `VICTORY_SHADER_EXPORT_HASHES=<h,h>`:
+                            // those containers as the title would give them, `<hash>.cdxil`, for
+                            // `VICTORY_SHADER_SWAP` (a pass's plain twin in place of the pass).
+                            if let (Some(dir), Ok(wanted)) = (
+                                std::env::var_os("VICTORY_SHADER_EXPORT"),
+                                std::env::var("VICTORY_SHADER_EXPORT_HASHES"),
+                            ) {
+                                let hex = &hash.to_hex()[..16];
+                                if wanted.split(',').any(|w| w.trim() == hex) {
+                                    let dir = PathBuf::from(dir);
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let _ = std::fs::write(dir.join(format!("{hex}.cdxil")), &*bytes);
+                                }
+                            }
                             match victory_hle::modules::d3d12x::precompile(&bytes) {
                                 Ok(_) => {
+                                    // g6-vt4: `VICTORY_SHADER_LIST_ALL=1` lists the programs that
+                                    // translate too, by name (to find passes such as depth of field).
+                                    if list.is_some()
+                                        && std::env::var_os("VICTORY_SHADER_LIST_ALL")
+                                            .is_some_and(|v| v == "1")
+                                    {
+                                        let hex = &hash.to_hex()[..16];
+                                        lock(&lines).push(format!(
+                                            "{hex}\t{}{}\tok",
+                                            path.display(),
+                                            job.label()
+                                        ));
+                                    }
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
                                 }
                                 Err(why) => {
+                                    let hex = hash.to_hex()[..16].to_owned();
+                                    if list.is_some() {
+                                        lock(&lines).push(format!(
+                                            "{hex}\t{}{}\t{why}",
+                                            path.display(),
+                                            job.label()
+                                        ));
+                                    }
                                     let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                                    failed.entry(why).or_insert((0, hex)).0 += 1;
                                 }
                             }
                         }
@@ -455,6 +499,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = &list {
+        let mut lines = lines.into_inner().unwrap_or_else(|e| e.into_inner());
+        lines.sort();
+        std::fs::write(list, lines.join("\n") + "\n")?;
+    }
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
         done.load(Ordering::Relaxed),

@@ -211,8 +211,8 @@ impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first.
     fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+        let path = dir.join(library_file(LIBRARY_FILE));
+        let next = dir.join(library_file(NEXT_FILE));
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
@@ -279,10 +279,45 @@ impl Drop for StaticSamplers {
     }
 }
 
-/// `VICTORY_SAMPLERS_MADE=1`: see [`with_static_samplers`].
+/// Whether static-sampler pipelines bypass the library (`VICTORY_SAMPLERS_MADE=1`,
+/// or on NVIDIA by default unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`).
+fn samplers_made_for(
+    is_nvidia: bool,
+    samplers_made_env: Option<&std::ffi::OsStr>,
+    library_static_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(v) = samplers_made_env {
+        return v == "1";
+    }
+    if let Some(v) = library_static_env {
+        return v != "1";
+    }
+    is_nvidia
+}
+
+fn host_is_nvidia() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    let Some(host) = crate::host::host() else { return false };
+    // SAFETY: plain adapter LUID and descriptor queries.
+    unsafe {
+        let luid = host.device.GetAdapterLuid();
+        CreateDXGIFactory1::<IDXGIFactory4>()
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.VendorId == 0x10DE)
+    }
+}
+
+/// `VICTORY_SAMPLERS_MADE` / `VICTORY_LIBRARY_STATIC_SAMPLERS`: see [`with_static_samplers`].
 fn samplers_made() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        samplers_made_for(
+            host_is_nvidia(),
+            std::env::var_os("VICTORY_SAMPLERS_MADE").as_deref(),
+            std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").as_deref(),
+        )
+    })
 }
 
 /// Pipelines with static samplers: loaded from the library (each one may read
@@ -491,6 +526,64 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+
+fn library_file_for(name: &str, sdk: Option<u32>) -> String {
+    match sdk {
+        Some(v) => match name.rsplit_once('.') {
+            Some((stem, ext)) => format!("{stem}-sdk{v}.{ext}"),
+            None => format!("{name}-sdk{v}"),
+        },
+        None => name.to_owned(),
+    }
+}
+
+/// Detects whether an Agility SDK runtime (outside Windows' System32) is
+/// loaded in this process, returning its SDK version so system D3D12 and
+/// Agility SDK runs keep separate pipeline library files.
+fn agility_sdk() -> Option<u32> {
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    // SAFETY: plain module handle and path queries on `D3D12Core.dll`.
+    let loaded_outside_system = unsafe {
+        let Ok(module) = GetModuleHandleW(windows::core::w!("D3D12Core.dll")) else {
+            return None;
+        };
+        if module.is_invalid() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let len = GetModuleFileNameW(Some(module), &mut buf) as usize;
+        if len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase();
+        let sys_root = std::env::var("SystemRoot")
+            .unwrap_or_else(|_| "c:\\windows".to_owned())
+            .to_ascii_lowercase();
+        !path.starts_with(&sys_root)
+    };
+    if !loaded_outside_system {
+        return None;
+    }
+    if let Some(v) = crate::host::host()
+        .and_then(|h| h.device.cast::<ID3D12DeviceConfiguration>().ok())
+        // SAFETY: plain SDK version query on a live device.
+        .map(|c| unsafe { c.GetDesc() }.SDKVersion)
+        .filter(|&v| v != 0)
+    {
+        return Some(v);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("D3D12").join("sdk-version.txt")))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// `name` for the D3D12 runtime in use: as it is for the system's, with
+/// the SDK version for an Agility runtime (`host-pipelines-sdk722.bin`).
+fn library_file(name: &str) -> String {
+    library_file_for(name, agility_sdk())
+}
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -710,7 +803,7 @@ pub(crate) fn save(now: bool) {
     if bytes > 0 {
         SAVED.store(bytes as u64, Ordering::Relaxed);
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+        let in_place = !dir.join(library_file(NEXT_FILE)).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -790,7 +883,8 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    std::fs::rename(tmp, dir.join(library_file(LIBRARY_FILE)))
+        .or_else(|_| std::fs::rename(tmp, dir.join(library_file(NEXT_FILE))))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1069,5 +1163,30 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn library_file_separates_system_and_agility_sdk_runtimes() {
+        assert_eq!(library_file_for("host-pipelines.bin", None), "host-pipelines.bin");
+        assert_eq!(
+            library_file_for("host-pipelines.bin", Some(722)),
+            "host-pipelines-sdk722.bin"
+        );
+        assert_eq!(
+            library_file_for("host-pipelines.next", Some(722)),
+            "host-pipelines-sdk722.next"
+        );
+    }
+
+    #[test]
+    fn static_samplers_bypass_library_on_nvidia_unless_overridden() {
+        use std::ffi::OsStr;
+        let s = OsStr::new;
+        assert!(samplers_made_for(true, None, None));
+        assert!(!samplers_made_for(false, None, None));
+        assert!(!samplers_made_for(true, None, Some(s("1"))));
+        assert!(samplers_made_for(false, None, Some(s("0"))));
+        assert!(samplers_made_for(false, Some(s("1")), Some(s("1"))));
+        assert!(!samplers_made_for(true, Some(s("0")), None));
     }
 }

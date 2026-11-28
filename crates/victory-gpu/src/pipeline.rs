@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// The translation with float exports clamped ([`Shader::translated_clamped`]).
+    #[cfg(windows)]
+    clamped: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -171,9 +174,46 @@ fn hair_strands(container: &[u8]) -> bool {
         })
 }
 
+/// `VICTORY_SHADER_SWAP=<hash>=<file>;...` gives the container in `<file>`
+/// (`victory shaders` writes them, `VICTORY_SHADER_EXPORT`) wherever the title
+/// gives the one with `<hash>`: a pass's plain twin built from the same
+/// source, such as lens distortion without chromatic aberration.
+fn swapped(full: &blake3::Hash) -> Option<&'static [u8]> {
+    static SWAPS: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
+    let swaps = SWAPS.get_or_init(|| {
+        let text = std::env::var("VICTORY_SHADER_SWAP").unwrap_or_default();
+        text.split(';')
+            .filter_map(|pair| {
+                let (from, file) = pair.split_once('=')?;
+                match std::fs::read(file.trim()) {
+                    Ok(bytes) => {
+                        tracing::info!(from = from.trim(), file = file.trim(), "a shader swapped for another");
+                        Some((from.trim().to_ascii_lowercase(), bytes))
+                    }
+                    Err(error) => {
+                        tracing::warn!(from = from.trim(), file = file.trim(), %error, "a shader swap's file not read");
+                        None
+                    }
+                }
+            })
+            .collect()
+    });
+    if swaps.is_empty() {
+        return None;
+    }
+    swaps.get(&full.to_hex()[..16]).map(Vec::as_slice)
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    let mut full = blake3::hash(bytes);
+    let bytes = match swapped(&full) {
+        Some(other) => {
+            full = blake3::hash(other);
+            other
+        }
+        None => bytes,
+    };
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -191,6 +231,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                clamped: OnceLock::new(),
             })
         })
         .clone()
@@ -275,8 +317,44 @@ impl Shader {
 #[cfg(windows)]
 mod motion_blur;
 
+/// `VICTORY_EXPORT_CLAMP=1`: pixel shaders of pipelines with no 32-bit float
+/// target get [`Shader::translated_clamped`] (float exports held at ±65504).
+#[cfg(windows)]
+pub(crate) fn export_clamp_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EXPORT_CLAMP"))
+}
+
+#[cfg(windows)]
+impl Shader {
+    /// The translation with float exports to colour targets held at
+    /// ±65504 ([`victory_shader::emit::with_export_clamp`]), made on first
+    /// use; its resources and root are those of [`Shader::translated`].
+    pub(crate) fn translated_clamped(&self) -> Option<&Translated> {
+        self.clamped
+            .get_or_init(|| match translate_as(&self.container, true) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "clamped translation failed; the plain one is used"
+                    );
+                    None
+                }
+            })
+            .as_ref()
+    }
+}
+
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
+    translate_as(container, false)
+}
+
+#[cfg(windows)]
+fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -285,13 +363,22 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = match motion_blur::neutral_pass(container, &c, &programs) {
+    let blur = if clamped {
+        victory_shader::emit::with_export_clamp(|| motion_blur::neutral_pass(container, &c, &programs))
+    } else {
+        motion_blur::neutral_pass(container, &c, &programs)
+    };
+    let host = match blur {
         Some(Ok(host)) => host,
         attempt => {
             if let Some(Err(error)) = attempt {
                 tracing::warn!(%error, "camera motion blur override failed; using the original pass");
             }
-            crate::shader_cache::host_shader(container)?
+            if clamped {
+                crate::shader_cache::host_shader_clamped(container)?
+            } else {
+                crate::shader_cache::host_shader(container)?
+            }
         }
     };
     let stores = programs.is_empty() || programs.iter().any(stores);
@@ -411,6 +498,25 @@ pub(crate) fn builder_rests(why: &'static str) {
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
         tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
+    }
+}
+
+/// The structure builder's state: `OFF`, `WAITING`, `STAYS OFF`, `RESTING`, `ON`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn builder_state() -> &'static str {
+    if !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+        return "OFF";
+    }
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    if b.whole && crate::frame::current() < b.rests {
+        "RESTING"
+    } else if b.whole {
+        "ON"
+    } else if b.off != 0 && b.off == b.pipelines.len() {
+        "STAYS OFF"
+    } else {
+        "WAITING"
     }
 }
 
@@ -571,10 +677,32 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// As [`host_pipeline`], for draws of the console's rectangles
+/// ([`make::ready_rects`]).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn host_pipeline_for<'a>(this: This, rects: bool) -> Option<&'a host::HostPipeline> {
+    if this.is_null() || is_skipped(this) {
+        return None;
+    }
+    if rects {
+        make::ready_rects(&pipeline(this).host)
+    } else {
+        make::ready(&pipeline(this).host)
+    }
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Host pipelines created (not loaded from the library) since the start.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn made_total() -> u64 {
+    library::MADE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -582,33 +710,115 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
+/// Shader hashes as printed in the pipeline diagnostics (comma/newline list
+/// or `@<file>` path).
 #[cfg(windows)]
 pub(super) fn parse_skip_hashes(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|hash| !hash.is_empty())
-        .filter_map(|hash| {
-            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                Some(hash.to_ascii_lowercase())
-            } else {
-                tracing::warn!(
-                    hash,
-                    "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
-                );
-                None
+    let mut out = Vec::new();
+    for raw in value.split([',', '\n', '\r']) {
+        let token = raw.trim();
+        if token.is_empty() || token.starts_with('#') {
+            continue;
+        }
+        if let Some(file) = token.strip_prefix('@') {
+            match std::fs::read_to_string(file.trim()) {
+                Ok(contents) => out.extend(parse_skip_hashes(&contents)),
+                Err(error) => {
+                    tracing::warn!(file = file.trim(), %error, "VICTORY_SKIP_PIPELINES file not read");
+                }
             }
-        })
-        .collect()
+        } else if token.len() == 16 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            out.push(token.to_ascii_lowercase());
+        } else if (token.contains('/') || token.contains('\\') || token.ends_with(".txt"))
+            && std::path::Path::new(token).is_file()
+        {
+            if let Ok(contents) = std::fs::read_to_string(token) {
+                out.extend(parse_skip_hashes(&contents));
+            }
+        } else {
+            tracing::warn!(
+                hash = token,
+                "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
+            );
+        }
+    }
+    out
+}
+
+/// The pixel shaders of the title's wet weathering passes
+/// (`PS_TiledWeathering*_WET*`, both builds of each): left out unless
+/// `VICTORY_WET_WEATHERING=1`.
+#[cfg(windows)]
+const WET_WEATHERING: &str = concat!(
+    "bd768869e6a9bbb9,", "6c21bcbcc3416dce,", "9507e549b138f78a,", "1f8ed9edbc018811,", "75165dea28997f64,", "979be1a39ef9a780,",
+    "1d19dead161179e0,", "45d9fb41a3f091ad,", "f5631d02141ccf4a,", "32dafebdbfabac96,", "2c42f1061b991556,", "b9e4d3aab6a1b39c,",
+    "268d3bd5a97bc55a,", "5d31abc11729b4b8,", "4c3f209401b1c561,", "b00e9c5ddc9b19f6,", "79ee054eed4ef0f2,", "dd44029cb5188179,",
+    "a03a5b004229d736,", "7e790dc9978e728b,", "b7eb97debe7f232f,", "51b6604981878b6e,", "edef484af6e06ecd,", "276095b0008866b5,",
+    "37849edc52ccf0e0,", "09872d838262a1b2,", "cd494288f1a8e1c0,", "635fb84587970774,", "0fc6cbeb2f7104f6,", "424d7d00f2d6f528,",
+    "7c7b0727a2a9363b,", "2896307ec3d5a1fd,", "c63d5562b559c111,", "4ef7f52b61ea7cb6,", "b8ae4f188396efe2,", "afee430d360e8b8c,",
+    "9e34f46bca161e5f,", "33076f25f1436137,", "78ec1a6cca5c6b60,", "6663f768dce77155,", "3ff205fd9ea10c68,", "c4c70b24fb9a9e6f,",
+    "9ada5cf01caffc72,", "5ed78af77dc3f3e2,", "fa3534fe1e406e51,", "766d52cd7d614053,", "17b5286d402a7c0c,", "94f4fdd63217f833,",
+    "6e3dd0a722db7fbd,", "91980dc12cb0969a,", "40deac5fc988f351,", "1870bb9633c30fc4,", "3fc3a49cf5294684,", "18fa17c244b1043b,",
+    "b77c96c8aa1687eb,", "c7b9d33d04ce489f,", "b986f4edd4ed5e53,", "32b625e06f106d8c,", "94268e8eff4dc1a2,", "6cab7f93bd2f57b1,",
+    "7b5e713a559fc728,", "220fcfc4973cd801,", "7af9b426673ce896,", "cb8af919d9e2512c,",
+);
+
+/// The pixel shaders of the title's skin weathering decals
+/// (`PS_TiledWeathering_SpecialFeaturesEnabled_WEATHERING_TILETYPE_ID_*_SKIN_DECAL`,
+/// dust, default and non-standard, both builds of each): left out unless
+/// `VICTORY_SKIN_WEATHERING=1`.
+#[cfg(windows)]
+const SKIN_WEATHERING: &str = concat!(
+    "5542f25561f5dc75,", "0365b49870481324,", "22512ff82aa3957c,", "f78320a03bfbd0cf,", "bc4241ef52a0fcea,", "f1cef35216a17fda,",
+    "4a06c1fef1883693,", "a99c4c71e5990b90,", "0a6150636b6bb031,", "a7b1cc29ec8ff217,", "9c100baa942081c7,", "1b0d5fc04600f31e,",
+    "2cbe6dcb808ceb68,", "662d9b72979f58b5,", "f42adc42cef34cf9,", "2f441e74fcaa1bcc,", "f174d9d1fbbec89d,", "d68a4de7a38b1f18,",
+    "7169adfee3fc41d9,", "e252001940259890,", "19b016f8eefc8642,", "497486736840023e,", "487e8257a4b63d38,", "d6e7374ea9503c78,",
+    "6792e08bc9a16050,", "bc3ba6179925a767,", "9d3ad0dc3fc2036b,", "675df4a4ce931e8e,", "333436115a573c0e,", "9a02bbc59f5c1b40,",
+    "30f1b267c50d8bd4,", "49d848b3cdcea5b8,", "643bfd75255b460a,", "2b9a4af6f62ae3f1,", "e7aa1aa62089c50b,", "5e5c8ce813945092,",
+    "b4c1e8646c9976ff,", "cf2f573a3220ea3d,", "46d1d66992281493,", "ce21e8e9e28ab665,", "8c6ebfe018c060bc,", "2c5d19c27dc889fd,",
+    "b16218e640eac9a4,", "8109516ad7f33d9a,", "c6181160bd6502cd,", "b481338feee8954a,", "2abade932d4f9953,", "806c036ec0b35243,",
+);
+
+/// The title's depth-of-field tile classification (`DepthOfField:CS_DOF2TileClassificationDownsample8x8`,
+/// `CS_TileClassificationDownsample3x3`, `CS_TileClassificationNeighborhood3x3`,
+/// `CS_TileClassificationNeighborhoodBoundary`): left out unless `VICTORY_DOF=1`.
+#[cfg(windows)]
+const DEPTH_OF_FIELD: &str = "291822a279c07067,6aa0d2e1c65940f3,2b17036bf3a1d615,f8a6133bfedc5759,";
+
+#[cfg(windows)]
+fn build_skip_hashes(
+    user: &str,
+    wet: Option<&std::ffi::OsStr>,
+    skin: Option<&std::ffi::OsStr>,
+    dof: Option<&std::ffi::OsStr>,
+) -> HashSet<String> {
+    let mut value = user.to_owned();
+    if wet.is_none_or(|v| v != "1") {
+        value.push(',');
+        value.push_str(WET_WEATHERING);
+    }
+    if skin.is_none_or(|v| v != "1") {
+        value.push(',');
+        value.push_str(SKIN_WEATHERING);
+    }
+    if dof.is_none_or(|v| v != "1") {
+        value.push(',');
+        value.push_str(DEPTH_OF_FIELD);
+    }
+    parse_skip_hashes(&value).into_iter().collect()
 }
 
 #[cfg(windows)]
 pub(super) fn skip_hashes() -> &'static HashSet<String> {
     static HASHES: OnceLock<HashSet<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        let set: HashSet<String> = parse_skip_hashes(&value).into_iter().collect();
+        let user = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
+        let set = build_skip_hashes(
+            &user,
+            std::env::var_os("VICTORY_WET_WEATHERING").as_deref(),
+            std::env::var_os("VICTORY_SKIN_WEATHERING").as_deref(),
+            std::env::var_os("VICTORY_DOF").as_deref(),
+        );
         if !set.is_empty() {
             tracing::info!(count = set.len(), "VICTORY_SKIP_PIPELINES active");
         }
@@ -689,6 +899,108 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     Some(shader(stage, unsafe {
         std::slice::from_raw_parts(code.code, code.size)
     }))
+}
+
+/// Finds the title's shader containers by their stage hash (the 16 bytes of
+/// a container's `HASH` part after its flags): for each hash asked, the
+/// container, or `None`.
+pub type ContainerFinder = dyn Fn(&[[u8; 16]]) -> Vec<Option<Vec<u8>>> + Send + Sync;
+static FINDER: OnceLock<Box<ContainerFinder>> = OnceLock::new();
+
+/// See [`ContainerFinder`].
+pub fn set_container_finder(finder: Box<ContainerFinder>) {
+    let _ = FINDER.set(finder);
+}
+
+#[allow(dead_code)]
+fn stage_of(container: &[u8]) -> Option<&'static str> {
+    use victory_shader::{Container, FourCC, HwStage, native_programs};
+    let c = Container::parse(container).ok()?;
+    let programs = native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+    programs.iter().find_map(|p| match p.stage {
+        HwStage::Vs => Some("vertex"),
+        HwStage::Ps => Some("pixel"),
+        HwStage::Ms => Some("mesh"),
+        HwStage::Cs => Some("compute"),
+        _ => None,
+    })
+}
+
+/// A pipeline the console's driver had compiled ahead (device methods
+/// 0x1c8 and 0x218): made from the title's own containers of the stages it
+/// names by hash, as if the title had passed those.
+#[allow(dead_code)]
+pub(crate) fn create_precompiled(
+    hashes: &[[u8; 16]],
+    blocks: Option<(&[u8], &[u8])>,
+    iid: *const Iid,
+    out: *mut This,
+) -> Option<HRESULT> {
+    #[cfg(feature = "diagnostics")]
+    let why = |what: &str| {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+            let hex: Vec<String> = hashes
+                .iter()
+                .map(|h| h.iter().map(|b| format!("{b:02x}")).collect())
+                .collect();
+            tracing::info!(state = blocks.map(|b| b.0.len()), "precompiled pipeline not made: {what} {hex:?}");
+        }
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let why = |_: &str| {};
+    let finder = FINDER.get()?;
+    let found = finder(hashes);
+    let mut stages: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    for container in found {
+        let Some(container) = container else {
+            why("a stage's container is not in the archive");
+            return None;
+        };
+        let Some(stage) = stage_of(&container) else {
+            why("a stage's kind is not known");
+            return None;
+        };
+        stages.push((stage, container));
+    }
+    if stages.iter().any(|s| s.0 == "mesh") {
+        for s in &mut stages {
+            if s.0 == "compute" {
+                s.0 = "amplification";
+            }
+        }
+    }
+    const ORDER: [&str; 5] = ["amplification", "mesh", "vertex", "pixel", "compute"];
+    stages.sort_by_key(|s| ORDER.iter().position(|o| *o == s.0));
+    let compute = stages.iter().all(|s| s.0 == "compute");
+    #[cfg(windows)]
+    let graphics = if compute {
+        None
+    } else {
+        if !stages.iter().any(|s| s.0 == "vertex" || s.0 == "mesh") {
+            why("no vertex or mesh stage");
+            return None;
+        }
+        let Some((state, layout)) = blocks else {
+            why("no state block of a known size");
+            return None;
+        };
+        let Some(g) = host::GraphicsState::from_console(state, layout) else {
+            why("from_console refused the state");
+            return None;
+        };
+        Some(Box::new(g))
+    };
+    #[cfg(not(windows))]
+    let _ = (compute, blocks);
+    let shaders = stages.iter().map(|(stage, bytes)| shader(stage, bytes)).collect();
+    Some(hand_out(
+        shaders,
+        #[cfg(windows)]
+        graphics,
+        iid,
+        out,
+    ))
 }
 
 fn hand_out(
@@ -896,6 +1208,18 @@ pub(crate) mod library;
 #[cfg(windows)]
 mod make;
 
+/// The shader translator's fingerprint (its sources, `build.rs`): the
+/// start-up warm-up runs again when it changes.
+pub fn translator_id() -> &'static str {
+    env!("VICTORY_TRANSLATOR")
+}
+
+/// Host pipelines queued and not made yet (the start-up splash's count).
+#[cfg(windows)]
+pub fn being_made() -> u64 {
+    make::waiting()
+}
+
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
 #[cfg(windows)]
@@ -945,6 +1269,46 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("skips.txt");
+        std::fs::write(&file, "# comment\n1122334455667788\naabbccddeeff0011,9988776655443322\n").unwrap();
+        assert_eq!(
+            super::parse_skip_hashes(&format!("@{}", file.display())),
+            ["1122334455667788", "aabbccddeeff0011", "9988776655443322"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_weathering_and_dof_skips_toggle_independently() {
+        use std::ffi::OsStr;
+        let s = OsStr::new;
+        assert_eq!(super::parse_skip_hashes(super::WET_WEATHERING).len(), 64);
+        assert_eq!(super::parse_skip_hashes(super::SKIN_WEATHERING).len(), 48);
+        assert_eq!(super::parse_skip_hashes(super::DEPTH_OF_FIELD).len(), 4);
+
+        let all_skipped = super::build_skip_hashes("", None, None, None);
+        assert_eq!(all_skipped.len(), 64 + 48 + 4);
+        assert!(all_skipped.contains("bd768869e6a9bbb9"));
+        assert!(all_skipped.contains("5542f25561f5dc75"));
+        assert!(all_skipped.contains("291822a279c07067"));
+
+        let wet_on = super::build_skip_hashes("", Some(s("1")), None, None);
+        assert_eq!(wet_on.len(), 48 + 4);
+        assert!(!wet_on.contains("bd768869e6a9bbb9"));
+
+        let skin_on = super::build_skip_hashes("", None, Some(s("1")), None);
+        assert_eq!(skin_on.len(), 64 + 4);
+        assert!(!skin_on.contains("5542f25561f5dc75"));
+
+        let dof_on = super::build_skip_hashes("", None, None, Some(s("1")));
+        assert_eq!(dof_on.len(), 64 + 48);
+        assert!(!dof_on.contains("291822a279c07067"));
+
+        let all_on = super::build_skip_hashes("0123456789abcdef", Some(s("1")), Some(s("1")), Some(s("1")));
+        assert_eq!(all_on.len(), 1);
+        assert!(all_on.contains("0123456789abcdef"));
     }
 
     use super::*;

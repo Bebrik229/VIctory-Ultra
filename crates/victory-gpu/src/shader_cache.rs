@@ -55,6 +55,7 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+        bytes.extend_from_slice(&victory_shader::TRANSLATOR_VERSION.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
@@ -82,6 +83,12 @@ fn build() -> [u8; 32] {
             "VICTORY_ONE_MODE_PER_REGISTER",
             "VICTORY_SPILL_STRICT",
             "VICTORY_RDNA_FLOAT",
+            "VICTORY_WAVE_WIDE_LAST",
+            "VICTORY_UINT_LIGHTS",
+            "VICTORY_WAVE_NATIVE",
+            "VICTORY_EXPORT_CLAMP",
+            "VICTORY_WAVE_PAIRS",
+            "VICTORY_WAVE_PAIRS_ONLY",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -143,6 +150,24 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
+        None => translate(container),
+    }
+}
+
+/// [`host_shader`] with float exports held at ±65504
+/// ([`victory_shader::emit::with_export_clamp`]), cached apart from it.
+pub(crate) fn host_shader_clamped(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        victory_shader::emit::with_export_clamp(|| victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&build());
+            hash.update(b"exports clamped at 65504");
+            cached(cache, hash.finalize().as_bytes(), container, translate)
+        }
         None => translate(container),
     }
 }
