@@ -384,17 +384,47 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         };
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
+        #[cfg(windows)]
+        let peek_ascii = |at: u64| -> Option<String> {
+            let mut buf = [0u8; 160];
+            if at < 0x1_0000 || !crate::host::read_into(at as usize as *const u8, &mut buf) {
+                return None;
+            }
+            if let Some(sym) = crate::telemetry::container_symbol(&buf) {
+                return Some(format!("sym:{sym}"));
+            }
+            let head = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let w0 = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            Some(format!("head={head:#010x} w0={w0:#x} w1={w1:#x}"))
+        };
+        #[cfg(not(windows))]
+        let peek_ascii = |_: u64| None::<String>;
         let description = words(desc as usize);
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        let probes: Vec<String> = description
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .take(8)
+            .enumerate()
+            .filter_map(|(i, &w)| peek_ascii(w).map(|info| format!("d[{i}]@{w:#x}({info})")))
+            .collect();
+        #[cfg(windows)]
+        crate::telemetry::note_unimpl_pipeline(SLOT, calls, &probes.join(", "));
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
+            decoded_ptrs = ?probes,
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
+    } else {
+        #[cfg(windows)]
+        crate::telemetry::note_unimpl_pipeline(SLOT, calls, "throttled");
     }
     E_NOTIMPL
 }

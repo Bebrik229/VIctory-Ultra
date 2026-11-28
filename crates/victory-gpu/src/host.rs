@@ -532,6 +532,7 @@ fn sweep() {
     crate::resource::let_go_idle();
     mark(7);
     let total: u32 = parts.iter().sum();
+    crate::telemetry::note_slow_sweep_us(u64::from(total));
     if total > 8_000 {
         let ms = parts.map(|us| us as f64 / 1000.0);
         tracing::info!(
@@ -1011,15 +1012,17 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
-    let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+/// frame's time. Returns the swapped raw microsecond totals for telemetry.
+fn card_clock_line(frames: f64, ms: f64) -> [u64; 3] {
+    let raw = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed));
+    let [idle, behind, stood] = raw.map(|us| us as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    raw
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -11085,6 +11088,16 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        crate::telemetry::on_present(crate::telemetry::RawCounters {
+            cpu_prep_us: SUBMISSION_US[0].load(Ordering::Relaxed),
+            gpu_wait_us: SUBMISSION_US[1].load(Ordering::Relaxed),
+            copy_us: PREPARING[0].load(Ordering::Relaxed),
+            tex_us: PREPARING[2].load(Ordering::Relaxed),
+            copy_back_us: COPY_BACK[0].load(Ordering::Relaxed),
+            heap_buf_us: crate::draw::HEAP_BUFFER_MICROS.load(Ordering::Relaxed),
+            card_idle_us: CARD_CLOCK_US[0].load(Ordering::Relaxed),
+            card_starved_us: CARD_CLOCK_US[1].load(Ordering::Relaxed),
+        });
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -11106,16 +11119,15 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
+        let sub_raw = [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed));
+        let [cpu, gpu] = sub_raw.map(|us| us as f64 / 1000.0 / frames);
+        let prep_raw = [0, 1, 2, 3].map(|i| PREPARING[i].swap(0, Ordering::Relaxed));
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+            prep_raw[i] as f64 / scale / frames
         });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
+        let back_raw = [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed));
+        let [back_ms, back_mb] = [0, 1].map(|i| back_raw[i] as f64 / [1e3, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -11129,7 +11141,7 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
-        card_clock_line(frames, ms);
+        let clock_raw = card_clock_line(frames, ms);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
@@ -11180,8 +11192,19 @@ impl Meter {
         }
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
-        let picked_ms =
-            crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        let picked_raw_us = crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed);
+        let picked_ms = picked_raw_us as f64 / 1e3 / frames;
+        crate::telemetry::on_meter_tick(
+            sub_raw[0],
+            sub_raw[1],
+            prep_raw[0],
+            prep_raw[2],
+            back_raw[0],
+            picked_raw_us,
+            clock_raw[0],
+            clock_raw[1],
+            clock_raw[2],
+        );
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -11196,6 +11219,13 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            crate::telemetry::emit_window_digest(
+                host().and_then(|h| h.video_memory()),
+                draws,
+                indirect,
+                crate::pipeline::making(),
+                crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
+            );
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -11817,19 +11847,30 @@ impl Host {
         // the first world frame in runs 179 to 185, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
-        static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+        static LAST: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
-            tracing::info!(
-                "the system changed the budget of the card's memory from {} MB to {} MB (frame {}); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",
-                last[0] >> 20,
-                own.Budget >> 20,
-                crate::frame::current(),
-                last[1] >> 20,
-                last[2] >> 20
-            );
-            self.log_video_memory("right after that change");
+            let now_ms = crate::host::now_ms();
+            let prev_log_ms = LAST[3].load(Ordering::Relaxed);
+            let tight = own.CurrentUsage.saturating_add(384 << 20) >= own.Budget;
+            let huge_swing = last[0].abs_diff(own.Budget) >= (1024u64 << 20);
+            if prev_log_ms == 0 || now_ms.saturating_sub(prev_log_ms) >= 15_000 || (tight && now_ms.saturating_sub(prev_log_ms) >= 5_000) || huge_swing {
+                LAST[3].store(now_ms, Ordering::Relaxed);
+                let suppressed = LAST[4].swap(0, Ordering::Relaxed);
+                tracing::info!(
+                    suppressed_oscillations = suppressed,
+                    "the system changed the budget of the card's memory from {} MB to {} MB (frame {}); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",
+                    last[0] >> 20,
+                    own.Budget >> 20,
+                    crate::frame::current(),
+                    last[1] >> 20,
+                    last[2] >> 20
+                );
+                self.log_video_memory("right after that change");
+            } else {
+                LAST[4].fetch_add(1, Ordering::Relaxed);
+            }
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }

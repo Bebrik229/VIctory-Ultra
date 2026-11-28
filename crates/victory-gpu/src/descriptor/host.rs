@@ -5065,9 +5065,17 @@ fn buffer_srv(
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     if window.is_none() {
         if element == 0 || offset % element != 0 {
+            let pipe = crate::telemetry::active_label();
+            crate::telemetry::note_view_anomaly(
+                "srv_off_element",
+                &format!("addr={address:#x} offset={offset} element={element} fmt={}", desc.Format.0),
+            );
             once!(
+                address = format_args!("{address:#x}"),
                 offset,
                 element,
+                format = desc.Format.0,
+                pipeline = %pipe,
                 "buffer view not on an element of its host copy"
             );
             return None;
@@ -5079,6 +5087,11 @@ fn buffer_srv(
     let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pipe = crate::telemetry::active_label();
+        crate::telemetry::note_view_anomaly(
+            "srv_refused",
+            &format!("fmt={} first={first} count={count} stride={stride} raw={raw} width={width}", desc.Format.0),
+        );
         once!(
             format = desc.Format.0,
             first,
@@ -5086,6 +5099,7 @@ fn buffer_srv(
             stride,
             raw,
             width,
+            pipeline = %pipe,
             "buffer view the host would refuse left null"
         );
         return None;
@@ -5189,7 +5203,19 @@ fn buffer_uav(
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
         if element == 0 || offset % element != 0 {
-            once!(offset, element, "unordered buffer view not on an element of its host copy");
+            let pipe = crate::telemetry::active_label();
+            crate::telemetry::note_view_anomaly(
+                "uav_off_element",
+                &format!("addr={address:#x} offset={offset} element={element} fmt={}", desc.Format.0),
+            );
+            once!(
+                address = format_args!("{address:#x}"),
+                offset,
+                element,
+                format = desc.Format.0,
+                pipeline = %pipe,
+                "unordered buffer view not on an element of its host copy"
+            );
             return None;
         }
         buffer.FirstElement += offset / element;
@@ -5482,8 +5508,16 @@ fn make_twinned_srv(
                 return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
             }
             if gpu % 256 != 0 {
+                let pipe = crate::telemetry::active_label();
+                crate::telemetry::note_view_anomaly(
+                    "cbv_unaligned_256",
+                    &format!("addr={address:#x} gpu_mod256={} size={size}", gpu % 256),
+                );
                 once!(
                     address = format_args!("{address:#x}"),
+                    gpu_mod256 = gpu % 256,
+                    size,
+                    pipeline = %pipe,
                     "constant buffer not 256-byte aligned on the host"
                 );
                 return None;

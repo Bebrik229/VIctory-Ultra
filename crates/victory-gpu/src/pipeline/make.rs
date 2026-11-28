@@ -356,9 +356,8 @@ impl Pending {
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
+/// Why a pipeline has no host pipeline: its shaders that do
 /// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
@@ -376,6 +375,24 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 failed.join(" + ")
             })
         }
+    }
+}
+
+/// Classification of a dropped pipeline for release-build telemetry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DropState {
+    Policy,
+    Compiling,
+    Failed,
+}
+
+pub(crate) fn drop_state(p: &Pending) -> DropState {
+    if p.left_out.is_some() {
+        DropState::Policy
+    } else if p.made.get().is_none() {
+        DropState::Compiling
+    } else {
+        DropState::Failed
     }
 }
 

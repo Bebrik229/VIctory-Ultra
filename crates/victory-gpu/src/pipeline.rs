@@ -667,6 +667,66 @@ pub(crate) fn label(this: This) -> Arc<str> {
     Arc::from(make::hashes(&pipeline(this).host))
 }
 
+/// Compact human-readable pipeline description (`stage:hash(symbol)+...`)
+/// available in release builds for warnings and structured telemetry.
+#[cfg(windows)]
+pub(crate) fn label_compact(this: This) -> String {
+    if this.is_null() {
+        return "null".to_owned();
+    }
+    let p = pipeline(this);
+    if p.shaders.is_empty() {
+        return format!("empty@{this:?}");
+    }
+    let parts: Vec<String> = p
+        .shaders
+        .iter()
+        .map(|s| match crate::telemetry::container_symbol(&s.container) {
+            Some(sym) => format!("{}:{}({sym})", s.stage, s.hash),
+            None => format!("{}:{}", s.stage, s.hash),
+        })
+        .collect();
+    parts.join("+")
+}
+
+/// Release-build classification of why a draw/dispatch with `this` did not run.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DropKind {
+    Policy,
+    Compiling,
+    Failed,
+}
+
+#[cfg(windows)]
+pub(crate) fn classify_drop(this: This) -> DropKind {
+    if this.is_null() {
+        return DropKind::Failed;
+    }
+    let p = pipeline(this);
+    if skipped_shader(p).is_some() || (p.builder && !builder_runs()) {
+        return DropKind::Policy;
+    }
+    match make::drop_state(&p.host) {
+        make::DropState::Policy => DropKind::Policy,
+        make::DropState::Compiling => DropKind::Compiling,
+        make::DropState::Failed => DropKind::Failed,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn failure_summary(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline bound".to_owned();
+    }
+    let p = pipeline(this);
+    let why = skipped_shader(p)
+        .map(|h| format!("skipped {h}"))
+        .or_else(|| make::missing(&p.host))
+        .unwrap_or_else(|| "host pipeline ready (bind/state rejected)".to_owned());
+    format!("{} [{}]", label_compact(this), why)
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).

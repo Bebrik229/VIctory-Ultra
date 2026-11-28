@@ -2075,6 +2075,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let _active_pipe = crate::telemetry::ActiveGuard::new(self.pipeline);
         #[cfg(feature = "diagnostics")]
         if crate::resource::e5_meter() {
             for (i, &t) in self.targets.iter().enumerate() {
@@ -4031,10 +4032,12 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        let _active_pipe = crate::telemetry::ActiveGuard::new(self.pipeline);
         // It may write the arguments a window holds clamped.
         self.window = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::note_drop_policy();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -4042,6 +4045,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::note_drop_policy();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4050,11 +4054,14 @@ impl State {
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            let summary = crate::pipeline::failure_summary(self.pipeline as This);
             once!(
-                pipeline = format_args!("{:#x}", self.pipeline),
+                pipeline = %summary,
+                groups = ?[x, y, z],
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::record_pipeline_drop(self.pipeline as This, "dispatch");
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4069,6 +4076,7 @@ impl State {
         self.march(list, p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::note_drop_failed(self.pipeline as This, "dispatch_bind");
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4553,6 +4561,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::record_pipeline_drop(self.pipeline as This, "mesh");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5158,12 +5167,11 @@ impl State {
                             listed.ready = (list.epoch(), tested.0, depth);
                             static SAID: AtomicU64 = AtomicU64::new(0);
                             if SAID.fetch_add(1, Ordering::Relaxed) < 30 {
-                                #[cfg(feature = "diagnostics")]
-                                let pipeline = crate::pipeline::label(self.pipeline as This);
-                                #[cfg(not(feature = "diagnostics"))]
-                                let pipeline = "";
+                                let pipeline = crate::pipeline::label_compact(self.pipeline as This);
+                                let view_desc = alias_label(&view);
+                                crate::telemetry::note_view_anomaly("aliased_texture_redo", &view_desc);
                                 tracing::warn!(
-                                    view = %alias_label(&view),
+                                    view = %view_desc,
                                     %pipeline,
                                     "an aliased texture's copy redone where the list's views took it as ready (VICTORY_LIST_ALIAS_EXACT): without it this draw reads the copy as it was"
                                 );
@@ -5379,6 +5387,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::record_pipeline_drop(self.pipeline as This, "draw");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5484,6 +5493,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::record_pipeline_drop(self.pipeline as This, "draw_indexed");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }

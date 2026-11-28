@@ -144,6 +144,10 @@ if (-not (Test-Path $LogDir)) {
 $LogBase = if ($DryRun) { 'run-nvidia-fast.dryrun' } else { 'run-nvidia-fast' }
 $LogPath = Join-Path $LogDir "$LogBase.log"
 $ErrPath = Join-Path $LogDir "$LogBase.err.log"
+$TelemetryPath = Join-Path $LogDir "$LogBase.telemetry.jsonl"
+if (-not $env:VICTORY_TELEMETRY_JSONL) {
+    $env:VICTORY_TELEMETRY_JSONL = $TelemetryPath
+}
 
 $hashes = @(
     Get-Content $HashesFile |
@@ -411,4 +415,4 @@ if ($proc.HasExited) {
     exit $proc.ExitCode
 }
 
-Write-Host "[run-nvidia-fast] Launched victory.exe PID=$($proc.Id) (AboveNormal). Logs: $LogPath / $ErrPath"
+Write-Host "[run-nvidia-fast] Launched victory.exe PID=$($proc.Id) (AboveNormal). Logs: $LogPath / $ErrPath | Telemetry: $($env:VICTORY_TELEMETRY_JSONL)"
