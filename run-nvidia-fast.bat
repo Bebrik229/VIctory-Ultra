@@ -10,10 +10,10 @@ rem       game_scarlett_master.exe onto this .bat file.
 rem ============================================================================
 set "GAME_EXE="
 set "CONSOLE=series-x"
-set "OUTPUT=2560x1440"
+set "OUTPUT=3840x2160"
 set "SCALE=1"
-set "DLSS=off"
-set "DLSS_DIR="
+set "DLSS=performance"
+set "DLSS_DIR=E:\WarThunder\win64"
 rem --- Native NVIDIA DLSS Super Resolution presets (requires nvngx_dlss.dll in game dir or DLSS_DIR):
 rem   Series S 1080p DLSS Quality (720p -> 1080p, 12 GB budget):
 rem     set "CONSOLE=series-s" & set "OUTPUT=1920x1080" & set "DLSS=quality"
@@ -83,8 +83,10 @@ set "VICTORY_JOIN_LISTS=64"
 set "VICTORY_BAKE_TEXTURES_MS=10000"
 
 rem --- Lighting / controls / HUD ----------------------------------------------
-set "VICTORY_AMBIENT=0.6"
-set "VICTORY_AMBIENT_AIR=1.0"
+set "VICTORY_EXPORT_CLAMP=1"
+set "VICTORY_AMBIENT=0.8"
+set "VICTORY_AMBIENT_AIR=2.0"
+set "VICTORY_AMBIENT_REFLECT=1.0"
 set "VICTORY_AMBIENT_MARCH=1"
 set "VICTORY_PC_CONTROLS=1"
 set "VICTORY_MOUSE_LOOK=1"

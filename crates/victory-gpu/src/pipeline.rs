@@ -317,12 +317,13 @@ impl Shader {
 #[cfg(windows)]
 mod motion_blur;
 
-/// `VICTORY_EXPORT_CLAMP=1`: pixel shaders of pipelines with no 32-bit float
-/// target get [`Shader::translated_clamped`] (float exports held at ±65504).
+/// `VICTORY_EXPORT_CLAMP` (on by default unless `=0`): pixel shaders of
+/// pipelines with no 32-bit float target get [`Shader::translated_clamped`]
+/// (float exports held at ±65504 so `+Inf` never explodes bloom or DLSS).
 #[cfg(windows)]
 pub(crate) fn export_clamp_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_EXPORT_CLAMP"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXPORT_CLAMP").is_none_or(|v| v != "0"))
 }
 
 #[cfg(windows)]

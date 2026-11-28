@@ -11,7 +11,7 @@ param(
     [string]$CacheDir = '',
     [ValidateSet('series-s', 'series-x')]
     [string]$Console = 'series-s',
-    [ValidateSet('1920x1080', '2560x1440', '3840x2160')]
+    [ValidateSet('1280x720', '1664x936', '1920x1080', '2560x1440', '3840x2160')]
     [string]$Output = '1920x1080',
     [double]$Scale = 0.5,
     [ValidateSet('off', 'quality', 'balanced', 'performance', 'ultra-performance')]
@@ -178,8 +178,10 @@ $env:VICTORY_HEAP_BANKS = '3'
 $env:VICTORY_BVH_MISS = '1'
 $env:VICTORY_NAN_SCRUB = '1'
 
-$env:VICTORY_AMBIENT = if ($env:VICTORY_AMBIENT) { $env:VICTORY_AMBIENT } else { '0.6' }
-$env:VICTORY_AMBIENT_AIR = if ($env:VICTORY_AMBIENT_AIR) { $env:VICTORY_AMBIENT_AIR } else { '1.0' }
+$env:VICTORY_EXPORT_CLAMP = if ($env:VICTORY_EXPORT_CLAMP) { $env:VICTORY_EXPORT_CLAMP } else { '1' }
+$env:VICTORY_AMBIENT = if ($env:VICTORY_AMBIENT) { $env:VICTORY_AMBIENT } else { '0.8' }
+$env:VICTORY_AMBIENT_AIR = if ($env:VICTORY_AMBIENT_AIR) { $env:VICTORY_AMBIENT_AIR } else { '2.0' }
+$env:VICTORY_AMBIENT_REFLECT = if ($env:VICTORY_AMBIENT_REFLECT) { $env:VICTORY_AMBIENT_REFLECT } else { '1.0' }
 $env:VICTORY_AMBIENT_MOST = '2'
 $env:VICTORY_AMBIENT_MARCH = if ($env:VICTORY_AMBIENT_MARCH) { $env:VICTORY_AMBIENT_MARCH } else { '1' }
 if ($Hair) {
@@ -345,10 +347,7 @@ if ($activeDlss -ne 'off') {
         Remove-Item Env:VICTORY_DLSS_4K -ErrorAction SilentlyContinue
     } else {
         $env:VICTORY_DLSS_4K = $activeDlss
-        Remove-Item Env:VICTORY_DLSS -ErrorAction SilentlyContinue
-        if (-not $PSBoundParameters.ContainsKey('Output')) {
-            Remove-Item Env:VICTORY_OUTPUT -ErrorAction SilentlyContinue
-        }
+        Remove-Item Env:VICTORY_DLSS, Env:VICTORY_OUTPUT -ErrorAction SilentlyContinue
     }
     $dlssDirLabel = if ($env:VICTORY_DLSS_DIR) { $env:VICTORY_DLSS_DIR } else { 'unset' }
     $dlssSummary = "$activeDlss (dir=$dlssDirLabel)"
