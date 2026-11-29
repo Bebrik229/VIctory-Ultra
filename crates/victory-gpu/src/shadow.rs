@@ -630,6 +630,10 @@ fn card_limits() -> (u64, u64) {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Bytes alive of copies' card sides under 1 MiB (`size < 1 << 20`), capped
+/// separately so thousands of tiny buffers cannot starve `>= 1 MiB` shader-written
+/// buffers out of the card's memory.
+static CARD_SMALL_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -767,6 +771,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    if size < 1 << 20 {
+        CARD_SMALL_BYTES.fetch_add(size, Ordering::Relaxed);
+    }
     Some(buffer)
 }
 
@@ -831,13 +838,25 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+    let small = size < 1 << 20;
+    if small && CARD_SMALL_BYTES.fetch_add(size, Ordering::Relaxed) + size > most / 2 {
+        CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let cap = most + most / 2;
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > cap {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        if small {
+            CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        if small {
+            CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
     }
     buffer
 }
@@ -3377,6 +3396,9 @@ impl Drop for Shadow {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                if card.size < 1 << 20 {
+                    CARD_SMALL_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);

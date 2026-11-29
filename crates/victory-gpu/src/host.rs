@@ -349,10 +349,10 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Whether new memory is given a residency priority by its use
-/// (`VICTORY_RESIDENCY_PRIORITY=1`; off by default).
+/// (`VICTORY_RESIDENCY_PRIORITY=0` disables; on by default).
 fn priorities_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_RESIDENCY_PRIORITY"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0"))
 }
 
 /// With [`priorities_on`]: what the system keeps on the card first when
@@ -11093,6 +11093,10 @@ impl PresentWorker {
         Some(Self { inner })
     }
 
+    fn is_busy(&self) -> bool {
+        self.inner.0.lock().unwrap_or_else(|e| e.into_inner()).busy
+    }
+
     fn wait_idle(&self) {
         let (lock, _, done) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -11116,6 +11120,7 @@ impl PresentWorker {
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     worker: Option<PresentWorker>,
+    standby_back: Option<ID3D12Resource>,
     allow_tearing: bool,
     width: u32,
     height: u32,
@@ -11541,8 +11546,15 @@ impl Host {
             };
         }
         let state_u32 = state;
+        #[cfg(feature = "diagnostics")]
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        #[cfg(not(feature = "diagnostics"))]
+        let read_now = crate::capture::wanted(frame);
         let p = presenter.as_mut()?;
-        if let Some(worker) = &p.worker {
+        let needs_resize = (p.width, p.height, p.format) != (width, height, format);
+        if (read_now || needs_resize)
+            && let Some(worker) = &p.worker
+        {
             worker.wait_idle();
         }
         if planes.is_some() && p.composer.is_none() {
@@ -11555,9 +11567,10 @@ impl Host {
                 }
             }
         }
-        if (p.width, p.height, p.format) != (width, height, format) {
+        if needs_resize {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            p.standby_back = None;
             let resize_flags = if p.allow_tearing {
                 DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
             } else {
@@ -11602,17 +11615,40 @@ impl Host {
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
+            // When the monitor is in standby or no foreground window exists, the
+            // display driver's background frame-rate limiter sleeps inside
+            // `Present` on `victory-present`. Rather than stalling `victory-submit`
+            // in `wait_idle` or touching `swap_chain` concurrently with `Present`,
+            // record the identical composite/copy/overlay work into a device-local
+            // standby render target on `self.queue` until `victory-present` is free.
+            let mut standby = !read_now && p.worker.as_ref().is_some_and(PresentWorker::is_busy);
+            let back = if standby {
+                if p.standby_back.is_none() {
+                    p.standby_back = self.standby_back_buffer(width, height, format);
+                }
+                if let Some(sb) = p.standby_back.clone() {
+                    sb
+                } else {
+                    standby = false;
+                    if let Some(worker) = &p.worker {
+                        worker.wait_idle();
+                    }
+                    let index = p.swap_chain.GetCurrentBackBufferIndex();
+                    let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                        return None;
+                    };
+                    back
+                }
+            } else {
+                let index = p.swap_chain.GetCurrentBackBufferIndex();
+                let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                    return None;
+                };
+                back
             };
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-            #[cfg(not(feature = "diagnostics"))]
-            let read_now = crate::capture::wanted(frame);
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -11785,10 +11821,12 @@ impl Host {
             } else {
                 DXGI_PRESENT(0)
             };
-            if let (false, Some(worker)) = (read_now, &p.worker) {
-                worker.submit(p.swap_chain.clone(), present_flags);
-            } else {
-                let _ = p.swap_chain.Present(0, present_flags);
+            if !standby {
+                if let (false, Some(worker)) = (read_now, &p.worker) {
+                    worker.submit(p.swap_chain.clone(), present_flags);
+                } else {
+                    let _ = p.swap_chain.Present(0, present_flags);
+                }
             }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
@@ -11867,6 +11905,7 @@ impl Host {
             Ok(Presenter {
                 swap_chain,
                 worker,
+                standby_back: None,
                 allow_tearing,
                 width,
                 height,
@@ -11880,6 +11919,49 @@ impl Host {
                 menu: menu::Menu::new(),
             })
         }
+    }
+
+    fn standby_back_buffer(
+        &self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width.max(1)),
+            Height: height.max(1),
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain device-local render-target creation in `PRESENT` state.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                not_resident(),
+                &desc,
+                D3D12_RESOURCE_STATE_PRESENT,
+                None,
+                &mut tex,
+            )
+        };
+        let made = made
+            .and_then(|()| tex.as_ref().map_or(Ok(()), |t| resident(&self.device, t)))
+            .and_then(|()| mapped(&self.device));
+        made.ok().and(tex)
     }
 }
 
