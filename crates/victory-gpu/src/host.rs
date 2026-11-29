@@ -1612,6 +1612,9 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Shared write-back scratch chunks for [`HostList::fill_scratch`] so
+    /// root CBV fills can also execute on the card via `card_steps`.
+    shared_scratch: Mutex<card_steps::SharedScratch>,
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
@@ -1707,6 +1710,7 @@ pub(crate) struct LandedObjects {
     /// (or freed) only once the lag is over; left with the list when lists
     /// keep their own chunks (`VICTORY_SCRATCH_POOL=0`).
     _scratch: Scratch,
+    _shared_scratch: card_steps::SharedScratch,
 }
 
 /// What a list does with a depth texture that has a colour twin
@@ -2758,6 +2762,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
+    card_steps::trim_shared_chunks();
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
@@ -5511,6 +5516,7 @@ impl Host {
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
+                shared_scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
@@ -7869,6 +7875,11 @@ impl HostList {
             } else {
                 Scratch::default()
             },
+            _shared_scratch: if scratch_pool() {
+                std::mem::take(self.shared_scratch.get_mut().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                card_steps::SharedScratch::default()
+            },
         }
     }
 
@@ -7907,6 +7918,10 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        self.shared_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -8559,6 +8574,27 @@ impl HostList {
         if known.is_some() {
             return known;
         }
+        if card_steps::stage() > 0
+            && let Some(host) = host()
+            && let Some((buffer, at, to)) = self
+                .shared_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .alloc(host, self, len)
+        {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
+            let forwarded = self.forward_fill(src as usize, len as usize);
+            let mut deferred = self.deferred();
+            deferred.copies.push(Step::Fill(
+                to as usize,
+                forwarded,
+                len as usize,
+                Some(card_steps::FillTo::Buffer(buffer, at)),
+            ));
+            deferred.filled.insert(key, gpu);
+            return Some(gpu);
+        }
         let (gpu, to) = self.scratch(len)?;
         self.defer_fill(to, src, len as usize);
         self.deferred().filled.insert(key, gpu);
@@ -8577,7 +8613,7 @@ impl HostList {
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
-        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
+        let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), 0));
         let src = self.forward_fill(src as usize, len);
         self.deferred().copies.push(Step::Fill(dst as usize, src, len, to));
     }

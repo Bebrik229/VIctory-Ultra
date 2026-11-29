@@ -139,7 +139,8 @@ struct HeapBank {
     heap: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
-    next: Mutex<(u32, Vec<bool>)>,
+    cap: u32,
+    next: Mutex<(u32, Vec<u64>)>,
     free: std::sync::atomic::AtomicU32,
     too_long: std::sync::atomic::AtomicU32,
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
@@ -1598,10 +1599,13 @@ pub(crate) fn slot_story(slot: u32) -> String {
             let rel = index.saturating_sub(host.dyn_virt_base());
             let per_bank = host.dyn_per_bank().max(1);
             let (bank, local) = ((rel / per_bank) as usize, rel % per_bank);
-            let taken = host
-                .banks
-                .get(bank)
-                .and_then(|b| b.next.lock().unwrap_or_else(|e| e.into_inner()).1.get(local as usize).copied());
+            let taken = host.banks.get(bank).and_then(|b| {
+                let guard = b.next.lock().unwrap_or_else(|e| e.into_inner());
+                let bit = local as usize;
+                (bit < b.cap as usize)
+                    .then(|| guard.1.get(bit / 64).copied().map(|w| (w >> (bit % 64)) & 1 != 0))
+                    .flatten()
+            });
             format!("dynamic slot {} (taken {taken:?})", rel)
         };
         if twin {
@@ -1891,7 +1895,8 @@ impl HostHeap {
                 heap,
                 cpu,
                 gpu,
-                next: Mutex::new((0, vec![false; dyn_per_bank as usize])),
+                cap: dyn_per_bank,
+                next: Mutex::new((0, make_slot_words(dyn_per_bank))),
                 free: std::sync::atomic::AtomicU32::new(dyn_per_bank),
                 too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
                 kept: (0..dyn_per_bank).map(|_| Mutex::new(None)).collect(),
@@ -2099,51 +2104,187 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+fn make_slot_words(cap: u32) -> Vec<u64> {
+    let cap = cap as usize;
+    let mut words = vec![0u64; cap.div_ceil(64)];
+    let rem = cap % 64;
+    if rem != 0
+        && let Some(last) = words.last_mut()
+    {
+        *last = !0u64 << rem;
+    }
+    words
+}
+
+/// Finds the first contiguous run of `n` zero bits in `[lo, hi)` across `words_len` words.
+fn find_free_run_with(
+    words_len: usize,
+    mut word_at: impl FnMut(usize) -> u64,
+    lo: usize,
+    hi: usize,
+    n: usize,
+) -> Option<usize> {
+    if n == 0 || lo >= hi || hi - lo < n || words_len == 0 {
+        return None;
+    }
+    let first_word = lo / 64;
+    let last_word = ((hi - 1) / 64).min(words_len - 1);
+    if first_word > last_word {
+        return None;
+    }
+    let lo_bit = lo % 64;
+    let hi_bit = hi % 64;
+    let mut run = 0usize;
+    for w in first_word..=last_word {
+        let mut taken = word_at(w);
+        if w == first_word && lo_bit != 0 {
+            taken |= (1u64 << lo_bit) - 1;
+        }
+        if w == last_word && hi_bit != 0 {
+            taken |= !0u64 << hi_bit;
+        }
+        if taken == u64::MAX {
+            run = 0;
+            continue;
+        }
+        if taken == 0 {
+            if n <= 64 {
+                return Some(w * 64 - run);
+            }
+            run += 64;
+            if run >= n {
+                return Some((w + 1) * 64 - run);
+            }
+            continue;
+        }
+        let mut free = !taken;
+        if run > 0 {
+            let prefix = taken.trailing_zeros() as usize;
+            if run + prefix >= n {
+                return Some(w * 64 - run);
+            }
+            if prefix > 0 {
+                free &= !((1u64 << prefix) - 1);
+            }
+            run = 0;
+        }
+        while free != 0 {
+            let b = free.trailing_zeros() as usize;
+            let len = (free >> b).trailing_ones() as usize;
+            if len >= n {
+                return Some(w * 64 + b);
+            }
+            if b + len == 64 {
+                run = len;
+                break;
+            }
+            free &= !(((1u64 << len) - 1) << b);
+        }
+    }
+    None
+}
+
+fn set_bits(words: &mut [u64], first: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let end = first + n;
+    let first_word = first / 64;
+    let last_word = (end - 1) / 64;
+    let lo_mask = !0u64 << (first % 64);
+    let hi_bit = end % 64;
+    let hi_mask = if hi_bit == 0 { !0u64 } else { (1u64 << hi_bit) - 1 };
+    if first_word == last_word {
+        words[first_word] |= lo_mask & hi_mask;
+    } else {
+        words[first_word] |= lo_mask;
+        words[first_word + 1..last_word].fill(!0u64);
+        words[last_word] |= hi_mask;
+    }
+}
+
+fn clear_and_count_bits(words: &mut [u64], start: usize, end: usize) -> u32 {
+    if start >= end {
+        return 0;
+    }
+    let first_word = start / 64;
+    let last_word = (end - 1) / 64;
+    let lo_mask = !0u64 << (start % 64);
+    let hi_bit = end % 64;
+    let hi_mask = if hi_bit == 0 { !0u64 } else { (1u64 << hi_bit) - 1 };
+    if first_word == last_word {
+        let mask = lo_mask & hi_mask;
+        let given = (words[first_word] & mask).count_ones();
+        words[first_word] &= !mask;
+        given
+    } else {
+        let mut given = (words[first_word] & lo_mask).count_ones();
+        words[first_word] &= !lo_mask;
+        for w in &mut words[first_word + 1..last_word] {
+            given += w.count_ones();
+            *w = 0;
+        }
+        given += (words[last_word] & hi_mask).count_ones();
+        words[last_word] &= !hi_mask;
+        given
+    }
+}
+
+fn largest_free_run(words: &[u64], cap: u32) -> u32 {
+    let cap = cap as usize;
+    let mut run = 0u32;
+    let mut largest = 0u32;
+    for i in 0..cap {
+        let occupied = words.get(i / 64).is_none_or(|w| (w >> (i % 64)) & 1 != 0);
+        run = if occupied { 0 } else { run + 1 };
+        largest = largest.max(run);
+    }
+    largest
+}
+
 fn alloc_bank(bank: &HeapBank, n: u32) -> Option<u32> {
+    let end = bank.cap as usize;
+    let n_usize = n as usize;
+    if n_usize == 0 || n_usize > end {
+        return None;
+    }
+    if bank.free.load(std::sync::atomic::Ordering::Relaxed) < n
+        || n >= bank.too_long.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
     let mut guard = bank.next.lock().unwrap_or_else(|e| e.into_inner());
     let (next, taken) = &mut *guard;
     let enough = bank.free.load(std::sync::atomic::Ordering::Relaxed) >= n
         && n < bank.too_long.load(std::sync::atomic::Ordering::Relaxed);
-    let n_usize = n as usize;
-    let cursor = *next as usize;
-    let end = taken.len();
-    let second_end = cursor.saturating_add(n_usize.saturating_sub(1)).min(end);
-    let starts = (cursor..end).chain(0..second_end);
-    let mut run = 0;
-    let mut found = None;
-    let mut last = usize::MAX;
-    for at in starts.take(if enough { usize::MAX } else { 0 }) {
-        if at != last.wrapping_add(1) {
-            run = 0;
-        }
-        last = at;
-        run = if taken[at] { 0 } else { run + 1 };
-        if run == n_usize {
-            found = Some(at + 1 - n_usize);
-            break;
-        }
+    if !enough {
+        return None;
     }
+    let cursor = (*next as usize) % end;
+    let second_end = cursor.saturating_add(n_usize.saturating_sub(1)).min(end);
+    let words_len = taken.len();
+    let found = find_free_run_with(words_len, |w| taken[w], cursor, end, n_usize)
+        .or_else(|| find_free_run_with(words_len, |w| taken[w], 0, second_end, n_usize));
     let Some(first) = found else {
-        if enough {
-            bank.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
-        }
+        bank.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
-    taken[first..first + n_usize].fill(true);
+    set_bits(taken, first, n_usize);
     bank.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
     *next = ((first + n_usize) % end) as u32;
     Some(first as u32)
 }
 
 fn free_bank(bank: &HeapBank, at: u32, n: u32) {
-    let mut guard = bank.next.lock().unwrap_or_else(|e| e.into_inner());
-    let end = (at + n).min(guard.1.len() as u32) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
-        let given = slots.iter().filter(|taken| **taken).count() as u32;
-        bank.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-        bank.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        slots.fill(false);
+    let start = at as usize;
+    let end = at.saturating_add(n).min(bank.cap) as usize;
+    if start >= end {
+        return;
     }
+    let mut guard = bank.next.lock().unwrap_or_else(|e| e.into_inner());
+    let given = clear_and_count_bits(&mut guard.1, start, end);
+    bank.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+    bank.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl HostHeap {
@@ -2187,12 +2328,7 @@ impl HostHeap {
             ONCE.call_once(|| {
                 let bk = &self.banks[b];
                 let (_, taken) = &*bk.next.lock().unwrap_or_else(|e| e.into_inner());
-                let mut run = 0u32;
-                let mut largest_free = 0u32;
-                for &occupied in taken.iter() {
-                    run = if occupied { 0 } else { run + 1 };
-                    largest_free = largest_free.max(run);
-                }
+                let largest_free = largest_free_run(taken, bk.cap);
                 tracing::warn!(
                     bank = b,
                     n,
@@ -2227,27 +2363,65 @@ impl HostHeap {
         if self.banks.len() <= 1 {
             return self.dynamic_in(0, n);
         }
+        let n_usize = n as usize;
+        let end = r.dyn_per_bank as usize;
+        if end == 0 || n_usize > end {
+            return None;
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        if self
+            .banks
+            .iter()
+            .any(|b| b.free.load(std::sync::atomic::Ordering::Relaxed) < n)
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            }
+            return None;
+        }
         let mut guards: Vec<_> = self
             .banks
             .iter()
             .map(|b| b.next.lock().unwrap_or_else(|e| e.into_inner()))
             .collect();
-        let n_usize = n as usize;
-        let end = r.dyn_per_bank as usize;
-        let mut found = None;
-        let mut run = 0;
-        for at in 0..end {
-            let taken_any = guards.iter().any(|g| g.1[at]);
-            run = if taken_any { 0 } else { run + 1 };
-            if run == n_usize {
-                found = Some(at + 1 - n_usize);
-                break;
+        if self
+            .banks
+            .iter()
+            .any(|b| b.free.load(std::sync::atomic::Ordering::Relaxed) < n)
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
             }
+            return None;
         }
+        let words_len = guards[0].1.len();
+        let cursor = (guards[0].0 as usize) % end;
+        let second_end = cursor.saturating_add(n_usize.saturating_sub(1)).min(end);
+        let found = find_free_run_with(
+            words_len,
+            |w| guards.iter().fold(0u64, |acc, g| acc | g.1[w]),
+            cursor,
+            end,
+            n_usize,
+        )
+        .or_else(|| {
+            find_free_run_with(
+                words_len,
+                |w| guards.iter().fold(0u64, |acc, g| acc | g.1[w]),
+                0,
+                second_end,
+                n_usize,
+            )
+        });
         let Some(first) = found else {
             #[cfg(feature = "diagnostics")]
             {
@@ -2257,8 +2431,10 @@ impl HostHeap {
             }
             return None;
         };
+        let next_cursor = ((first + n_usize) % end) as u32;
         for (b_idx, g) in guards.iter_mut().enumerate() {
-            g.1[first..first + n_usize].fill(true);
+            set_bits(&mut g.1, first, n_usize);
+            g.0 = next_cursor;
             self.banks[b_idx].free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         }
         for s in &r.shared_dyn[first..first + n_usize] {
@@ -7810,5 +7986,81 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+
+    #[test]
+    fn multibank_slot_bitset_matches_bool_scan_and_wraps_cursor() {
+        let ref_scan = |b: &[Vec<bool>], lo: usize, hi: usize, n: usize| -> Option<usize> {
+            if n == 0 || lo >= hi || hi - lo < n {
+                return None;
+            }
+            let mut run = 0usize;
+            for at in lo..hi {
+                let any = b.iter().any(|v| v[at]);
+                run = if any { 0 } else { run + 1 };
+                if run == n {
+                    return Some(at + 1 - n);
+                }
+            }
+            None
+        };
+        for cap in [1usize, 63, 64, 65, 191, 256, 300] {
+            let mut bools = [vec![false; cap], vec![false; cap], vec![false; cap]];
+            let mut words = [
+                make_slot_words(cap as u32),
+                make_slot_words(cap as u32),
+                make_slot_words(cap as u32),
+            ];
+            let mut seed = 0x517c_c1b7_2722_0a95u64 ^ cap as u64;
+            let mut rng = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as usize
+            };
+            let mut cursor = 0usize;
+            for step in 0..800 {
+                let op = rng() % 4;
+                if op < 2 {
+                    let bank = rng() % 3;
+                    let n = 1 + rng() % cap.min(140);
+                    let second = cursor.saturating_add(n.saturating_sub(1)).min(cap);
+                    let want = ref_scan(&bools[bank..=bank], cursor, cap, n)
+                        .or_else(|| ref_scan(&bools[bank..=bank], 0, second, n));
+                    let got = find_free_run_with(words[bank].len(), |w| words[bank][w], cursor, cap, n)
+                        .or_else(|| find_free_run_with(words[bank].len(), |w| words[bank][w], 0, second, n));
+                    assert_eq!(got, want, "single-bank cap={cap} step={step} cursor={cursor} n={n}");
+                    if let Some(first) = got {
+                        bools[bank][first..first + n].fill(true);
+                        set_bits(&mut words[bank], first, n);
+                        cursor = (first + n) % cap;
+                    }
+                } else if op == 2 {
+                    let n = 1 + rng() % cap.min(140);
+                    let second = cursor.saturating_add(n.saturating_sub(1)).min(cap);
+                    let want = ref_scan(&bools, cursor, cap, n)
+                        .or_else(|| ref_scan(&bools, 0, second, n));
+                    let wlen = words[0].len();
+                    let got = find_free_run_with(wlen, |w| words[0][w] | words[1][w] | words[2][w], cursor, cap, n)
+                        .or_else(|| find_free_run_with(wlen, |w| words[0][w] | words[1][w] | words[2][w], 0, second, n));
+                    assert_eq!(got, want, "3-bank cap={cap} step={step} cursor={cursor} n={n}");
+                    if let Some(first) = got {
+                        for b in 0..3 {
+                            bools[b][first..first + n].fill(true);
+                            set_bits(&mut words[b], first, n);
+                        }
+                        cursor = (first + n) % cap;
+                    }
+                } else {
+                    let bank = rng() % 3;
+                    let start = rng() % cap;
+                    let end = (start + 1 + rng() % 96).min(cap);
+                    let want_cleared = bools[bank][start..end].iter().filter(|&&x| x).count() as u32;
+                    bools[bank][start..end].fill(false);
+                    let got_cleared = clear_and_count_bits(&mut words[bank], start, end);
+                    assert_eq!(got_cleared, want_cleared, "clear cap={cap} step={step} {start}..{end}");
+                }
+            }
+        }
     }
 }

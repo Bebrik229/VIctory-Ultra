@@ -124,8 +124,126 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
-    /// A buffer the card can write, filled from its beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer the card can write, filled at the given byte offset.
+    Buffer(ID3D12Resource, u64),
+}
+
+const SHARED_SCRATCH_FIRST: u64 = 256 << 10;
+const SHARED_SCRATCH_CHUNK: u64 = 2 << 20;
+const SHARED_SPARE_MOST: u64 = 64 << 20;
+static SHARED_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// Pooled `D3D12_HEAP_TYPE_CUSTOM` (`WRITE_BACK`, `L0`) scratch chunks for
+/// [`HostList::fill_scratch`], allowing root CBV fills to execute either on
+/// the CPU or via `CopyBufferRegion` on the card without a fence wait.
+#[derive(Default)]
+pub(crate) struct SharedScratch {
+    chunks: Vec<(Chunk, u64)>,
+    current: usize,
+    used: u64,
+}
+
+// SAFETY: persistent CPU mappings of free-threaded D3D12 shared buffers,
+// written exclusively by the owning `HostList` until reset/drop.
+unsafe impl Send for SharedScratch {}
+
+impl Drop for SharedScratch {
+    fn drop(&mut self) {
+        give_shared_chunks(std::mem::take(&mut self.chunks));
+    }
+}
+
+fn take_shared_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    if scratch_pool()
+        && let Some(chunk) = SHARED_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+    {
+        return Some(chunk);
+    }
+    let (buffer, data) = host.shared_buffer(size)?;
+    name(&buffer, || "list shared scratch".into());
+    Some(Chunk {
+        buffer,
+        data: data as usize,
+    })
+}
+
+fn give_shared_chunks(chunks: Vec<(Chunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = SHARED_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = if scratch_pool() && !crate::residency::limited_host_ram() {
+            SHARED_SPARE_MOST
+        } else {
+            0
+        };
+        for (chunk, size) in chunks {
+            if let Some(c) = spare.give(chunk, size, limit) {
+                freed.push(c);
+            }
+        }
+    }
+    drop(freed);
+}
+
+pub(super) fn trim_shared_chunks() {
+    let freed: Vec<(Chunk, u64)> = {
+        let mut spare = SHARED_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.kept.is_empty() {
+            return;
+        }
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    let _ = std::thread::Builder::new()
+        .name("victory-trim-shared".into())
+        .spawn(move || drop(freed));
+}
+
+impl SharedScratch {
+    pub(super) fn reset(&mut self) {
+        (self.current, self.used) = (0, 0);
+        if scratch_pool() {
+            give_shared_chunks(std::mem::take(&mut self.chunks));
+        }
+    }
+
+    pub(super) fn alloc(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        len: u64,
+    ) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        let aligned = len.max(1).next_multiple_of(256);
+        if aligned > SHARED_SCRATCH_CHUNK {
+            let (buffer, data) = host.shared_buffer(aligned)?;
+            name(&buffer, || format!("list shared scratch {aligned:#x}"));
+            list.deferred().hold_upload(buffer.clone(), aligned);
+            return Some((buffer, 0, data));
+        }
+        while self.current < self.chunks.len() && self.used + aligned > self.chunks[self.current].1 {
+            (self.current, self.used) = (self.current + 1, 0);
+        }
+        if self.current == self.chunks.len() {
+            let size = if scratch_pool() && self.chunks.is_empty() && aligned <= SHARED_SCRATCH_FIRST {
+                SHARED_SCRATCH_FIRST
+            } else {
+                SHARED_SCRATCH_CHUNK
+            };
+            let chunk = take_shared_chunk(host, size)?;
+            self.chunks.push((chunk, size));
+            self.used = 0;
+        }
+        let (data, buffer) = (
+            self.chunks[self.current].0.data,
+            self.chunks[self.current].0.buffer.clone(),
+        );
+        let at = self.used;
+        self.used += aligned;
+        Some((buffer, at, (data + at as usize) as *mut u8))
+    }
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -637,8 +755,8 @@ enum To {
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
     Slot(usize, u32),
-    /// A buffer's beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer and its destination byte offset.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -729,6 +847,16 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static REFUSED_REASONS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+fn note_refused_reason(why: &'static str) {
+    let mut reasons = REFUSED_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, count)) = reasons.iter_mut().find(|(w, _)| *w == why) {
+        *count += 1;
+    } else {
+        reasons.push((why, 1));
+    }
+}
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -793,9 +921,9 @@ impl Host {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                note_refused_reason(why);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
                 None
             }
         }
@@ -904,7 +1032,7 @@ impl Host {
                 }
                 _ => match steps[i].fill.take() {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                    Some(FillTo::Buffer(buffer, dst_off)) => To::Buffer(buffer, dst_off),
                     None => continue,
                 },
             };
@@ -960,7 +1088,7 @@ impl Host {
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                    To::Buffer(buffer, dst_off) => writes.push((buffer, *dst_off, op.at, len)),
                     To::Slot(..) => {}
                 }
             }
@@ -1036,7 +1164,7 @@ fn noted(ops: &[Op]) {
     for op in ops {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
-            To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
+            To::Slot(..) | To::Buffer(..) => ((0, 0), 0),
         };
         let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
@@ -1049,15 +1177,36 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
-        stage(),
-        d[0],
-        d[1],
-        d[2] / 1024.0,
-        d[3],
-    );
+    let reasons = {
+        let mut r = REFUSED_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *r)
+    };
+    if reasons.is_empty() {
+        tracing::info!(
+            "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+             copies, {:.1} KB; {:.2} submissions refused and waited",
+            stage(),
+            d[0],
+            d[1],
+            d[2] / 1024.0,
+            d[3],
+        );
+    } else {
+        let why_text: Vec<String> = reasons
+            .into_iter()
+            .map(|(w, n)| format!("{w}: {:.2}", n as f64 / frames))
+            .collect();
+        tracing::info!(
+            "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+             copies, {:.1} KB; {:.2} submissions refused and waited ({})",
+            stage(),
+            d[0],
+            d[1],
+            d[2] / 1024.0,
+            d[3],
+            why_text.join("; "),
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -1538,5 +1687,28 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    #[test]
+    fn shared_scratch_aligns_offsets_and_reuses_pooled_chunks() {
+        let Some(host) = host() else {
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let mut s = SharedScratch::default();
+        let (b0, off0, p0) = s.alloc(host, &list, 128).unwrap();
+        let (b1, off1, p1) = s.alloc(host, &list, 300).unwrap();
+        assert_eq!(off0, 0);
+        assert_eq!(off1, 256);
+        assert_eq!(b0.as_raw(), b1.as_raw());
+        assert_eq!(p1 as usize - p0 as usize, 256);
+        let raw0 = b0.as_raw();
+        drop((b0, b1));
+        s.reset();
+        let (b2, off2, _) = s.alloc(host, &list, 64).unwrap();
+        assert_eq!(off2, 0);
+        if scratch_pool() && !crate::residency::limited_host_ram() {
+            assert_eq!(b2.as_raw(), raw0);
+        }
     }
 }
