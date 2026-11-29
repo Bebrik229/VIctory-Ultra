@@ -1239,10 +1239,18 @@ thread_local! {
 /// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
-    if let Some(bits) = TEST_RDNA.get() {
-        return bits;
+    {
+        if let Some(bits) = TEST_RDNA.get() {
+            return bits;
+        }
+        return if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 };
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    #[cfg(not(test))]
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        super::host_float()
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -4720,9 +4728,9 @@ impl<'a> Lower<'a> {
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes (in the paired form, the lane being
-    /// lowered). Without `exchange` or the paired form: the host lane.
+    /// lowered). Without `exchange`, `halves`, or the paired form: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() && self.twin.is_none() {
+        if self.exchange.is_none() && self.halves.is_none() && self.twin.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -4944,7 +4952,7 @@ impl<'a> Lower<'a> {
     /// This lane's bit of the mask `lo`, `hi` (wave64).
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
         self.s.flags |= flags::WAVE_OPS;
-        let lane = if self.exchange.is_some() || self.twin.is_some() {
+        let lane = if self.exchange.is_some() || self.halves.is_some() || self.twin.is_some() {
             self.console_lane()
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])

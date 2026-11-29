@@ -83,6 +83,7 @@ fn build() -> [u8; 32] {
             "VICTORY_ONE_MODE_PER_REGISTER",
             "VICTORY_SPILL_STRICT",
             "VICTORY_RDNA_FLOAT",
+            "VICTORY_HOST_FLOAT",
             "VICTORY_WAVE_WIDE_LAST",
             "VICTORY_UINT_LIGHTS",
             "VICTORY_WAVE_NATIVE",

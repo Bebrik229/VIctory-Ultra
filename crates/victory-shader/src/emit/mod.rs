@@ -405,6 +405,18 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On non-RDNA hosts (such as NVIDIA): which hardware float fast-paths of
+/// [`rdna`] are enabled (`VICTORY_HOST_FLOAT`, decimal or `0x` hex; default
+/// `MAX_MIN | LEGACY | MED3` = `7`, keeping `FRACT` off because NVIDIA `Frc`
+/// on tiny negative floats can round to `1.0`).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), rdna::MAX_MIN | rdna::LEGACY | rdna::MED3, rdna::ALL)
+    })
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
