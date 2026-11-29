@@ -1048,9 +1048,11 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
-        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.barriers(&[barrier]) };
+        if before != state {
+            let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+            // SAFETY: an open list and a live texture.
+            unsafe { list.list.barriers(&[barrier]) };
+        }
     }
     if state & WRITE_STATES != 0 {
         list.note_alias_source_write(resource);

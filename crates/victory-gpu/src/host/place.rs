@@ -477,6 +477,7 @@ impl HostList {
         drop(deferred);
         self.has_placed.store(true, Ordering::Relaxed);
         self.changed_something();
+        self.changed_ro_tex();
         true
     }
 

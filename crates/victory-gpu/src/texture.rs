@@ -415,13 +415,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
             let state = crate::host::legal_state(texture, COPY_SOURCE);
-            let barrier = crate::host::transition(
-                texture,
-                D3D12_RESOURCE_STATES(before as i32),
-                D3D12_RESOURCE_STATES(state as i32),
-            );
-            // SAFETY: an open list and a live texture.
-            unsafe { list.list.barriers(&[barrier]) };
+            if before != state {
+                let barrier = crate::host::transition(
+                    texture,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATES(state as i32),
+                );
+                // SAFETY: an open list and a live texture.
+                unsafe { list.list.barriers(&[barrier]) };
+            }
             before
         });
         crate::list::ensure_state(list, placed, COPY_DEST);
@@ -673,13 +675,20 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+static HOST_WRITTEN_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HOST_WRITTEN: std::sync::RwLock<
+    Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
+> = std::sync::RwLock::new(None);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        let added = set.get_or_insert_with(Default::default).insert(resource as usize);
+        if added {
+            HOST_WRITTEN_LEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        added
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -742,8 +751,11 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
+    if HOST_WRITTEN_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
@@ -755,9 +767,13 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
+    if HOST_WRITTEN_LEN.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = set.as_mut()
+            && set.remove(&resource)
+        {
+            HOST_WRITTEN_LEN.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
@@ -879,19 +895,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     } else {
         0
     };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
+    // Once a list for each first level; check per-list bitset before touching
+    // any global lock so `victory-list-*` threads do not contend on `HOST_WRITTEN`.
+    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
         return;
     }
-    // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
-    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+    // shortcut: a texture the host copied into keeps the host's contents
+    // even if the title later writes its memory too.
+    if host_wrote(resource as usize) {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {

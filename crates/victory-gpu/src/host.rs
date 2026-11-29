@@ -1691,6 +1691,12 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch NOT bumped on `Vacant` read-only (`SHADER_RESOURCE` /
+    /// `DEPTH_READ`) first-use texture transitions.
+    write_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch bumped ONLY on reset, title-written deferred steps, or
+    /// non-read-only transitions on `flags & 0x7 == 0` textures.
+    ro_tex_epoch: std::sync::atomic::AtomicU64,
     /// Whether this list may have un-synchronized GPU UAV writes (`true` at start/reset
     /// because an earlier list in the same submission may have pending UAV writes).
     uav_dirty: std::sync::atomic::AtomicBool,
@@ -5686,6 +5692,8 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                write_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                ro_tex_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
                 budget_dirty: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
@@ -8494,6 +8502,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.changed_something();
+        self.changed_ro_tex();
         self.uav_dirty.store(true, Ordering::Relaxed);
         self.budget_dirty.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
@@ -8557,7 +8566,19 @@ impl HostList {
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
     pub(crate) fn changed_something(&self) {
+        let e = next_epoch();
+        self.epoch.store(e, Ordering::Relaxed);
+        self.write_epoch.store(e, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn changed_read_only(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn changed_ro_tex(&self) {
+        self.ro_tex_epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
     /// See [`HostList::changed_something`].
@@ -8568,6 +8589,16 @@ impl HostList {
 
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn write_epoch(&self) -> u64 {
+        (crate::resource::ro_copy_epoch() << 32) | (self.write_epoch.load(Ordering::Relaxed) & 0xffff_ffff)
+    }
+
+    #[inline]
+    pub(crate) fn ro_tex_epoch(&self) -> u64 {
+        (crate::resource::ro_copy_epoch() << 32) | (self.ro_tex_epoch.load(Ordering::Relaxed) & 0xffff_ffff)
     }
 
     pub(crate) fn mark_uav_dirty(&self) {
@@ -8691,7 +8722,9 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        const READ_ONLY_STATES: u32 = 0x20 | 0x40 | 0x80;
         let copy = crate::resource::host_copy(resource)?;
+        let is_ro_tex = copy.flags() & 0x7 == 0;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
@@ -8700,13 +8733,23 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
+                if wanted != 0 && (wanted & !READ_ONLY_STATES) == 0 {
+                    self.changed_read_only();
+                } else {
+                    self.changed_something();
+                    if is_ro_tex {
+                        self.changed_ro_tex();
+                    }
+                }
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    if is_ro_tex {
+                        self.changed_ro_tex();
+                    }
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -8911,6 +8954,7 @@ impl HostList {
     /// through unordered access: if it is of a kind copied back
     /// ([`crate::texback`]), the list copies it when it closes.
     pub(crate) fn texture_written(&self, resource: crate::object::This) {
+        self.changed_something();
         if !crate::texback::wanted(resource) {
             return;
         }
@@ -9287,6 +9331,7 @@ impl HostList {
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
         self.changed_something();
+        self.changed_ro_tex();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -9417,6 +9462,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.changed_something();
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
@@ -9830,6 +9876,7 @@ impl HostList {
         deferred.title_written();
         drop(deferred);
         self.changed_something();
+        self.changed_ro_tex();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

@@ -1655,6 +1655,15 @@ static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec:
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[cfg(windows)]
+static RO_COPY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn ro_copy_epoch() -> u64 {
+    RO_COPY_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1683,6 +1692,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        RO_COPY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -2767,6 +2777,7 @@ pub(crate) fn let_go_idle() {
     drop(all);
     reclaim_pending_tiles();
     if went > 0 {
+        RO_COPY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         crate::host::trail(|| {
             format!(
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
@@ -3656,6 +3667,7 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            RO_COPY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
@@ -3962,6 +3974,46 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    // Per-thread L2-resident direct-mapped cache (2,048 entries = 144 KB) so
+    // `victory-list-*` and `sync_heaps` threads resolve repeated placed textures
+    // without contending on the global `PLACED_TEXTURES` mutex.
+    const RECENT_CAP: usize = 2048;
+    type RecentEntry = (u64, [u32; 14], usize);
+    thread_local! {
+        static RECENT: std::cell::RefCell<Option<Box<[RecentEntry]>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let recent_slot = ((address >> 8)
+        ^ (address >> 19)
+        ^ (u64::from(desc[4]) << 3)
+        ^ u64::from(desc[8])) as usize
+        & (RECENT_CAP - 1);
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let cached = RECENT.with(|cell| {
+            let borrow = cell.borrow();
+            borrow.as_ref().and_then(|arr| {
+                let e = &arr[recent_slot];
+                (e.0 == address && e.1 == *desc && e.2 != 0).then_some(e.2 as This)
+            })
+        });
+        if let Some(object) = cached {
+            return Some(object);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    if raw == key {
+        let cached = RECENT.with(|cell| {
+            let borrow = cell.borrow();
+            borrow.as_ref().and_then(|arr| {
+                let e = &arr[recent_slot];
+                (e.0 == address && e.1 == *desc && e.2 != 0).then_some(e.2 as This)
+            })
+        });
+        if let Some(object) = cached {
+            return Some(object);
+        }
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
@@ -3984,6 +4036,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        RECENT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let arr = borrow.get_or_insert_with(|| {
+                vec![(0u64, [0u32; 14], 0usize); RECENT_CAP].into_boxed_slice()
+            });
+            arr[recent_slot] = (address, *desc, r);
+        });
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -4009,7 +4068,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     resource(out)
         .host
         .placed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+        .store(true, std::sync::atomic::Ordering::Release);
+    drop(map);
+    RECENT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let arr = borrow.get_or_insert_with(|| {
+            vec![(0u64, [0u32; 14], 0usize); RECENT_CAP].into_boxed_slice()
+        });
+        arr[recent_slot] = (address, *desc, out as usize);
+    });
     Some(out)
 }
 

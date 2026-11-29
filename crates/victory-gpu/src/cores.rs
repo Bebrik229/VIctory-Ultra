@@ -2,9 +2,8 @@
 //! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
-/// The system's processor sets of group 0: each one's id, its efficiency
-/// class (higher is faster) and its core (which two of them may share).
-fn cpu_sets() -> Vec<(u32, u8, u8)> {
+/// Full group-0 CPU set record: `(id, efficiency_class, core_index, logical_processor_index)`.
+fn cpu_set_records() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,11 +23,17 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex, set.LogicalProcessorIndex));
         }
         at += info.Size as usize;
     }
     sets
+}
+
+/// The system's processor sets of group 0: each one's id, its efficiency
+/// class (higher is faster) and its core (which two of them may share).
+fn cpu_sets() -> Vec<(u32, u8, u8)> {
+    cpu_set_records().into_iter().map(|(id, eff, core, _)| (id, eff, core)).collect()
 }
 
 /// The bytes of the last-level cache each processor set of group 0 shares,
@@ -175,11 +180,47 @@ fn l3() -> &'static [(u32, u32, u64)] {
     L3.get_or_init(l3_of_sets)
 }
 
+/// Primary logical processor of each distinct physical core when SMT is
+/// present on a homogeneous single-CCD CPU (e.g. 6C/12T Ryzen 5 5600 or
+/// 8C/16T Ryzen 7 7800X3D with unified 96 MB 3D V-Cache). Returns empty if
+/// every set already sits on a distinct physical core (no SMT siblings).
+fn fast_by_physical(sets: &[(u32, u8, u8)]) -> Vec<u32> {
+    let mut seen_cores = Vec::new();
+    let mut primary = Vec::new();
+    for &(id, _, core) in sets {
+        if !seen_cores.contains(&core) {
+            seen_cores.push(core);
+            primary.push(id);
+        }
+    }
+    if primary.len() < 2 || primary.len() == sets.len() {
+        Vec::new()
+    } else {
+        primary
+    }
+}
+
+fn physical_core_count_from(sets: &[(u32, u8, u8)]) -> usize {
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.2).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    cores.len()
+}
+
+/// Number of distinct physical cores in group 0 (e.g. 8 on 7800X3D).
+pub(crate) fn physical_core_count() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| physical_core_count_from(&cpu_sets()).max(1))
+}
+
 /// The fast sets: those of the fastest class if there are slower ones, else
 /// those of the largest cache ([`cache_cores`]), else the first cache's
-/// ([`split`]). `now`: as things are at this moment (else whether there
-/// could be any, for threads to ask at all).
-fn fast_sets(sets: &[(u32, u8, u8)], now: bool) -> Vec<u32> {
+/// ([`split`]), else all sets when [`lane_core`] reserves one physical core
+/// for `victory-submit` while keeping BOTH SMT threads open on all remaining
+/// physical cores (preventing SMT starvation on 8C/16T 7800X3D).
+/// `now`: as things are at this moment (else whether there could be any, for
+/// threads to ask at all).
+fn fast_sets_with_lane(sets: &[(u32, u8, u8)], now: bool, lane_on: bool) -> Vec<u32> {
     let by_class = fast_by_class(sets);
     if !by_class.is_empty() {
         return by_class;
@@ -191,13 +232,173 @@ fn fast_sets(sets: &[(u32, u8, u8)], now: bool) -> Vec<u32> {
         }
     }
     if !now || split() >= 1 {
-        return halves(sets, l3()).map(|h| h.0).unwrap_or_default();
+        if let Some((ours, _)) = halves(sets, l3()) {
+            return ours;
+        }
+    }
+    if (!now || lane_on) && one_core(sets).is_some() {
+        return sets.iter().map(|s| s.0).collect();
     }
     Vec::new()
 }
 
+fn fast_sets(sets: &[(u32, u8, u8)], now: bool) -> Vec<u32> {
+    fast_sets_with_lane(sets, now, if now { lane_core() } else { true })
+}
+
 fn fast_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     fast_sets(sets, true)
+}
+
+/// Primary `(cpu_set_id, logical_processor_index)` for each distinct physical
+/// core eligible for title main threads: prefers the fastest class or largest
+/// cache when heterogeneous, keeps strictly one primary logical processor per
+/// physical core for `SetThreadIdealProcessorEx`, and excludes `victory-submit`'s
+/// reserved core when `reserve_lane` (`VICTORY_LANE_CORE`) is enabled.
+fn title_physical_cores_from(
+    records: &[(u32, u8, u8, u8)],
+    l3: &[(u32, u32, u64)],
+    reserve_lane: bool,
+) -> Vec<(u32, u8)> {
+    let sets: Vec<(u32, u8, u8)> = records.iter().map(|&(id, eff, core, _)| (id, eff, core)).collect();
+    let preferred: Vec<u32> = {
+        let by_class = fast_by_class(&sets);
+        if !by_class.is_empty() {
+            by_class
+        } else {
+            let by_cache = fast_by_cache(&sets, l3);
+            if !by_cache.is_empty() {
+                by_cache
+            } else {
+                sets.iter().map(|s| s.0).collect()
+            }
+        }
+    };
+    let reserved_own = if reserve_lane {
+        one_core(&sets).map(|(own, _)| own).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut seen_cores = Vec::new();
+    let mut out = Vec::new();
+    for &(id, _, core, lp) in records {
+        if !preferred.contains(&id) || reserved_own.contains(&id) {
+            continue;
+        }
+        if !seen_cores.contains(&core) {
+            seen_cores.push(core);
+            out.push((id, lp));
+        }
+    }
+    out
+}
+
+/// All CPU set IDs (including SMT sibling threads!) on the physical cores
+/// eligible for title and helper threads, excluding only `victory-submit`'s
+/// reserved core when `reserve_lane` is enabled. Keeping both SMT threads in
+/// the allowed CPU-set mask prevents `AboveNormal` worker bursts from starving
+/// title threads on 8C/16T X3D CPUs while `SetThreadIdealProcessorEx` still
+/// spreads title threads across distinct physical cores.
+fn title_all_cpu_sets_from(
+    records: &[(u32, u8, u8, u8)],
+    l3: &[(u32, u32, u64)],
+    reserve_lane: bool,
+) -> Vec<u32> {
+    let sets: Vec<(u32, u8, u8)> = records.iter().map(|&(id, eff, core, _)| (id, eff, core)).collect();
+    let preferred: Vec<u32> = {
+        let by_class = fast_by_class(&sets);
+        if !by_class.is_empty() {
+            by_class
+        } else {
+            let by_cache = fast_by_cache(&sets, l3);
+            if !by_cache.is_empty() {
+                by_cache
+            } else {
+                sets.iter().map(|s| s.0).collect()
+            }
+        }
+    };
+    let reserved_own = if reserve_lane {
+        one_core(&sets).map(|(own, _)| own).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    records
+        .iter()
+        .filter(|&&(id, _, _, _)| preferred.contains(&id) && !reserved_own.contains(&id))
+        .map(|&(id, _, _, _)| id)
+        .collect()
+}
+
+/// SMT sibling logical processor indices (second thread of each eligible
+/// physical core, falling back to primary if non-SMT) so `victory-list-*`
+/// workers pair onto the SMT sibling of each physical core (`LP 1,3,5,7,9,11,13`
+/// on 7800X3D) while title threads prefer the primary LPs (`LP 0,2,4,6,8,10,12`),
+/// sharing each Zen 4 core's 1 MB L2 + unified 96 MB 3D V-Cache.
+fn worker_smt_lps_from(
+    records: &[(u32, u8, u8, u8)],
+    l3: &[(u32, u32, u64)],
+    reserve_lane: bool,
+) -> Vec<u8> {
+    let allowed = title_all_cpu_sets_from(records, l3, reserve_lane);
+    let mut by_core: Vec<(u8, Vec<u8>)> = Vec::new();
+    for &(id, _, core, lp) in records {
+        if !allowed.contains(&id) {
+            continue;
+        }
+        match by_core.iter_mut().find(|(c, _)| *c == core) {
+            Some((_, lps)) => lps.push(lp),
+            None => by_core.push((core, vec![lp])),
+        }
+    }
+    by_core
+        .into_iter()
+        .map(|(_, lps)| lps.get(1).copied().unwrap_or(lps[0]))
+        .collect()
+}
+
+/// Cached `(cpu_set_id, logical_processor_index)` for each distinct physical
+/// core available to title threads (one primary thread per physical core for
+/// ideal-processor steering, respecting `VICTORY_LANE_CORE`).
+pub fn title_physical_cores() -> &'static [(u32, u8)] {
+    static CORES: std::sync::OnceLock<Vec<(u32, u8)>> = std::sync::OnceLock::new();
+    CORES.get_or_init(|| {
+        let records = cpu_set_records();
+        let l3 = if cache_cores() { l3_of_sets() } else { Vec::new() };
+        title_physical_cores_from(&records, &l3, lane_core())
+    })
+}
+
+/// Cached CPU set IDs (both SMT threads of every non-reserved title/helper
+/// physical core; zero heap allocation per guest affinity call).
+pub fn title_cpu_set_ids() -> &'static [u32] {
+    static IDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let records = cpu_set_records();
+        let l3 = if cache_cores() { l3_of_sets() } else { Vec::new() };
+        title_all_cpu_sets_from(&records, &l3, lane_core())
+    })
+}
+
+/// Steers background worker `slot` (`victory-list-*`) to prefer the SMT sibling
+/// logical processor of physical core `slot % cores` (`LP 1,3,5,7,9,11,13` on
+/// 7800X3D), pairing cleanly with title threads on `LP 0,2,4,6,8,10,12`.
+pub(crate) fn steer_worker_smt_sibling(slot: usize) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadIdealProcessor};
+    static LPS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let lps = LPS.get_or_init(|| {
+        let records = cpu_set_records();
+        let l3 = if cache_cores() { l3_of_sets() } else { Vec::new() };
+        worker_smt_lps_from(&records, &l3, lane_core())
+    });
+    if lps.is_empty() {
+        return;
+    }
+    let lp = u32::from(lps[slot % lps.len()]);
+    // SAFETY: current thread handle and valid group-0 processor index.
+    unsafe {
+        let _ = SetThreadIdealProcessor(GetCurrentThread(), lp);
+    }
 }
 
 /// The sets of one fast core of the last, and all the others, for
@@ -213,16 +414,20 @@ fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
 }
 
 /// Whether the submitting thread has a fast core to itself, as far as this
-/// process goes (`VICTORY_LANE_CORE=1`): nothing else of it runs on the
-/// core's two threads. It was the one a frame waited for (94 % of it in a
-/// street), and shared its core's units with whatever ran beside it.
+/// process goes (`VICTORY_LANE_CORE=1`; default ON when >= 8 physical cores
+/// exist so 7 console cores map to 7 physical cores + 1 dedicated submit core):
+/// nothing else of it runs on the core's two threads.
 fn lane_core() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_LANE_CORE").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => physical_core_count() >= 8,
+    })
 }
 
 /// Threads that asked: a handle of each, and whether it is the submitting one.
@@ -264,10 +469,13 @@ pub(crate) fn settle() {
         unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
     }
     tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VICTORY_LANE_CORE)");
+    let by_class = !fast_by_class(&sets).is_empty();
+    let by_physical = !by_class && !fast.is_empty() && fast == fast_by_physical(&sets);
     tracing::info!(
         fast = fast.len(),
         of = sets.len(),
-        by_cache = fast_by_class(&sets).is_empty() && !fast.is_empty(),
+        by_cache = !by_class && !by_physical && !fast.is_empty(),
+        by_physical,
         threads = ASKED.lock().unwrap_or_else(|e| e.into_inner()).len(),
         split = split(),
         title = title_half.len(),
@@ -484,5 +692,50 @@ mod tests {
             (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
         assert_eq!(fast_sets(&sets, true), (0..16).collect::<Vec<_>>());
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn single_ccd_smt_cpus_select_distinct_physical_cores() {
+        let ryzen_5600 = alike(12);
+        assert_eq!(fast_by_physical(&ryzen_5600), [256, 258, 260, 262, 264, 266]);
+        assert!(fast_sets_with_lane(&ryzen_5600, true, false).is_empty());
+
+        // Ryzen 7 7800X3D: 8C/16T single CCD 96 MB unified 3D V-Cache:
+        // with VICTORY_LANE_CORE=1, all 16 SMT sets participate so `one_core`
+        // reserves [270, 271] for `victory-submit` while keeping all 14 SMT
+        // threads [256..270] open to title & helper threads (zero starvation).
+        let ryzen_7800x3d = alike(16);
+        assert_eq!(
+            fast_sets_with_lane(&ryzen_7800x3d, true, true),
+            (256..272).collect::<Vec<_>>()
+        );
+        assert_eq!(physical_core_count_from(&ryzen_7800x3d), 8);
+
+        let non_smt: Vec<(u32, u8, u8)> = (0..6).map(|i| (256 + i, 0, i as u8)).collect();
+        assert!(fast_by_physical(&non_smt).is_empty());
+
+        let records_7800x3d: Vec<(u32, u8, u8, u8)> =
+            (0..16).map(|i| (256 + i, 0, (i / 2) as u8, i as u8)).collect();
+        let l3_7800x3d: Vec<(u32, u32, u64)> = (0..16).map(|i| (256 + i, 96 * MB, 0xffff)).collect();
+        assert_eq!(
+            title_physical_cores_from(&records_7800x3d, &l3_7800x3d, true),
+            [
+                (256, 0),
+                (258, 2),
+                (260, 4),
+                (262, 6),
+                (264, 8),
+                (266, 10),
+                (268, 12)
+            ]
+        );
+        assert_eq!(
+            title_all_cpu_sets_from(&records_7800x3d, &l3_7800x3d, true),
+            (256..270).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            worker_smt_lps_from(&records_7800x3d, &l3_7800x3d, true),
+            vec![1, 3, 5, 7, 9, 11, 13]
+        );
     }
 }

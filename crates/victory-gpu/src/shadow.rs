@@ -1274,17 +1274,120 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
+/// Non-temporal streaming copy into Write-Combined (`D3D12_HEAP_TYPE_UPLOAD`)
+/// memory. Avoids polluting Zen 4 / 3D V-Cache L3 (`96 MB` on `7800X3D`) with
+/// single-use upload streams (`34+ MB/frame`) via `_MM_HINT_NTA` + `VMOVNTDQ`.
+///
+/// # Safety
+/// `src..src+len` and `dst..dst+len` must be valid, readable/writable, non-overlapping ranges.
+#[inline]
+unsafe fn copy_wc_slice(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 256 && std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: `avx` verified above; caller guarantees valid non-overlapping ranges.
+            unsafe { copy_wc_avx(src, dst, len) };
+            return;
+        }
+    }
+    // SAFETY: caller's ranges.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn copy_wc_avx(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::{
+        _MM_HINT_NTA, _mm_prefetch, _mm256_loadu_si256, _mm256_stream_si256,
+    };
+    let mis = (dst as usize) & 31;
+    if mis != 0 {
+        let head = (32 - mis).min(len);
+        // SAFETY: `head <= len`, non-overlapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            src = src.add(head);
+            dst = dst.add(head);
+        }
+        len -= head;
+    }
+    while len >= 128 {
+        // SAFETY: `len >= 128`, `dst` is 32-byte aligned, `_mm_prefetch` never faults on x86_64.
+        unsafe {
+            _mm_prefetch(src.wrapping_add(256).cast::<i8>(), _MM_HINT_NTA);
+            _mm_prefetch(src.wrapping_add(320).cast::<i8>(), _MM_HINT_NTA);
+            let v0 = _mm256_loadu_si256(src.cast());
+            let v1 = _mm256_loadu_si256(src.add(32).cast());
+            let v2 = _mm256_loadu_si256(src.add(64).cast());
+            let v3 = _mm256_loadu_si256(src.add(96).cast());
+            _mm256_stream_si256(dst.cast(), v0);
+            _mm256_stream_si256(dst.add(32).cast(), v1);
+            _mm256_stream_si256(dst.add(64).cast(), v2);
+            _mm256_stream_si256(dst.add(96).cast(), v3);
+            src = src.add(128);
+            dst = dst.add(128);
+        }
+        len -= 128;
+    }
+    while len >= 32 {
+        // SAFETY: `len >= 32` and `dst` is 32-byte aligned.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.cast());
+            _mm256_stream_si256(dst.cast(), v0);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+    if len > 0 {
+        // SAFETY: tail `< 32` bytes inside caller's range.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+}
+
+#[inline]
+fn wc_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` is baseline SSE on all x86_64 CPUs.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+    if bytes >= 512 << 10 {
+        wide(copy_jobs_sized(copies, 256 << 10, false));
         return;
     }
     for (src, dst, len) in copies {
         // SAFETY: the caller's ranges.
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+    }
+}
+
+/// Like [`copy_all`], using non-temporal AVX streaming stores (`VMOVNTDQ` +
+/// `SFENCE`) into Write-Combined `UPLOAD` memory so streaming sends do not
+/// evict L3 / 3D V-Cache lines.
+pub(crate) fn copy_all_wc(copies: Vec<(usize, usize, usize)>) {
+    if copies.is_empty() {
+        return;
+    }
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes >= 256 << 10 || (copies.len() >= 16 && bytes >= 64 << 10) {
+        wide(copy_jobs_sized(copies, 128 << 10, true));
+        return;
+    }
+    let mut streamed = false;
+    for (src, dst, len) in copies {
+        streamed |= len >= 256;
+        // SAFETY: the caller's ranges.
+        unsafe { copy_wc_slice(src as *const u8, dst as *mut u8, len) };
+    }
+    if streamed {
+        wc_sfence();
     }
 }
 
@@ -2493,6 +2596,10 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    copy_jobs_sized(copies, WIDE_JOB, false)
+}
+
+fn copy_jobs_sized(copies: Vec<(usize, usize, usize)>, chunk_bytes: usize, wc_stream: bool) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -2500,10 +2607,22 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
         let group = std::mem::take(group);
         if !group.is_empty() {
             jobs.push(Box::new(move || {
-                for (src, dst, len) in group {
-                    // SAFETY: the caller's ranges: a host copy's mapping and
-                    // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                if wc_stream {
+                    let mut streamed = false;
+                    for (src, dst, len) in group {
+                        streamed |= len >= 256;
+                        // SAFETY: the caller's non-overlapping ranges.
+                        unsafe { copy_wc_slice(src as *const u8, dst as *mut u8, len) };
+                    }
+                    if streamed {
+                        wc_sfence();
+                    }
+                } else {
+                    for (src, dst, len) in group {
+                        // SAFETY: the caller's ranges: a host copy's mapping and
+                        // its snapshot, which do not overlap.
+                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    }
                 }
             }));
         }
@@ -2511,11 +2630,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (chunk_bytes - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= chunk_bytes {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -5425,8 +5544,8 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        const LONG: usize = 256 << 10;
+        const PART: usize = 64 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
@@ -5547,6 +5666,10 @@ impl Shadow {
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
+        let keep_snapshots = keeps();
+        let upcheck_on = crate::host::upcheck::on();
+        let mut batched_runs: Vec<(usize, usize)> = Vec::new();
+        let mut local_send = [0u64; 4];
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -5560,26 +5683,44 @@ impl Shadow {
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
-                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let was = upcheck_on.then(|| held.to_vec());
                 let runs = take_chunk(at, title, held, whole);
-                if keeps() {
+                if keep_snapshots {
                     for &(a, len) in &runs {
                         self.changed(at - start + a, at - start + a + len);
                     }
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                for &(a, len) in &runs {
+                    let lo = at - start + a;
+                    let hi = lo + len;
+                    match batched_runs.last_mut() {
+                        Some(last) if lo <= last.1 && hi >= last.0 => {
+                            *last = (last.0.min(lo), last.1.max(hi));
+                        }
+                        _ => batched_runs.push((lo, hi)),
+                    }
+                }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                local_send[0] += n as u64;
                 if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    local_send[1] += n as u64;
+                } else {
+                    local_send[2] += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                    local_send[3] += runs.len() as u64;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
+        if !batched_runs.is_empty() {
+            self.card_changed_runs(batched_runs.into_iter());
+        }
+        for (k, &v) in local_send.iter().enumerate() {
+            if v != 0 {
+                SEND[k].fetch_add(v, Ordering::Relaxed);
+            }
+        }
         to - from
     }
 
@@ -6010,10 +6151,10 @@ impl Shadow {
     pub(crate) fn send_up(&self, number: u64, merged: u64) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = std::mem::take(&mut *dirty);
+        let ranges = joined(std::mem::take(&mut *dirty));
         let mut sent = card.sent.lock().unwrap();
         sent.forget(merged);
-        sent.note(number, ranges.clone());
+        sent.note_joined(number, ranges.clone());
         card.has_sent.store(!sent.is_empty(), Ordering::Release);
         card.has_dirty.store(false, Ordering::Release);
         ranges
@@ -6023,7 +6164,7 @@ impl Shadow {
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = std::mem::take(&mut *dirty);
+        let ranges = joined(std::mem::take(&mut *dirty));
         card.has_dirty.store(false, Ordering::Release);
         ranges
     }
@@ -8285,5 +8426,27 @@ mod gpu_readonly_tests {
         assert_eq!(super::window_line(b, 88, 3072 * MIB, b / 100 * 91), b / 100 * 80);
         assert_eq!(super::window_line(b, 90, 3072 * MIB, b / 100 * 92), b / 100 * 86);
         assert_eq!(super::window_line(b, 88, 0, b / 100 * 91), b / 100 * 88);
+    }
+
+    #[test]
+    fn copy_all_wc_preserves_unaligned_heads_tails_and_parallel_chunks() {
+        let len: usize = (384 << 10) + 73;
+        let src: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8).collect();
+        let mut dst = vec![0xa5u8; len + 64];
+        for (s_off, d_off, n) in [
+            (0usize, 3usize, 19usize),
+            (19, 22, 517),
+            (536, 539, 1024 + 13),
+            (1573, 1576, len - 1573),
+        ] {
+            super::copy_all_wc(vec![(
+                src.as_ptr() as usize + s_off,
+                dst.as_mut_ptr() as usize + d_off,
+                n,
+            )]);
+        }
+        assert_eq!(&dst[..3], &[0xa5; 3]);
+        assert_eq!(&dst[3..3 + len], &src[..]);
+        assert!(dst[3 + len..].iter().all(|&b| b == 0xa5));
     }
 }

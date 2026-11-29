@@ -304,11 +304,22 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+fn default_thin_threads() -> usize {
+    // Pair 1 list worker per non-submit physical core (`7` workers on 8C/16T
+    // 7800X3D, steered onto SMT siblings `LP 1,3,5,7,9,11,13`).
+    crate::cores::physical_core_count().saturating_sub(1).clamp(2, 8)
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(default_thin_threads)
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
+            crate::cores::steer_worker_smt_sibling(i);
             crate::queue::no_drain_here();
             crate::host::retire_in_batches();
             loop {

@@ -2667,8 +2667,13 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if !known_holes() {
         return;
     }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    // Fast path: skip exclusive GUARDS write lock when no known holes lie in range.
+    if guards_shared().held.range(first..last).next().is_none() {
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(first..last).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
@@ -3972,7 +3977,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    // Fast path: DirectStorage writes rarely overlap guarded host-copy blocks;
+    // avoid taking the exclusive GUARDS write lock when the lock-free bitmap is empty.
+    if PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
         let g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
