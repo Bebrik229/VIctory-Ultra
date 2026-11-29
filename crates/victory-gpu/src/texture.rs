@@ -208,8 +208,12 @@ pub(crate) unsafe fn record_alias_copy(
     to: &ID3D12Resource,
     through: &Through,
 ) {
+    use windows::core::Interface;
+    let list7 = (crate::list::barrier_test() & 2 == 0 && crate::list::native_barriers())
+        .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+        .flatten();
     // SAFETY: caller's contract.
-    unsafe { record_alias_copy_with(list, None, from, to, through) };
+    unsafe { record_alias_copy_with(list, list7.as_ref(), from, to, through) };
 }
 
 unsafe fn record_alias_copy_with(

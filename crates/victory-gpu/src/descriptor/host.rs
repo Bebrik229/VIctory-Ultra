@@ -3718,37 +3718,59 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            let has_twins = self.raw != 0;
+            if views.recording != recording || views.has_twins != has_twins {
                 views.recording = recording;
+                views.has_twins = has_twins;
                 views.made.clear();
             }
-            let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                    return None;
+            let step = if has_twins { 2 } else { 1 };
+            let next_at = step * views.made.len() as u32;
+            let (start, inc) = (views.start, views.step);
+            let slot_at = |i: u32| {
+                debug_assert!(i < ListViews::SLOTS);
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start + i as usize * inc,
                 }
-                let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, list_kept: false });
-            }
-            let at = views.made.get(&words)?.at;
-            let (slot0, slot1) = (views.slot(at), views.slot(at + 1));
-            let made = views.made.get_mut(&words)?;
-            self.copy_from(index, slot0);
-            if made.twin && twins {
-                self.copy_from(self.raw + index, slot1);
+            };
+            let made = match views.made.entry(words) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let view = super::view_at(words[1], words[2])?;
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if next_at + step > ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let twin = has_twins && twinned(&view);
+                    let kept = make_twinned(
+                        &view,
+                        slot_at(next_at),
+                        has_twins.then(|| slot_at(next_at + 1)),
+                    )?;
+                    let stride_word = view_stride_word(&view);
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    e.insert(ListView {
+                        view,
+                        at: next_at,
+                        twin,
+                        stride_word,
+                        kept,
+                        listed,
+                        list_kept: false,
+                    })
+                }
+            };
+            let at = made.at;
+            self.copy_from(index, slot_at(at));
+            if made.twin && self.twins.get(index as usize).is_some() {
+                self.copy_from(self.raw + index, slot_at(at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-            } else {
+            } else if has_twins {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
@@ -7993,7 +8015,7 @@ pub(crate) struct CopyBatch {
 /// and a Release per slot); the descriptors are copied one by one as before.
 pub(crate) fn list_hold() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_HOLD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_HOLD").is_none_or(|v| v != "0"))
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -8008,14 +8030,15 @@ pub(crate) fn list_hold() -> bool {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
-    heap: ID3D12DescriptorHeap,
+    has_twins: bool,
+    _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    const SLOTS: u32 = 16384;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -8031,13 +8054,15 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                has_twins: false,
+                _heap: heap,
+                step,
+                start,
+                made: std::collections::HashMap::with_capacity_and_hasher(2048, Default::default()),
+            })
         }
-    }
-
-    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
 }
 
