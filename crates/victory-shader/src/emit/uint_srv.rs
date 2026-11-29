@@ -122,13 +122,18 @@ impl<'a> Lower<'a> {
                                 return (false, false);
                             }
                             match nm {
-                                "v_mov_b32"
-                                | "v_readfirstlane_b32"
-                                | "v_permlane16_b32"
-                                | "v_permlanex16_b32"
+                                "v_mov_b32" | "v_readfirstlane_b32"
                                     if v.sdwa.is_none() && v.opsel == 0 && v.opsel_hi == 0 =>
                                 {
                                     push_non_mask_writes(i, &mut seen, &mut todo);
+                                }
+                                "v_permlane16_b32" | "v_permlanex16_b32" if v.sdwa.is_none() => {
+                                    push_non_mask_writes(i, &mut seen, &mut todo);
+                                }
+                                "v_cvt_f32_f16" if v.sdwa.is_none() && v.opsel == 0 => {
+                                    // A non-d16 format load whose low 16 bits hold a bit-packed
+                                    // f16 inside a UINT buffer (e.g. element 1024 alongside
+                                    // integer Z-bin bounds in ptfx_CS_lightAtlas_Sprite).
                                 }
                                 "v_readlane_b32" | "v_writelane_b32"
                                     if v.sdwa.is_none() && v.opsel == 0 && v.opsel_hi == 0 =>
@@ -231,7 +236,10 @@ impl<'a> Lower<'a> {
                                     strong_int = true;
                                 }
                                 "v_min_u32" | "v_max_u32" | "v_min_i32" | "v_max_i32"
-                                | "v_med3_u32" | "v_med3_i32" => {}
+                                | "v_med3_u32" | "v_med3_i32" => {
+                                    strong_int = true;
+                                    push_non_mask_writes(i, &mut seen, &mut todo);
+                                }
                                 _ if (nm.starts_with("v_cmp_") || nm.starts_with("v_cmpx_"))
                                     && (nm.ends_with("_u32") || nm.ends_with("_i32")) =>
                                 {
@@ -308,7 +316,10 @@ impl<'a> Lower<'a> {
                                 }
                                 strong_int = true;
                             }
-                            "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {}
+                            "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
+                                strong_int = true;
+                                push_non_mask_writes(i, &mut seen, &mut todo);
+                            }
                             _ if nm.starts_with("s_cmp_") || nm.starts_with("s_cmpk_") => {
                                 if src.iter().filter_map(const_u32).any(|m| {
                                     is_float_bit_mask(m) || ((m & 0x007f_ffff) == 0 && m != 0)
@@ -466,9 +477,6 @@ impl<'a> Lower<'a> {
                     Some("xyzw") => 4,
                     _ => return None,
                 };
-                if self.format_load_read_as_halves(inst) {
-                    return None;
-                }
                 (10, *reg, count)
             }
             _ => return None,
@@ -491,11 +499,20 @@ impl<'a> Lower<'a> {
     /// Fixed `(slot, dword, kind)` root-table SRV places whose every access in
     /// the shader is a compatible typed load and at least one access has an
     /// unambiguous unsigned-integer consumer ([`Self::uint_load_kind`]).
+    ///
+    /// Unlike `places_read_as_halves`, which rewrites the host descriptor heap
+    /// slot format on the CPU, `places_read_as_uint` only selects `.i32` return
+    /// types on the fixed `createHandleFromHeap` site itself (the host heap
+    /// already carries the console's `DXGI_FORMAT_*_UINT` view). Dynamic
+    /// descriptor arrays elsewhere in the same root table therefore exclude
+    /// only their own base `table_offset_dwords` place rather than wiping out
+    /// unrelated fixed SRV parameters in that table (`ptfx_CS_lightAtlas_Sprite`
+    /// `0x240` Z-bin bounds and `0x9c0` light masks alongside dynamic shadow
+    /// cubemaps in `Table(slot = 0)`).
     pub(super) fn places_read_as_uint(&self) -> BTreeSet<(u8, u32, u32)> {
         let mut uint_places: BTreeSet<(u8, u32, u32)> = BTreeSet::new();
         let mut strong_places: BTreeSet<(u8, u32)> = BTreeSet::new();
         let mut other_places: BTreeSet<(u8, u32)> = BTreeSet::new();
-        let mut picked_slots: HashSet<u8> = HashSet::new();
 
         for d in &self.x.res.descriptors {
             if d.role == Role::Sampler {
@@ -521,10 +538,11 @@ impl<'a> Lower<'a> {
                     continue;
                 };
                 if a.dynamic.is_some() {
-                    if let Some(rp) = self.x.native.layout.get(a.param)
+                    if a.offset.is_multiple_of(4)
+                        && let Some(rp) = self.x.native.layout.get(a.param)
                         && rp.root == RootType::Table
                     {
-                        picked_slots.insert(rp.slot);
+                        other_places.insert((rp.slot, a.offset / 4 + u32::from(*first)));
                     }
                 } else if a.offset.is_multiple_of(4)
                     && let Some(rp) = self.x.native.layout.get(a.param)
@@ -545,8 +563,8 @@ impl<'a> Lower<'a> {
             }
         }
 
-        // Reject any place also reached by non-uint accesses, dynamic table
-        // indexing, lacking a strong integer consumer, or disagreeing in kind.
+        // Reject any place also reached by non-uint accesses, dynamic array
+        // base offsets, lacking a strong integer consumer, or disagreeing in kind.
         let mut kind_counts = std::collections::BTreeMap::<(u8, u32), u32>::new();
         for &(slot, dw, _) in &uint_places {
             *kind_counts.entry((slot, dw)).or_default() += 1;
@@ -554,7 +572,6 @@ impl<'a> Lower<'a> {
         uint_places.retain(|&(slot, dw, _)| {
             strong_places.contains(&(slot, dw))
                 && !other_places.contains(&(slot, dw))
-                && !picked_slots.contains(&slot)
                 && kind_counts.get(&(slot, dw)) == Some(&1)
         });
         uint_places

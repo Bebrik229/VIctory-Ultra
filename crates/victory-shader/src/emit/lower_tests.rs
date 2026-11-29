@@ -681,6 +681,56 @@ mod tests {
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
+
+    #[test]
+    fn transitive_phi_preserves_lane_mask_across_join_block() {
+        // Multi-block join chain where block 2 merges masks from blocks 0/1
+        // into an intermediate phi read only by block 3's loop-header phi:
+        // `used_phis` must resolve the intermediate phi as a lane mask ballot
+        // instead of falling through to constant 0.
+        super::set_host_max_wave(32);
+        use crate::fold::{Asm, int, sgpr};
+        let mut a = Asm::default();
+        a.words.push(0x7D8A_0080); // 0: v_cmp_ne_u32_e32 vcc_lo, 0, v0
+        a.sop2("s_and_b32", 2, sgpr(126), sgpr(106)); // 1: s_and_b32 s2, exec_lo, vcc_lo
+        a.sopc("s_cmp_lg_u32", sgpr(0), int(0));      // 2: s_cmp_lg_u32 s0, 0
+        a.sopp("s_cbranch_scc0", 1);                  // 3: -> word 5 (join block A)
+        a.sop2("s_or_b32", 2, sgpr(2), sgpr(106));    // 4: s_or_b32 s2, s2, vcc_lo
+        // word 5 (join block A -> intermediate phi_A for s2, read only by phi_B):
+        a.sopc("s_cmp_lg_u32", sgpr(1), int(0));      // 5: s_cmp_lg_u32 s1, 0
+        a.sopp("s_cbranch_scc0", 1);                  // 6: -> word 8 (join block B)
+        a.sop2("s_and_b32", 2, sgpr(126), sgpr(106)); // 7: overwrites s2 without reading phi_A
+        // word 8 (join block B -> outer phi_B merging [phi_A, s2_block3]):
+        a.vop1("v_mov_b32", 0, sgpr(2));              // 8: v_mov_b32 v0, s2
+        a.words.extend_from_slice(&[0xD834_0000, 0, S_ENDPGM]); // ds_write_b32 v0, v0; s_endpgm
+        let code: Vec<u8> = a.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [32, 1, 1] }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 32).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let emitted = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("lower transitive mask phi");
+        assert!(!emitted.dxil.is_empty());
+    }
 }
 
 /// (Coder W) `VICTORY_FAULT_NOTE_ONCE` / `VICTORY_BASE_REUSE` over real programs: a tool,

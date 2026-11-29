@@ -1507,15 +1507,22 @@ pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) ->
     (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
 }
 
+/// A scalar write to EXEC can reactivate lanes that took an EXEC branch.
+/// The two save forms below only intersect the current mask (`dac1fc79a`).
 fn widens_exec(native: &NativeProgram) -> bool {
-    use crate::gfx10::{Fields, Operand};
+    use crate::gfx10::Fields;
+    use crate::ir::Reg;
+
     let code = native.patched_code();
     let Ok(list) = crate::gfx10::decode(&code) else { return false };
-    list.iter().any(|i| {
-        let Some(name) = i.name() else { return false };
-        let Fields::Sop { dst, src, .. } = i.fields(true) else { return false };
-        src.iter().any(|s| matches!(s, Operand::Const(193)))
-            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
+    list.iter().any(|inst| {
+        if !matches!(inst.fields(true), Fields::Sop { .. })
+            || matches!(inst.name(), Some("s_and_saveexec_b64" | "s_andn1_saveexec_b64"))
+        {
+            return false;
+        }
+        ir::machine_effects(inst, true, native.vgprs)
+            .is_some_and(|(_, writes)| writes.contains(&Reg::S(126)) || writes.contains(&Reg::S(127)))
     })
 }
 
