@@ -2211,8 +2211,15 @@ fn room_percent() -> u64 {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+            .map_or(92, |percent| percent.clamp(50, 97))
     })
+}
+
+/// The bytes of a local VRAM budget of `budget` up to which [`room`] admits
+/// new game-filled host textures.
+#[cfg(windows)]
+pub(crate) fn room_line(budget: u64) -> u64 {
+    budget / 100 * room_percent()
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture

@@ -862,7 +862,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; unset follows [`default_window_card_mb`]
+/// when `D3D12_HEAP_TYPE_GPU_UPLOAD` is unavailable).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -874,16 +875,70 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// unless a shader does declare a write to it one day.
 ///
 /// A window goes to the card while there is room under this number and
-/// while a fifth of the card's budget is free, as title buffers do
-/// (`card_for`): textures keep their room, and once they have filled the
-/// card later windows stay where they are. The CPU's side stays in the PC's
-/// memory, so the memory shared with the card does not shrink by this
-/// alone; what moves is what shaders read.
+/// while the card's effective use is under [`window_line`]: textures keep
+/// their room, and once they have filled the card later windows stay where
+/// they are. The CPU's side stays in the PC's memory, so the memory shared
+/// with the card does not shrink by this alone; what moves is what shaders
+/// read.
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        std::env::var("VICTORY_CARD_WINDOWS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                if host().is_some_and(|h| h.mapped_card_memory()) {
+                    0
+                } else {
+                    let budget = host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+                    default_window_card_mb(budget)
+                }
+            })
+            << 20
     })
+}
+
+fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 20 * 1024 => 5120,
+        Some(mb) if mb > 12 * 1024 => 2560,
+        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        _ => 0,
+    }
+}
+
+fn default_window_bar_mb(local_vram_budget: Option<u64>) -> u64 {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 20 * 1024 => 5120,
+        Some(mb) if mb > 12 * 1024 => 3072,
+        Some(mb) if mb >= 8 * 1024 => 1792,
+        _ => 0,
+    }
+}
+
+fn default_window_card_percent(budget: u64, mapped_bar: bool) -> u64 {
+    match budget >> 20 {
+        mb if mb >= 20 * 1024 => 91,
+        mb if mb > 12 * 1024 => 89,
+        _ if mapped_bar => 88,
+        _ => 80,
+    }
+}
+
+fn window_card_percent(budget: u64, mapped_bar: bool) -> u64 {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOWS_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|percent| percent.clamp(50, 97))
+    })
+    .unwrap_or_else(|| default_window_card_percent(budget, mapped_bar))
+}
+
+fn window_line(budget: u64, percent: u64, kept: u64, cap: u64) -> u64 {
+    let share = |pct: u64| budget / 100 * pct;
+    share(percent).saturating_sub(kept).min(cap).max(share(percent.min(80)))
 }
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
@@ -907,20 +962,29 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
-/// only writes them, as no shader is declared to write a window; if one were,
-/// its snapshot and compare would read through the bus, right but slow. In a
-/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
-/// instead of 36; filling them costs the CPU what it did.
-///
-/// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; unset
+/// follows [`default_window_bar_mb`] when `D3D12_HEAP_TYPE_GPU_UPLOAD` is
+/// supported, `0` disables): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no
+/// CPU's side, no copy to send and no list of changes, unlike
+/// [`window_card_most`]. The CPU only writes them, as no shader is declared to
+/// write a window; if one were, its snapshot and compare would read through the
+/// bus, right but slow. In a captured frame the lists take 26 ms of the card
+/// instead of 29, the frame 32 instead of 36; filling them costs the CPU what
+/// it did, while shrinking `NON_LOCAL` shared memory by the windows' size.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let mb = std::env::var("VICTORY_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                let Some(h) = host().filter(|h| h.mapped_card_memory()) else {
+                    return 0;
+                };
+                default_window_bar_mb(h.video_memory().map(|[b, ..]| b))
+            });
+        tracing::info!(windows_bar_mb = mb, "card BAR budget for title allocator windows (VICTORY_WINDOWS_BAR_MB)");
+        mb << 20
     })
 }
 
@@ -935,10 +999,17 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
-        return None;
+    if let Some([budget, used, ..]) = host.video_memory() {
+        let effective = used.saturating_sub(crate::pool::texture_room());
+        let line = window_line(
+            budget,
+            window_card_percent(budget, true),
+            card_room_kept() + crate::resource::targets_room_kept(),
+            crate::resource::room_line(budget),
+        );
+        if effective + size > line {
+            return None;
+        }
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -971,10 +1042,17 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
-        return None;
+    if let Some([budget, used, ..]) = host.video_memory() {
+        let effective = used.saturating_sub(crate::pool::texture_room());
+        let line = window_line(
+            budget,
+            window_card_percent(budget, false),
+            card_room_kept() + crate::resource::targets_room_kept(),
+            crate::resource::room_line(budget),
+        );
+        if effective + size > line {
+            return None;
+        }
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -8105,5 +8183,20 @@ mod gpu_readonly_tests {
 
         gpu_readonly_freed(base, 0x6_0000);
         assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+
+    #[test]
+    fn rebar_window_budget_and_line_scale_with_vram() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::default_window_bar_mb(Some(6 * GIB)), 0);
+        assert_eq!(super::default_window_bar_mb(Some(10_600 * MIB)), 1792);
+        assert_eq!(super::default_window_bar_mb(Some(15_450 * MIB)), 3072);
+        assert_eq!(super::default_window_bar_mb(Some(24 * GIB)), 5120);
+        assert_eq!(super::default_window_card_percent(10_600 * MIB, true), 88);
+        assert_eq!(super::default_window_card_percent(10_600 * MIB, false), 80);
+        let b = 10_600 * MIB;
+        assert_eq!(super::window_line(b, 88, 3072 * MIB, b / 100 * 92), b / 100 * 80);
+        assert_eq!(super::window_line(b, 88, 0, b / 100 * 92), b / 100 * 88);
     }
 }
