@@ -439,9 +439,10 @@ fn clamp_into(
     let before = list.indirect_state(dst);
     let waits = crate::list::barrier_test() & 2 == 0;
     let budget_dirty = list.take_budget_dirty();
+    list.list.before_dispatch();
     let recorded = record_clamp_with(
         c,
-        &list.list,
+        list.list.raw(),
         (dst, before),
         budget,
         src,
@@ -567,6 +568,10 @@ fn record_clamp_with(
     // waits for every earlier shader write out (the state changes stay).
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    let mark = crate::host::passtime::begin(
+        l,
+        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::Clamp),
+    );
     let waits = crate::list::barrier_test() & 2 == 0;
     let native = waits && crate::list::native_barriers();
     if native {
@@ -636,6 +641,7 @@ fn record_clamp_with(
         // SAFETY: an open list and live scratch destination buffer.
         unsafe { l.ResourceBarrier(&second[skip..]) };
     }
+    crate::host::passtime::end(l, mark, 1);
     true
 }
 
@@ -696,9 +702,10 @@ pub(crate) fn open_batch(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     let waits = crate::list::barrier_test() & 2 == 0;
+    list.list.before_dispatch();
     batch::record_with(
         c,
-        &list.list,
+        list.list.raw(),
         (&dst, before),
         budget,
         sources,

@@ -323,6 +323,10 @@ pub(super) fn record_with(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let mark = crate::host::passtime::begin(
+        l,
+        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::BatchClamp),
+    );
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
@@ -340,4 +344,5 @@ pub(super) fn record_with(
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);
     }
+    crate::host::passtime::end(l, mark, 1);
 }

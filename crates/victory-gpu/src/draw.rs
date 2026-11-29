@@ -2903,10 +2903,10 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic_in(bank, 1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic_in(bank, 1)
-                }) else {
+                let Some(index) = host
+                    .dynamic_in(bank, 1)
+                    .or_else(|| crate::host::wait_for_slots(|| host.dynamic_in(bank, 1)))
+                else {
                     return false;
                 };
                 self.dynamic.push((key.0, heap.id, index, 1));
@@ -2981,10 +2981,10 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic_in(bank, 1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic_in(bank, 1)
-                }) else {
+                let Some(index) = host
+                    .dynamic_in(bank, 1)
+                    .or_else(|| crate::host::wait_for_slots(|| host.dynamic_in(bank, 1)))
+                else {
                     return false;
                 };
                 self.dynamic.push((key.0, heap.id, index, 1));
@@ -4207,7 +4207,9 @@ impl State {
             }
         }
         // SAFETY: an open list with everything set.
+        let timed = title_span(list, p);
         unsafe { list.list.Dispatch(x, y, z) };
+        crate::host::passtime::end(list.list.raw(), timed, 1);
         self.buffers_written();
         list.mark_uav_dirty();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -4660,9 +4662,12 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    let p_opt = crate::pipeline::host_pipeline(self.pipeline as This);
+                    let timed = draw_span(list, p_opt);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    crate::host::passtime::end(list.list.raw(), timed, 1);
+                    self.drew(list, p_opt);
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -5127,10 +5132,10 @@ impl State {
                 continue;
             }
             let bank = self.view_bank_for(std::ptr::from_ref(heap) as usize);
-            let Some(first) = host.dynamic_in(bank, n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic_in(bank, n)
-            }) else {
+            let Some(first) = host
+                .dynamic_in(bank, n)
+                .or_else(|| crate::host::wait_for_slots(|| host.dynamic_in(bank, n)))
+            else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -5494,12 +5499,15 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let p_opt = crate::pipeline::host_pipeline(self.pipeline as This);
+            let timed = draw_span(list, p_opt);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            crate::host::passtime::end(list.list.raw(), timed, 1);
+            self.drew(list, p_opt);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5600,12 +5608,15 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let p_opt = crate::pipeline::host_pipeline(self.pipeline as This);
+            let timed = draw_span(list, p_opt);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            crate::host::passtime::end(list.list.raw(), timed, 1);
+            self.drew(list, p_opt);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5800,6 +5811,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
                 self.mesh_scissor(list, true);
+                let timed = draw_span(list, Some(p));
                 // SAFETY: open list with graphics root signature, mesh PSO, and
                 // narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
                 unsafe {
@@ -5812,16 +5824,12 @@ impl State {
                         0,
                     );
                 }
+                crate::host::passtime::end(list.list.raw(), timed, 1);
                 self.mesh_scissor(list, false);
                 self.drew(list, Some(p));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
-        }
-        if kind == DISPATCH {
-            list.list.before_dispatch();
-        } else {
-            list.list.before_draw(false);
         }
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before
@@ -5935,6 +5943,11 @@ impl State {
                 (bounded, 0)
             }
         };
+        if kind == DISPATCH {
+            list.list.before_dispatch();
+        } else {
+            list.list.before_draw(false);
+        }
         // (After the clamp of the arguments, which has its own pipeline.)
         self.march(list, p);
         let ran = match kind {
@@ -5956,6 +5969,11 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        let timed = if kind == DISPATCH {
+            title_span(list, p)
+        } else {
+            draw_span(list, Some(p))
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -5968,6 +5986,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        crate::host::passtime::end(list.list.raw(), timed, max);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -6021,6 +6040,26 @@ fn thread_dimensions() -> bool {
 /// The groups of `size` threads that hold `threads`.
 fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
+}
+
+#[inline]
+fn title_span(list: &HostList, p: &HostPipeline) -> Option<crate::host::passtime::Mark> {
+    if !crate::host::passtime::title() {
+        return None;
+    }
+    let hash = p.stages.first().map_or("0", |s| s.shader.hash.as_str());
+    crate::host::passtime::begin(list.list.raw(), crate::host::passtime::title_key(hash))
+}
+
+#[inline]
+fn draw_span(list: &HostList, p: Option<&HostPipeline>) -> Option<crate::host::passtime::Mark> {
+    if !crate::host::passtime::draws() {
+        return None;
+    }
+    let p = p?;
+    let first = p.stages.first().map_or("0", |s| s.shader.hash.as_str());
+    let last = p.stages.last().map_or("0", |s| s.shader.hash.as_str());
+    crate::host::passtime::begin(list.list.raw(), crate::host::passtime::draw_key(first, last))
 }
 
 /// Where a compute pipeline's user data has a word the host computes: the

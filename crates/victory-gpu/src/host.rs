@@ -4597,6 +4597,78 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Whether a draw finding no free dynamic descriptor slot waits for the next
+/// relay landing without taking the submission lock (`VICTORY_DYNAMIC_WAIT=0`
+/// restores blocking `settle_for_fence`; on by default).
+fn dynamic_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_WAIT").is_none_or(|v| v != "0"))
+}
+
+static DYNAMIC_WAITS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(crate) fn wait_for_slots(mut take: impl FnMut() -> Option<u32>) -> Option<u32> {
+    let began = std::time::Instant::now();
+    DYNAMIC_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    let mut found = None;
+    if dynamic_wait() && relay() {
+        let _waiting = crate::timeline::span("waiting for landings: dynamic descriptor slots");
+        loop {
+            let nothing = {
+                let line = line();
+                line.line.is_empty() && !line.settling
+            };
+            found = take();
+            if found.is_some() || nothing {
+                break;
+            }
+            let line = line();
+            drop(
+                LINE_LANDED
+                    .wait_timeout(line, std::time::Duration::from_millis(1))
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+    }
+    if found.is_some() {
+        DYNAMIC_WAITS[2].fetch_add(1, Ordering::Relaxed);
+    } else {
+        DYNAMIC_WAITS[3].fetch_add(1, Ordering::Relaxed);
+        settle_for_fence();
+        found = take();
+        if found.is_none() {
+            DYNAMIC_WAITS[4].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    DYNAMIC_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    found
+}
+
+fn dynamic_wait_line(frames: f64) {
+    let w: Vec<f64> = DYNAMIC_WAITS
+        .iter()
+        .map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames)
+        .collect();
+    let low = crate::descriptor::host::DYNAMIC_LOW[0].swap(u32::MAX, Ordering::Relaxed);
+    if low == u32::MAX && w[0] <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "dynamic descriptor slots: the fewest free since the last line {} of {}; per frame {:.2} draws found none and waited \
+         {:.1} ms, {:.2} had their slots after a landing, {:.2} settled everything in the air under the submission lock, \
+         {:.2} went without (VICTORY_DYNAMIC_WAIT: now {})",
+        if low == u32::MAX { 0 } else { low },
+        crate::descriptor::host::DYNAMIC_LOW[1].load(Ordering::Relaxed),
+        w[0],
+        w[1] / 1000.0,
+        w[2],
+        w[3],
+        w[4],
+        if dynamic_wait() && relay() { "on" } else { "off" }
+    );
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`), [`bury_lag`]
 /// flights after they landed. `VICTORY_RECYCLE_LANDED_EARLY=1` (off by
@@ -5090,6 +5162,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    dynamic_wait_line(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
@@ -5119,6 +5192,7 @@ pub(crate) mod indirects;
 mod font;
 mod menu;
 pub(crate) mod narrow;
+pub(crate) mod passtime;
 mod panel;
 mod place;
 mod prelude_pool;
@@ -5818,9 +5892,11 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    passtime::reset(list);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
+                    let sending = passtime::begin(list, passtime::Key::Ours(passtime::Kind::CardSend));
                     // Every copy first, then one barrier call, then every
                     // pass: a wait between each copy and its pass had the
                     // card do them one after the other.
@@ -5858,6 +5934,9 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
+                    passtime::end(list, sending, dirty.iter().map(|(_, r)| r.len() as u32).sum());
+                    let hashing = passtime::begin(list, passtime::Key::Ours(passtime::Kind::CardHash));
+                    let hashed_passes = std::cell::Cell::new(0u32);
                     let mut bound_batch: Option<bool> = None;
                     let mut primed_slots = false;
                     let batch_enabled = card_batch::on();
@@ -5887,6 +5966,7 @@ impl Host {
                         }
                         let dispatches = card_batch::pass(list, slots, primed_slots, first_job, count);
                         CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
+                        hashed_passes.set(hashed_passes.get() + dispatches as u32);
                     };
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
@@ -5973,6 +6053,7 @@ impl Host {
                             list.SetComputeRootShaderResourceView(1, buf_gpu);
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
                             CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            hashed_passes.set(hashed_passes.get() + runs.len() as u32);
                             for run in runs {
                                 card_pass(list, &run, size as u32, 0, 0);
                             }
@@ -5988,6 +6069,8 @@ impl Host {
                             pending_jobs,
                         );
                     }
+                    passtime::end(list, hashing, hashed_passes.get());
+                    passtime::close(list);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -6077,6 +6160,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    passtime::reset(list);
+                    let comparing = passtime::begin(list, passtime::Key::Ours(passtime::Kind::CardCompare));
                     // What the submission's shaders wrote, first.
                     if crate::list::native_barriers() {
                         let mut seen_res: Vec<*mut std::ffi::c_void> = Vec::with_capacity(compare_runs.len());
@@ -6275,6 +6360,8 @@ impl Host {
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    passtime::end(list, comparing, compare_runs.len() as u32);
+                    passtime::close(list);
                     list.Close()?;
                     list.cast()
                 })()
@@ -6635,9 +6722,43 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>, texture_scratch: &mut crate::texback::Scratch) {
+    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>, texture_scratch: &mut crate::texback::Scratch) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
+        if items.iter().any(|l| matches!(l, Late::Run(_))) {
+            // SAFETY: a plain query.
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                let flights: Vec<&Flight> = items
+                    .iter()
+                    .filter_map(|l| match l {
+                        Late::Run(flight) => Some(flight),
+                        _ => None,
+                    })
+                    .collect();
+                let runs: Vec<&HostList> = flights
+                    .iter()
+                    .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                    .collect();
+                fail(format_args!(
+                    "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
+                    flights.len(),
+                    runs.len(),
+                    self.removal_data(&runs),
+                    last_notes(&runs)
+                ));
+            }
+            // GPU execution of these flights has finished: return their dynamic
+            // descriptor slots and wake any worker waiting in `wait_for_slots`
+            // immediately, before copy-back/read-backs run.
+            for item in &mut items {
+                if let Late::Run(flight) = item {
+                    for detached in &mut flight.lists {
+                        detached.release_tables();
+                    }
+                }
+            }
+            LINE_LANDED.notify_all();
+        }
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -6647,17 +6768,6 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
-                        flights.len(),
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
-                }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
@@ -7545,6 +7655,11 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
+        if let Some((ahead, behind)) = passtime::submission() {
+            lists.insert(0, Some(ahead));
+            lists.push(Some(behind));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -8150,17 +8265,19 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.list.before_dispatch();
+        passtime::close(self.list.raw());
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+                self.list.raw().EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+                self.list.raw().ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.list.raw().Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -8257,6 +8374,7 @@ impl HostList {
             .unwrap_or_else(|e| e.into_inner())
             .reset();
         self.list.restart();
+        passtime::reset(self.list.raw());
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -8563,7 +8681,9 @@ impl HostList {
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
         self.list.before_draw(false);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        passtime::ours_span(self.list.raw(), passtime::Kind::PlanePass, |_| 1, || {
+            record_plane_pass(self.list.raw(), &depth.texture, &plane.texture);
+        });
         self.settle(plane, UNORDERED_ACCESS);
     }
 
@@ -8586,7 +8706,9 @@ impl HostList {
         };
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
-        record_twin_copy(&self.list, &depth.texture, twin, colour);
+        passtime::ours_span(self.list.raw(), passtime::Kind::TwinCopy, |_| 1, || {
+            record_twin_copy(self.list.raw(), &depth.texture, twin, colour);
+        });
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
 
@@ -8645,7 +8767,7 @@ impl HostList {
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
-            if let Some(back) = crate::texback::record(&self.list, target) {
+            if let Some(back) = crate::texback::record(self.list.raw(), target) {
                 self.deferred().texture_backs.push(back);
             }
         }
@@ -8804,11 +8926,21 @@ impl HostList {
                 let recorded = unsafe {
                     allocator.Reset().and_then(|()| {
                         list.Reset(allocator, None)?;
+                        passtime::reset(list);
                         if !to_copy.is_empty() {
                             emit_barriers(list, None, &to_copy);
                         }
-                        for (depth, twin, colour) in &syncs {
-                            record_twin_copy(list, &depth.texture, twin, *colour);
+                        if !syncs.is_empty() {
+                            passtime::ours_span(
+                                list,
+                                passtime::Kind::TwinCopy,
+                                |_| syncs.len() as u32,
+                                || {
+                                    for (depth, twin, colour) in &syncs {
+                                        record_twin_copy(list, &depth.texture, twin, *colour);
+                                    }
+                                },
+                            );
                         }
                         for (from, to, through) in &alias_copies {
                             crate::texture::record_alias_copy(list, &from.texture, &to.texture, through);
@@ -8816,6 +8948,7 @@ impl HostList {
                         if !barriers.is_empty() {
                             emit_barriers(list, None, &barriers);
                         }
+                        passtime::close(list);
                         list.Close()
                     })
                 };
@@ -9260,7 +9393,7 @@ impl HostList {
         if !card_budget() {
             return None;
         }
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.list.raw().cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -9270,9 +9403,11 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        let raw = self.list.raw();
+        let Ok(list2) = raw.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
+        let mark = passtime::begin(raw, passtime::Key::Ours(passtime::Kind::Budget));
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -9282,18 +9417,19 @@ impl HostList {
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            raw.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
+            raw.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
         }
+        passtime::end(raw, mark, 1);
     }
 
     /// Before the list closes, if this recording charged the card's copy
@@ -9308,21 +9444,24 @@ impl HostList {
         else {
             return;
         };
+        let raw = self.list.raw();
+        let mark = passtime::begin(raw, passtime::Key::Ours(passtime::Kind::Budget));
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            raw.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
-            self.list.ResourceBarrier(&[transition(
+            raw.CopyBufferRegion(mapped, 4, card, 4, 16);
+            raw.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
+        passtime::end(raw, mark, 1);
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -9387,7 +9526,7 @@ impl HostList {
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { self.list.raw().ResourceBarrier(&barriers) };
         }
     }
 
@@ -9412,7 +9551,7 @@ impl HostList {
         );
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { self.list.raw().ResourceBarrier(&[barrier]) };
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this
@@ -11728,6 +11867,7 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        passtime::presented();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -11767,6 +11907,7 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
+        passtime::line();
         let clock_raw = card_clock_line(frames, ms);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
@@ -12275,7 +12416,9 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
                 list.ResourceBarrier(&pre);
+                let mark = passtime::begin(list, passtime::Key::Ours(passtime::Kind::Present));
                 list.CopyResource(&back, texture);
+                passtime::end(list, mark, 1);
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {

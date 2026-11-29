@@ -311,6 +311,10 @@ impl HostList {
                 self.clear_uav_dirty();
             }
         };
+        let mark = super::passtime::begin(
+            self.list.raw(),
+            super::passtime::Key::Ours(super::passtime::Kind::PlacedCopy),
+        );
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         match (&own, &scratch) {
@@ -319,6 +323,7 @@ impl HostList {
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between_reused(host, len as u64) else {
+                        super::passtime::end(self.list.raw(), mark, 0);
                         return false;
                     };
                     sync_or_wait(&[
@@ -338,7 +343,8 @@ impl HostList {
                         ),
                     ]);
                     unsafe {
-                        self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                        let cmd = if list7.is_some() { self.list.raw() } else { &self.list };
+                        cmd.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         if list7.is_none() {
                             self.list.ResourceBarrier(&[transition(
                                 &between,
@@ -364,7 +370,8 @@ impl HostList {
                         ),
                     ]);
                     unsafe {
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        let cmd = if list7.is_some() { self.list.raw() } else { &self.list };
+                        cmd.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                         if list7.is_none() {
                             self.list.ResourceBarrier(&[transition(
                                 &between,
@@ -406,7 +413,10 @@ impl HostList {
                             D3D12_BARRIER_ACCESS_COPY_SOURCE,
                         ),
                     ]);
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    unsafe {
+                        let cmd = if list7.is_some() { self.list.raw() } else { &self.list };
+                        cmd.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64);
+                    };
                     sync_or_wait(&[
                         (
                             &to.buffer,
@@ -435,7 +445,8 @@ impl HostList {
                     D3D12_BARRIER_ACCESS_COPY_DEST,
                 )]);
                 unsafe {
-                    self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                    let cmd = if list7.is_some() { self.list.raw() } else { &self.list };
+                    cmd.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
                 }
                 sync_or_wait(&[(
                     &to.buffer,
@@ -445,8 +456,12 @@ impl HostList {
                     D3D12_BARRIER_ACCESS_COMMON,
                 )]);
             }
-            (None, None) => return false,
+            (None, None) => {
+                super::passtime::end(self.list.raw(), mark, 0);
+                return false;
+            }
         }
+        super::passtime::end(self.list.raw(), mark, 1);
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -550,6 +565,10 @@ impl HostList {
                 self.clear_uav_dirty();
             }
         };
+        let mark = super::passtime::begin(
+            self.list.raw(),
+            super::passtime::Key::Ours(super::passtime::Kind::PlacedCopy),
+        );
         sync_or_wait(&[
             (
                 &cbv_buf,
@@ -568,7 +587,8 @@ impl HostList {
         ]);
         // SAFETY: open list, live buffers, `src..end` lies inside `to`.
         unsafe {
-            self.list.CopyBufferRegion(
+            let cmd = if list7.is_some() { self.list.raw() } else { &self.list };
+            cmd.CopyBufferRegion(
                 &cbv_buf,
                 cbv_off,
                 &to.buffer,
@@ -598,6 +618,7 @@ impl HostList {
                 D3D12_BARRIER_ACCESS_COMMON,
             ),
         ]);
+        super::passtime::end(self.list.raw(), mark, 1);
         crate::port_rt::count(crate::port_rt::IN_LIST_CBV);
         Some((cbv_buf, gpu))
     }
@@ -617,6 +638,10 @@ impl HostList {
         let list7 = (crate::list::native_barriers() && enhanced_barriers(host))
             .then(|| self.list.list7())
             .flatten();
+        let mark = super::passtime::begin(
+            self.list.raw(),
+            super::passtime::Key::Ours(super::passtime::Kind::PlacedCopy),
+        );
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
             if let Some(l7) = list7 {
@@ -634,7 +659,8 @@ impl HostList {
                 wait_for_all(host, &self.list);
                 self.clear_uav_dirty();
             }
-            self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+            let cmd = if list7.is_some() { self.list.raw() } else { &self.list };
+            cmd.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             if let Some(l7) = list7 {
                 buffer_barriers(
@@ -652,6 +678,7 @@ impl HostList {
                 self.clear_uav_dirty();
             }
         }
+        super::passtime::end(self.list.raw(), mark, 1);
         Some(between)
     }
 

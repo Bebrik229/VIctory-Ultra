@@ -226,6 +226,10 @@ pub(crate) unsafe fn record_alias_copy(
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
+    let mark = crate::host::passtime::begin(
+        list,
+        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::AliasCopy),
+    );
     // SAFETY: caller's contract.
     unsafe {
         list.ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
@@ -238,6 +242,7 @@ pub(crate) unsafe fn record_alias_copy(
         }
         list.ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    crate::host::passtime::end(list, mark, 2 * through.parts.len() as u32);
 }
 
 /// Brings `placed`, the texture of a view the title placed in the memory
@@ -375,7 +380,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
         // SAFETY: open list; `from` and `to` are in `COPY_SOURCE` / `COPY_DEST`.
-        unsafe { record_alias_copy(&list.list, from, to, &through) };
+        unsafe { record_alias_copy(list.list.raw(), from, to, &through) };
         list.keep(&through.buffer);
         ALIAS_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if same_draw_writes
@@ -408,7 +413,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // SAFETY: an open list and live resources; the buffer rests in common state between copies.
-    unsafe { record_alias_copy(&list.list, from, to, &through) };
+    unsafe { record_alias_copy(list.list.raw(), from, to, &through) };
     list.keep(&through.buffer);
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
@@ -994,6 +999,10 @@ fn record_upload(
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
+    let mark = crate::host::passtime::begin(
+        list.list.raw(),
+        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::TextureUpload),
+    );
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     if crate::pool::on() && !staging.uploaded.load(Relaxed) {
@@ -1009,7 +1018,7 @@ fn record_upload(
             },
         };
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[aliasing]) };
+        unsafe { list.list.barriers(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
@@ -1061,8 +1070,9 @@ fn record_upload(
             },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list.raw().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    crate::host::passtime::end(list.list.raw(), mark, staging.footprints.len() as u32);
 }
 
 fn fill_plane(
@@ -1138,6 +1148,10 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    let mark = crate::host::passtime::begin(
+        list.list.raw(),
+        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::TextureUpload),
+    );
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1152,8 +1166,9 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list.raw().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    crate::host::passtime::end(list.list.raw(), mark, footprints.len() as u32);
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write
@@ -1220,7 +1235,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.list.raw().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
     // A new level without its zeros gets no tiles from this list: the

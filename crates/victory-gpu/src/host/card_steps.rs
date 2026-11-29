@@ -1092,7 +1092,12 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            super::passtime::ours_span(
+                own.list.list.raw(),
+                super::passtime::Kind::CardSteps,
+                |_| (reads.len() + writes.len()) as u32,
+                || record(level == 0, own.list.list.raw(), &own.between, &reads, &writes),
+            );
         }
         own.list.close();
         // SAFETY: a live buffer.

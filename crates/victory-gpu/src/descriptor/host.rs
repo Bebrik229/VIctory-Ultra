@@ -2242,6 +2242,11 @@ fn largest_free_run(words: &[u64], cap: u32) -> u32 {
     largest
 }
 
+pub(crate) static DYNAMIC_LOW: [std::sync::atomic::AtomicU32; 2] = [
+    std::sync::atomic::AtomicU32::new(u32::MAX),
+    std::sync::atomic::AtomicU32::new(0),
+];
+
 fn alloc_bank(bank: &HeapBank, n: u32) -> Option<u32> {
     let end = bank.cap as usize;
     let n_usize = n as usize;
@@ -2267,10 +2272,20 @@ fn alloc_bank(bank: &HeapBank, n: u32) -> Option<u32> {
         .or_else(|| find_free_run_with(words_len, |w| taken[w], 0, second_end, n_usize));
     let Some(first) = found else {
         bank.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+        DYNAMIC_LOW[0].fetch_min(
+            bank.free.load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        DYNAMIC_LOW[1].store(bank.cap, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
     set_bits(taken, first, n_usize);
-    bank.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+    let free = bank
+        .free
+        .fetch_sub(n, std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(n);
+    DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
+    DYNAMIC_LOW[1].store(bank.cap, std::sync::atomic::Ordering::Relaxed);
     *next = ((first + n_usize) % end) as u32;
     Some(first as u32)
 }

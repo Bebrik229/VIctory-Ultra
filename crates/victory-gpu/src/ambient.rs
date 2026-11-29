@@ -405,7 +405,7 @@ fn shade() -> [f32; 2] {
 const SOURCE: &str = r#"
 #ifdef HOLD_INDIRECT
 #define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), SRV(t1)"
-#elif defined(PLACE) || defined(GATHER) || defined(RAISE)
+#elif defined(PLACE) || defined(GATHER) || defined(GATHER_WIDE) || defined(RAISE)
 #define RESOLVE_DEPTH
 #define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), DescriptorTable(SRV(t0))"
 #else
@@ -513,6 +513,70 @@ void gather(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef GATHER_WIDE
+#define WP 32
+#define WS 8
+groupshared float4 tile_at[WP * WS];
+groupshared float4 tile_light[WP * WS];
+groupshared float4 sums[4][WP * WS];
+[RootSignature(RS)]
+[numthreads(WP, WS, 1)]
+void gather_wide(uint3 group : SV_GroupID, uint3 t : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    uint n = group.x * WP + t.x;
+    uint2 at = uint2(n % PX, n / PX);
+    float2 size = float2(width, height);
+    float3 p = seen(int2((float2(at) + 0.5) * size / float2(PX, PY)), size);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    for (uint base = 0; base < CELLS; base += WP * WS) {
+        tile_at[gi] = cells[CELLS + 1 + base + gi];
+        tile_light[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        for (uint k = t.y; k < WP * WS; k += WS) {
+            float4 c = tile_at[k];
+            float3 L = tile_light[k].rgb;
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w / (dd + r2);
+            float3 dir = d / sqrt(dd + 0.25 * r2);
+            whole += w;
+            toward += w * dir;
+            light += w * L;
+            red += w * L.r * dir;
+            green += w * L.g * dir;
+            blue += w * L.b * dir;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    sums[0][gi] = float4(toward, whole);
+    sums[1][gi] = float4(light, red.x);
+    sums[2][gi] = float4(red.yz, green.xy);
+    sums[3][gi] = float4(green.z, blue);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint half_ = WS / 2; half_ > 0; half_ >>= 1) {
+        if (t.y < half_) {
+            [unroll]
+            for (uint k = 0; k < 4; k++) sums[k][gi] += sums[k][gi + half_ * WP];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (t.y != 0) return;
+    float4 a = sums[0][t.x], b = sums[1][t.x], c = sums[2][t.x], e = sums[3][t.x];
+    whole = max(a.w, 1e-6);
+    light = b.xyz / whole;
+    toward = a.xyz / whole;
+    red = float3(b.w, c.xy);
+    green = float3(c.zw, e.x);
+    blue = e.yzw;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red / whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+}
+#endif
+
 #ifdef AIR
 RWTexture3D<float3> scattered : register(u0);
 [RootSignature(RS)]
@@ -613,8 +677,12 @@ void hold(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef RAISE
+#ifndef RAISE_X
+#define RAISE_X 8
+#define RAISE_Y 8
+#endif
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(RAISE_X, RAISE_Y, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
@@ -682,6 +750,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
+const POINTS: u32 = 160 * 90;
+const FAST_RAISE: u32 = 32;
+
+/// Whether `gather_wide` (`32x8` shared-memory tiled cell gather) and `32x32`
+/// `raise` groups are used (`VICTORY_AMBIENT_FAST=0` disables; on by default).
+fn fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_FAST").is_none_or(|v| v != "0"))
+}
+
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
@@ -693,7 +771,9 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    gather_wide: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    raise_fast: ID3D12PipelineState,
     air: ID3D12PipelineState,
     march: Option<ID3D12PipelineState>,
     hold: Option<ID3D12PipelineState>,
@@ -718,7 +798,8 @@ fn make(
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         let target_root = match part {
-            "PLACE" | "GATHER" | "RAISE" => &mut resolve_root,
+            "PLACE" | "GATHER" | "GATHER_WIDE" | "RAISE" => &mut resolve_root,
+            s if s.starts_with("RAISE\n") => &mut resolve_root,
             "HOLD_INDIRECT" => &mut indirect_root,
             _ => &mut root,
         };
@@ -742,7 +823,12 @@ fn make(
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let gather_wide = pipeline("GATHER_WIDE", s!("gather_wide"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let raise_fast = pipeline(
+        &format!("RAISE\n#define RAISE_X {FAST_RAISE}\n#define RAISE_Y {FAST_RAISE}"),
+        s!("raise"),
+    )?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let march_pso = (march() > 0.0)
         .then(|| pipeline("MARCH", s!("clear_march")))
@@ -772,7 +858,9 @@ fn make(
         mean,
         place,
         gather,
+        gather_wide,
         raise,
+        raise_fast,
         air,
         march: march_pso,
         hold,
@@ -801,6 +889,34 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+fn compute_uav_barrier(
+    list: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+) {
+    if let Some(l7) = list7
+        && crate::host::narrow::on()
+    {
+        let global = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        }];
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: global.as_ptr(),
+            },
+        };
+        // SAFETY: open command list; `global` lives across the call.
+        unsafe { l7.Barrier(&[group]) };
+        return;
+    }
+    uav_barrier(list);
 }
 
 /// How a resolve of the reflections was dispatched.
@@ -892,7 +1008,13 @@ pub(crate) struct IndirectHold<'a> {
 }
 
 impl IndirectHold<'_> {
-    fn run(self, list: &ID3D12GraphicsCommandList, pso: &ID3D12PipelineState, groups: [u32; 2]) {
+    fn run(
+        self,
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+        pso: &ID3D12PipelineState,
+        groups: [u32; 2],
+    ) {
         let arguments = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         let readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         // SAFETY: the open list owns the buffer, and the clamp left it in
@@ -905,7 +1027,7 @@ impl IndirectHold<'_> {
             list.Dispatch(groups[0], groups[1], 1);
             list.ResourceBarrier(&[transition(self.buffer, readable, arguments)]);
         }
-        uav_barrier(list);
+        compute_uav_barrier(list, list7);
     }
 }
 
@@ -975,7 +1097,20 @@ pub(crate) fn after(
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
-    let l = &list.list;
+    list.list.before_dispatch();
+    let l = list.list.raw();
+    let l7 = list.list.list7();
+    use crate::host::passtime::{Key, Kind};
+    let kind = match role {
+        Role::Radiance => Kind::AmbientRadiance,
+        Role::Air => Kind::AmbientAir,
+        Role::Resolve => Kind::AmbientResolve,
+        Role::Miss => Kind::AmbientMiss,
+        Role::March => Kind::AmbientMarch,
+        Role::Reflect => Kind::ReflectHold,
+    };
+    let mark = crate::host::passtime::begin(l, Key::Ours(kind));
+    let mut dispatches = 0u32;
     let indirect = indirect
         .and_then(|args| pass.hold_indirect.as_ref().map(|(root, pso)| (args, root, pso)));
     let root = if views.depth.is_some() {
@@ -987,7 +1122,7 @@ pub(crate) fn after(
     // program has just used the bound views, so the textures are in the
     // states these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        compute_uav_barrier(l, l7);
         l.SetComputeRootSignature(root);
         l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
@@ -997,10 +1132,11 @@ pub(crate) fn after(
         if let Some(depth) = views.depth {
             l.SetComputeRootDescriptorTable(5, depth);
         }
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let mut run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            compute_uav_barrier(l, l7);
+            dispatches += 1;
         };
         match role {
             Role::Radiance => {
@@ -1018,21 +1154,39 @@ pub(crate) fn after(
             Role::Reflect => {
                 let groups = views.size.map(|size| size.div_ceil(8));
                 if let Some((args, _, pso)) = indirect {
-                    args.run(l, pso, groups);
+                    args.run(l, l7, pso, groups);
+                    dispatches += 1;
                 } else if let Some(hold) = &pass.hold {
                     run(hold, groups[0], groups[1], 1);
                 }
             }
             Role::Resolve => {
+                let use_fast = fast();
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    if use_fast {
+                        run(&pass.gather_wide, POINTS / 32, 1, 1);
+                    } else {
+                        run(&pass.gather, 20, 45, 1);
+                    }
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if use_fast {
+                    run(
+                        &pass.raise_fast,
+                        views.size[0].div_ceil(FAST_RAISE),
+                        views.size[1].div_ceil(FAST_RAISE),
+                        1,
+                    );
+                } else {
+                    run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
         }
-        list.clear_uav_dirty();
+        if l7.is_none() || !crate::host::narrow::on() {
+            list.clear_uav_dirty();
+        }
     }
+    crate::host::passtime::end(l, mark, dispatches.max(1));
     true
 }
 
@@ -1088,8 +1242,14 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     list.keep(&pass.stats);
     let mut words = [0u32; 16];
     words[10] = march().to_bits();
-    let l = &list.list;
-    uav_barrier(l);
+    list.list.before_dispatch();
+    let l = list.list.raw();
+    let l7 = list.list.list7();
+    let mark = crate::host::passtime::begin(
+        l,
+        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::AmbientMarch),
+    );
+    compute_uav_barrier(l, l7);
     // SAFETY: the list's texture state holds this exact copy and its immutable heap until reset.
     unsafe {
         let gpu = views.GetGPUDescriptorHandleForHeapStart();
@@ -1103,7 +1263,8 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
         l.SetPipelineState(clamp);
         l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
     }
-    uav_barrier(l);
+    compute_uav_barrier(l, l7);
+    crate::host::passtime::end(l, mark, 1);
     list.settle(&copy, READ);
     #[cfg(feature = "diagnostics")]
     {
@@ -1371,7 +1532,7 @@ mod tests {
                 list.SetComputeRootUnorderedAccessView(2, pass.cells.GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(3, pass.points.GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(4, pass.stats.GetGPUVirtualAddress());
-                args.run(list, pso, [1, 1]);
+                args.run(list, None, pso, [1, 1]);
                 list.ResourceBarrier(&[transition(
                     &texture,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1414,5 +1575,15 @@ mod tests {
         let later = 50 + COUNTS_FIRST + COUNTS_EVERY;
         assert_eq!(counts_due(later, &mut at), Some(COUNTS_FIRST + COUNTS_EVERY));
         assert_eq!(counts_due(later + 1, &mut at), None);
+    }
+
+    #[test]
+    fn ambient_fast_pipelines_compile_on_gpu() {
+        let Some(host) = host() else {
+            return;
+        };
+        let made = make(&host.device, |bytes| host.uav_buffer(bytes), true)
+            .expect("ambient pipelines including gather_wide and raise_fast compile");
+        let _ = (&made.gather_wide, &made.raise_fast);
     }
 }
