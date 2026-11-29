@@ -1,0 +1,242 @@
+//! Two-stage submission pipeline (`VICTORY_SUBMIT_SPLIT`, on unless `0`):
+//! `victory-submit` prepares submission `N+1` while `victory-send` records the
+//! card-copy sync/compare lists, waits on synced heaps, and calls
+//! `ExecuteCommandLists` + `Signal` for submission `N`.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
+
+use super::*;
+
+/// What [`Host::submit`] captured for copies in the card's memory, handed to
+/// [`Host::card_record`] on the sender thread.
+pub(super) struct CardTake {
+    pub(super) declared: Vec<Declared>,
+    pub(super) looked: Vec<crate::picked::Range>,
+    pub(super) sent_as: u64,
+    pub(super) dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    pub(super) whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    pub(super) own: Option<send::Own>,
+}
+
+/// Published submission payload handed from `victory-submit` to `victory-send`.
+pub(super) struct Handoff {
+    pub(super) number: u64,
+    pub(super) fence: u64,
+    pub(super) lists: Vec<Option<ID3D12CommandList>>,
+    pub(super) firsts: Vec<usize>,
+    pub(super) parts: Vec<usize>,
+    pub(super) take: Option<CardTake>,
+    pub(super) flown: bool,
+    pub(super) heaps: crate::descriptor::SyncedHeaps,
+    pub(super) heaps_on: bool,
+}
+
+// SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
+// publishing thread before enqueue and then exclusively by `victory-send`.
+unsafe impl Send for Handoff {}
+
+static SENDS: Mutex<(VecDeque<Box<Handoff>>, u64, u64)> = Mutex::new((VecDeque::new(), 0, 0));
+static SENDS_MOVED: Condvar = Condvar::new();
+static SENT_FENCE: AtomicU64 = AtomicU64::new(0);
+static EVER_PUBLISHED: AtomicBool = AtomicBool::new(false);
+static SEND_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether preparing and sending run on two consecutive threads
+/// (`VICTORY_SUBMIT_SPLIT=0` disables; on by default when `relay_exact`,
+/// `relay_copy`, and `send::own` are active).
+pub(super) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_SPLIT").is_none_or(|v| v != "0"))
+        && relay_exact()
+        && relay_copy()
+        && send::own()
+}
+
+pub(super) fn publish(handoff: Box<Handoff>) {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("victory-send".into()).spawn(sender) {
+            fail(format_args!(
+                "no thread to send prepared submissions (VICTORY_SUBMIT_SPLIT): {e}"
+            ));
+        }
+        tracing::info!(
+            "submissions are sent by a thread of their own, the next one prepared meanwhile (VICTORY_SUBMIT_SPLIT)"
+        );
+    });
+    EVER_PUBLISHED.store(true, Ordering::Relaxed);
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    sends.0.push_back(handoff);
+    sends.1 += 1;
+    drop(sends);
+    SENDS_MOVED.notify_all();
+}
+
+/// Waits until `victory-send` has submitted every published handoff so far.
+/// Callers hold `Host::submitted`, which `victory-send` never acquires.
+pub(super) fn wait_sent() {
+    if !EVER_PUBLISHED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if sends.1 == sends.2 {
+        return;
+    }
+    let waiting = std::time::Instant::now();
+    let _waiting = crate::timeline::span("waiting for published submissions to be sent");
+    while sends.1 != sends.2 {
+        sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
+    }
+    SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+pub(super) fn log_line(frames: f64) {
+    let sends: [f64; 4] = SEND_STATS
+        .each_ref()
+        .map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames);
+    if sends[0] > 0.0 || on() {
+        tracing::info!(
+            "the thread that sends prepared submissions, per frame (VICTORY_SUBMIT_SPLIT): {:.1} sent, it worked {:.1} ms, \
+             {:.1} of them waiting for landings; other submissions waited {:.1} ms for it",
+            sends[0],
+            sends[1] / 1000.0,
+            sends[2] / 1000.0,
+            sends[3] / 1000.0
+        );
+    }
+}
+
+fn sender() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: setting this worker thread's own scheduling priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    crate::cores::keep_on_fast_cores("victory-send");
+    crate::queue::no_drain_here();
+    let Some(host) = host() else {
+        return;
+    };
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            let handoff = {
+                let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(handoff) = sends.0.pop_front() {
+                        break handoff;
+                    }
+                    sends = SENDS_MOVED.wait(sends).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            host.send_published(*handoff);
+            SENDS.lock().unwrap_or_else(|e| e.into_inner()).2 += 1;
+            SENDS_MOVED.notify_all();
+        }
+    }));
+    if ended.is_err() {
+        fail(format_args!(
+            "the thread that sends prepared submissions panicked (VICTORY_SUBMIT_SPLIT)"
+        ));
+    }
+}
+
+impl Host {
+    fn send_published(&self, mut h: Handoff) {
+        let began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let split = Split::begin();
+        let mut stage = crate::timeline::span("sending: copies in the card's memory");
+        if h.flown && self.card_results_low() {
+            let sent = SENT_FENCE.load(Ordering::Relaxed);
+            let waiting = std::time::Instant::now();
+            relay_wait(WHY_MOST, |line| {
+                !line.settling
+                    && !line
+                        .line
+                        .iter()
+                        .any(|l| matches!(l, Late::Run(f) if f.fence <= sent))
+            });
+            SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        let card = h
+            .take
+            .take()
+            .and_then(|take| self.card_record(take, None, h.flown));
+        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            h.lists.push(Some(check));
+        }
+        if let Some(card) = card {
+            let mut line = line();
+            match line.line.iter_mut().find_map(|l| match l {
+                Late::Run(f) if f.number == h.number => Some(f),
+                _ => None,
+            }) {
+                Some(flight) => flight.card = Some(card),
+                None => fail(format_args!(
+                    "a published submission is not in the line (VICTORY_SUBMIT_SPLIT)"
+                )),
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        split.part(4);
+        stage.next("sending: waiting for the heaps' records");
+        let heaps_began = std::time::Instant::now();
+        drop(h.heaps);
+        crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, h.heaps_on);
+        crate::descriptor::make_waiting();
+        #[cfg(feature = "diagnostics")]
+        split.part(15);
+        stage.next("sending: the lists");
+        if let Some((ahead, behind)) = passtime::submission() {
+            h.lists.insert(0, Some(ahead));
+            h.lists.push(Some(behind));
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+        }
+        #[cfg(feature = "diagnostics")]
+        let stamp = stamps::take();
+        #[cfg(feature = "diagnostics")]
+        if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
+            h.lists.insert(0, Some(ahead));
+            h.lists.push(Some(behind));
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+        }
+        #[cfg(feature = "diagnostics")]
+        let sending = crate::timeline::ticks();
+        #[cfg(feature = "diagnostics")]
+        if let Some([front, behind]) = self.span_lists() {
+            h.lists.insert(0, Some(front));
+            h.lists.push(Some(behind));
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+        }
+        let cuts: Vec<usize> = h
+            .parts
+            .iter()
+            .filter_map(|&n| h.firsts.get(n).copied())
+            .collect();
+        // SAFETY: closed lists; fence value assigned monotonically under `submitted`.
+        let signalled = unsafe {
+            let mut from = 0;
+            for to in cuts.into_iter().chain([h.lists.len()]) {
+                self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                from = to;
+            }
+            self.queue.Signal(&self.fence, h.fence)
+        };
+        awake::sent(&self.device);
+        #[cfg(feature = "diagnostics")]
+        crate::timeline::sent(sending, h.fence, stamp);
+        self.card_sent();
+        if let Err(e) = signalled {
+            fail(format_args!(
+                "a submission sent ahead could not be followed by a signal ({e})"
+            ));
+        }
+        SENT_FENCE.store(h.fence, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        split.part(5);
+        SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
+        SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}

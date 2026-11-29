@@ -902,6 +902,7 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
         Some(mb) if mb >= 20 * 1024 => 5120,
         Some(mb) if mb > 12 * 1024 => 2560,
+        Some(mb) if mb >= 10 * 1024 => 1280,
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
         _ => 0,
     }
@@ -920,6 +921,13 @@ fn default_window_card_percent(budget: u64, mapped_bar: bool) -> u64 {
     match budget >> 20 {
         mb if mb >= 20 * 1024 => 91,
         mb if mb > 12 * 1024 => 89,
+        mb if mb >= 10 * 1024 => {
+            if mapped_bar {
+                88
+            } else {
+                84
+            }
+        }
         _ if mapped_bar => 88,
         _ => 80,
     }
@@ -8191,12 +8199,13 @@ mod gpu_readonly_tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(super::default_window_bar_mb(Some(6 * GIB)), 0);
         assert_eq!(super::default_window_bar_mb(Some(10_600 * MIB)), 1792);
+        assert_eq!(super::default_window_card_mb(Some(10_600 * MIB)), 1280);
         assert_eq!(super::default_window_bar_mb(Some(15_450 * MIB)), 3072);
         assert_eq!(super::default_window_bar_mb(Some(24 * GIB)), 5120);
         assert_eq!(super::default_window_card_percent(10_600 * MIB, true), 88);
-        assert_eq!(super::default_window_card_percent(10_600 * MIB, false), 80);
+        assert_eq!(super::default_window_card_percent(10_600 * MIB, false), 84);
         let b = 10_600 * MIB;
-        assert_eq!(super::window_line(b, 88, 3072 * MIB, b / 100 * 92), b / 100 * 80);
-        assert_eq!(super::window_line(b, 88, 0, b / 100 * 92), b / 100 * 88);
+        assert_eq!(super::window_line(b, 88, 3072 * MIB, b / 100 * 91), b / 100 * 80);
+        assert_eq!(super::window_line(b, 88, 0, b / 100 * 91), b / 100 * 88);
     }
 }
