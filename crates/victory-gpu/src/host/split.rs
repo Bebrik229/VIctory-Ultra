@@ -202,6 +202,10 @@ impl Host {
         drop(h.heaps);
         crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, h.heaps_on);
         crate::descriptor::make_waiting();
+        if let Some(table_sync) = crate::descriptor::flush_card_tables(&self.device, &self.fence, h.fence) {
+            h.lists.insert(0, Some(table_sync));
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         stage.next("sending: the lists");

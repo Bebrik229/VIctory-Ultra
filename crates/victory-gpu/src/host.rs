@@ -7804,6 +7804,10 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
+            if let Some(ts) = crate::descriptor::flush_card_tables(&self.device, &self.fence, *submitted) {
+                lists.insert(0, Some(ts));
+                firsts.iter_mut().for_each(|first| *first += 1);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
@@ -7851,6 +7855,24 @@ impl Host {
             };
             working(was_working);
             return Some((submitted, sent));
+        }
+        let table_sync = crate::descriptor::flush_card_tables(&self.device, &self.fence, *submitted + 1);
+        #[cfg(feature = "diagnostics")]
+        if timing()
+            && let Some(ts) = table_sync.clone()
+        {
+            // SAFETY: closed prelude list; first group signals `*submitted + 1` and waits.
+            unsafe { self.queue.ExecuteCommandLists(&[Some(ts)]) };
+        }
+        #[cfg(feature = "diagnostics")]
+        if !timing()
+            && let Some(ts) = table_sync
+        {
+            lists.insert(0, Some(ts));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(ts) = table_sync {
+            lists.insert(0, Some(ts));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -8230,6 +8252,14 @@ impl Host {
         self.fallback_remap
             .get_or_init(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_REMAP_COUNT) * 4;
+                if crate::descriptor::card_tables::on()
+                    && let Some(buffer) = self.uav_buffer(bytes)
+                {
+                    // SAFETY: live device-local buffer; D3D12 committed DEFAULT buffers are zeroed.
+                    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                    name(&buffer, || "fallback slot remap table".to_owned());
+                    return Some((buffer, gpu));
+                }
                 let (buffer, data) = self.upload_buffer(bytes)?;
                 // SAFETY: newly allocated upload buffer mapping of `bytes`.
                 let gpu = unsafe {

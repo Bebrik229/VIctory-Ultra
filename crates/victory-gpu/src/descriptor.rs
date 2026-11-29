@@ -11,6 +11,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
+pub(crate) mod card_tables;
+#[cfg(windows)]
 pub(crate) mod host;
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -885,6 +887,26 @@ pub(crate) fn constant_slot(
     {
         host.constant_at(index, buffer, gpu, size);
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn flush_card_tables(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    signal_fence: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
+    if !card_tables::on() {
+        return None;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let tables = heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .filter(|heap| !heap.samplers())
+        .filter_map(|heap| heap.host.get()?.as_ref())
+        .flat_map(host::HostHeap::card_tables);
+    card_tables::record_table_copies(device, fence, signal_fence, tables)
 }
 
 #[cfg(windows)]

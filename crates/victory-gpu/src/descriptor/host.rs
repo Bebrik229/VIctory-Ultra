@@ -170,9 +170,7 @@ struct TitleAlloc {
 }
 
 struct RemapTable {
-    buffer: ID3D12Resource,
-    gpu: u64,
-    data: usize,
+    table: super::card_tables::CardTable,
     null_slot: u32,
     title_cap: u32,
     dyn_phys_base: u32,
@@ -251,7 +249,7 @@ pub(crate) struct HostHeap {
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
     /// The host resource each title physical slot views, held while the slot does.
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    strides: Option<(ID3D12Resource, u64, usize)>,
+    strides: Option<super::card_tables::CardTable>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1935,35 +1933,38 @@ impl HostHeap {
         }
         let remap = if use_remap {
             let bytes = u64::from(victory_shader::emit::SLOT_REMAP_COUNT) * 4;
-            let (buffer, data) = host.upload_buffer(bytes)?;
-            // SAFETY: full mapping of newly created upload buffer.
-            let gpu = unsafe {
-                let ptr = data as *mut u32;
-                for i in 0..victory_shader::emit::SLOT_REMAP_COUNT as usize {
-                    ptr.add(i).write(null);
-                }
-                let virt_base = REMAP_TITLE_VIRT_CAP as usize;
-                for b in 0..banks_n {
-                    for d in 0..dyn_per_bank as usize {
-                        ptr.add(virt_base + b * dyn_per_bank as usize + d)
-                            .write(title_cap + d as u32);
+            let table = super::card_tables::CardTable::new(
+                host,
+                bytes,
+                "virtual-to-physical view slot remap",
+                |data, _| {
+                    // SAFETY: full mapping of newly created upload buffer.
+                    unsafe {
+                        let ptr = data as *mut u32;
+                        for i in 0..victory_shader::emit::SLOT_REMAP_COUNT as usize {
+                            ptr.add(i).write(null);
+                        }
+                        let virt_base = REMAP_TITLE_VIRT_CAP as usize;
+                        for b in 0..banks_n {
+                            for d in 0..dyn_per_bank as usize {
+                                ptr.add(virt_base + b * dyn_per_bank as usize + d)
+                                    .write(title_cap + d as u32);
+                            }
+                        }
                     }
-                }
-                buffer.GetGPUVirtualAddress()
-            };
-            crate::host::name(&buffer, || "virtual-to-physical view slot remap".to_owned());
+                },
+            )?;
             tracing::info!(
                 banks = banks_n,
                 virtual_title = virt_count,
                 phys_title_cap = title_cap,
                 dyn_per_bank,
                 total_dynamic = dyn_per_bank * banks_n as u32,
+                card_mirror = table.card.is_some(),
                 "SLOT_REMAP + multi-bank view heaps active"
             );
             Some(RemapTable {
-                buffer,
-                gpu,
-                data: data as usize,
+                table,
                 null_slot: null,
                 title_cap,
                 dyn_phys_base: title_cap,
@@ -1997,14 +1998,15 @@ impl HostHeap {
         let strides = (!sampler)
             .then(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; a live buffer.
-                let gpu = unsafe {
-                    std::ptr::write_bytes(data, 0, bytes as usize);
-                    buffer.GetGPUVirtualAddress()
-                };
-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
+                super::card_tables::CardTable::new(
+                    host,
+                    bytes,
+                    "element strides by view heap slot",
+                    |data, len| {
+                        // SAFETY: the buffer's whole mapping.
+                        unsafe { std::ptr::write_bytes(data, 0, len) };
+                    },
+                )
             })
             .flatten();
         let primary_heap = banks[0].heap.clone();
@@ -2355,7 +2357,15 @@ impl HostHeap {
     }
 
     pub(crate) fn remap_gpu(&self) -> Option<(u64, &ID3D12Resource)> {
-        self.remap.as_ref().map(|r| (r.gpu, &r.buffer))
+        self.remap.as_ref().map(|r| (r.table.gpu, r.table.resource()))
+    }
+
+    pub(crate) fn card_tables(&self) -> impl Iterator<Item = &super::card_tables::CardTable> {
+        self.remap
+            .as_ref()
+            .map(|r| &r.table)
+            .into_iter()
+            .chain(self.strides.as_ref())
     }
 
     /// `n` consecutive free dynamic slots in `bank` (view heaps only), returning
@@ -2505,12 +2515,12 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(|s| s.gpu)
     }
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides.as_ref().map(|s| s.resource())
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -3625,13 +3635,10 @@ impl HostHeap {
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
-        if let Some((_, _, data)) = &self.strides
+        if let Some(table) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // single aligned dword: either value is one the slot had, and
-            // dynamic slots are exclusively owned until submission finishes).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            table.write_u32(index, word);
         }
     }
 
@@ -3898,8 +3905,7 @@ impl HostHeap {
             return;
         }
         alloc.phys_to_virt[phys as usize] = u32::MAX;
-        // SAFETY: `index < self.count <= SLOT_REMAP_COUNT` inside upload buffer mapping.
-        unsafe { (r.data as *mut u32).add(index as usize).write_volatile(r.null_slot) };
+        r.table.write_u32(index, r.null_slot);
         r.virt_to_phys[index as usize].store(u32::MAX, Release);
         alloc
             .retired
@@ -3933,8 +3939,7 @@ impl HostHeap {
                 continue;
             }
             alloc.phys_to_virt[phys as usize] = u32::MAX;
-            // SAFETY: `index < self.count <= SLOT_REMAP_COUNT` inside upload buffer mapping.
-            unsafe { (r.data as *mut u32).add(index as usize).write_volatile(r.null_slot) };
+            r.table.write_u32(index, r.null_slot);
             r.virt_to_phys[index as usize].store(u32::MAX, Release);
             alloc.retired.push_back((until, phys));
             count += 1;
@@ -3982,8 +3987,7 @@ impl HostHeap {
             self.quick_is(old_v, 0);
             self.made.set(old_v, 0);
             alloc.phys_to_virt[phys as usize] = u32::MAX;
-            // SAFETY: `old_v < self.count <= SLOT_REMAP_COUNT` inside upload buffer mapping.
-            unsafe { (r.data as *mut u32).add(old_v as usize).write_volatile(r.null_slot) };
+            r.table.write_u32(old_v, r.null_slot);
             r.virt_to_phys[old_v as usize].store(u32::MAX, Release);
             if let Some(slot) = self.kept.get(phys as usize)
                 && let Some(old_res) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -4137,8 +4141,7 @@ impl HostHeap {
                         if let Some(t) = r.last_touch.get(phys as usize) {
                             t.store(now32, Relaxed);
                         }
-                        // SAFETY: `index < self.count <= SLOT_REMAP_COUNT` inside upload buffer mapping.
-                        unsafe { (r.data as *mut u32).add(index as usize).write_volatile(phys) };
+                        r.table.write_u32(index, phys);
                         r.virt_to_phys[index as usize].store(phys, Release);
                     }
                     phys
@@ -7779,9 +7782,10 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
-        let Some((_, _, data)) = heap.strides else {
+        let Some(ref strides_table) = heap.strides else {
             panic!("view heap should allocate strides table");
         };
+        let data = strides_table.data;
         let read_stride = |slot: u32| -> u32 {
             // SAFETY: inside `SLOT_STRIDES_COUNT` mapping of `heap.strides`.
             unsafe { *(data as *const u32).add(slot as usize) }
@@ -7848,7 +7852,7 @@ mod tests {
         let remap = heap.remap.as_ref().expect("remap table should exist");
         let read_remap = |virt: u32| -> u32 {
             // SAFETY: inside `SLOT_REMAP_COUNT` upload buffer mapping.
-            unsafe { *(remap.data as *const u32).add(virt as usize) }
+            unsafe { *(remap.table.data as *const u32).add(virt as usize) }
         };
         // Unmapped virtual title slots default to `null_slot` and allocate no physical slots.
         assert_eq!(read_remap(1_200_000), remap.null_slot);
@@ -7892,7 +7896,7 @@ mod tests {
         let remap = heap.remap.as_ref().expect("remap table should exist");
         let read_remap = |virt: u32| -> u32 {
             // SAFETY: inside `SLOT_REMAP_COUNT` upload buffer mapping.
-            unsafe { *(remap.data as *const u32).add(virt as usize) }
+            unsafe { *(remap.table.data as *const u32).add(virt as usize) }
         };
 
         let memory = vec![0u64; 1 << 11];
