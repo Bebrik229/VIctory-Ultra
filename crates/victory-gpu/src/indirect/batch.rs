@@ -271,15 +271,16 @@ pub(super) fn record(
     sources: [u64; SOURCES],
     jobs: u64,
 ) {
-    record_with(c, l, (dst, before), budget, sources, jobs, &[], None, (true, true));
+    record_with(c, l, None, (dst, before), budget, sources, jobs, &[], None, (true, true));
 }
 
 /// Records the pass over `jobs` into `dst`, emitting targeted per-source and
-/// budget UAV barriers when `native_barriers()` is active.
+/// Enhanced `D3D12_BUFFER_BARRIER` budget/scratch barriers when `list7` is given.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_with(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
@@ -289,6 +290,71 @@ pub(super) fn record_with(
     (uav_dirty, budget_dirty): (bool, bool),
 ) {
     let waits = crate::list::barrier_test() & 2 == 0;
+    let enhanced = waits && crate::list::native_barriers() && list7.is_some();
+    if enhanced
+        && let Some(l7) = list7
+    {
+        let mark = crate::host::passtime::begin(
+            l,
+            crate::host::passtime::Key::Ours(crate::host::passtime::Kind::BatchClamp),
+        );
+        let mut src_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        if uav_dirty {
+            src_barriers.reserve(source_resources.len());
+            let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(source_resources.len());
+            for &s in source_resources {
+                let raw = s.as_raw();
+                if !seen.contains(&raw) {
+                    seen.push(raw);
+                    src_barriers.push(crate::host::uav_barrier_for(s));
+                }
+            }
+        }
+        // SAFETY: open command list; `dst` (`batch_args`) writes disjoint
+        // `[base .. base + JOBS * SLOT)` slices per batch so no pre-dispatch
+        // transition on `dst` is needed, and `dst`/`budget_res` stay exclusively
+        // on Enhanced Buffer Barriers.
+        unsafe {
+            if !src_barriers.is_empty() {
+                crate::list::count_barrier_targeted(src_barriers.len() as u64);
+                l.ResourceBarrier(&src_barriers);
+            } else if !budget_dirty {
+                crate::list::count_barrier_elided(1);
+            }
+            if budget_dirty
+                && let Some(bres) = budget_res
+            {
+                crate::list::count_barrier_targeted(1);
+                let b = [crate::host::rec::make_buffer_barrier(
+                    bres,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                )];
+                crate::host::rec::emit_buffer_barriers(l7, &b);
+            }
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            for (i, source) in sources.into_iter().enumerate() {
+                l.SetComputeRootShaderResourceView(i as u32, source);
+            }
+            l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+            l.Dispatch(JOBS.div_ceil(64), 1, 1);
+            let after = [crate::host::rec::make_buffer_barrier(
+                dst,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            )];
+            crate::host::rec::emit_buffer_barriers(l7, &after);
+        }
+        crate::host::passtime::end(l, mark, 1);
+        return;
+    }
     let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(SOURCES + 2);
     if waits && crate::list::native_barriers() {
         if uav_dirty {

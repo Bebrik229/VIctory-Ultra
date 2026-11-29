@@ -545,11 +545,12 @@ fn system_memory() -> (u64, u64) {
 }
 
 /// Whether the address space is walked for the memory map line
-/// ([`log_memory_map`]). On by default (this module is in diagnostics
-/// builds only); `VICTORY_MEMORY_MAP=0` leaves the walk out.
+/// ([`log_memory_map`]). Off by default (`VirtualQuery` + `QueryWorkingSetEx`
+/// across 200k+ regions stalls virtual-memory syscalls for ~1 s); set
+/// `VICTORY_MEMORY_MAP=1` to enable explicitly.
 fn memory_map() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_MAP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_MAP").is_some_and(|v| v == "1"))
 }
 
 /// Whether to print the optional one-line category summary. Off by default.

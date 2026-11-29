@@ -182,19 +182,27 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    vram_keep_for(budget, used, crate::resource::room_percent())
+}
+
+pub(crate) fn vram_keep_for(budget: u64, used: u64, room_pct: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
+    let room = room_pct.clamp(50, 97);
+    let start = room.saturating_sub(2);
+    let target = room.saturating_sub(5);
+    let urgent = (room + 5).min(98);
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    if used < share(start) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(85))
+    } else if used < share(urgent) {
+        (IDLE_MS, used.saturating_sub(share(target)))
     } else {
-        (SHORT_MS, used - share(85))
+        (SHORT_MS, used.saturating_sub(share(target)))
     }
 }
 
@@ -2945,13 +2953,16 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (thread < s) {
+            uint4 x = (parts[thread] ^ parts[thread + s]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = x.yzwx ^ (x >> 15);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (thread != 0u) return;
     h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
@@ -3552,6 +3563,8 @@ struct Deferred {
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
     /// Exact row/slice geometry corresponding 1:1 with `backs`.
     back_regions: Vec<crate::resource::ReadBackRegion>,
+    /// Pooled leases backing `backs` entries recorded via `defer_pooled_read_back`.
+    back_leases: Vec<TextureReadback>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3602,6 +3615,7 @@ impl Deferred {
         self.writes.clear();
         self.backs.clear();
         self.back_regions.clear();
+        self.back_leases.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
@@ -5200,6 +5214,7 @@ mod panel;
 mod place;
 mod prelude_pool;
 pub(crate) mod rec;
+mod recycle;
 #[path = "host/split.rs"]
 mod send_split;
 mod send;
@@ -7075,6 +7090,12 @@ impl Host {
         let _ = self.submit(&[list], &[], false, false);
     }
 
+    pub(crate) fn execute_sync_internal_many(&self, runs: &[&HostList]) {
+        if !runs.is_empty() {
+            let _ = self.submit(runs, &[], false, false);
+        }
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
     /// They join the line of flights and are settled, with the others in
@@ -7111,7 +7132,18 @@ impl Host {
         self.send_late(lists, order, parts);
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(&self, mut lists: Vec<crate::list::Detached>, mut order: Vec<usize>, parts: &[usize]) {
+        let ahead = crate::heap_worker::take_ready_for_late();
+        let shifted_parts: Vec<usize>;
+        let parts = if !ahead.is_empty() {
+            let first = lists.len();
+            let count = ahead.len();
+            lists.extend(ahead.into_iter().map(crate::list::Detached::ours));
+            shifted_parts = send_split::prepend_ahead_order(&mut order, parts, first, count);
+            &shifted_parts[..]
+        } else {
+            parts
+        };
         let apart = send_split::on();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -9355,10 +9387,35 @@ impl HostList {
 
     /// A read back: once the list has run, copy exactly the selected rows
     /// and slices. The staging buffer lives until the list is reset.
+    #[cfg(test)]
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, region: crate::resource::ReadBackRegion) {
         let mut deferred = self.deferred();
         deferred.backs.push((buffer, dst as usize, [region.destination_span, 1, 0]));
         deferred.back_regions.push(region);
+    }
+
+    pub(crate) fn defer_pooled_read_back(&self, lease: TextureReadback, dst: *mut u8, region: crate::resource::ReadBackRegion) {
+        let buffer = lease.resource().clone();
+        let mut deferred = self.deferred();
+        deferred.backs.push((buffer, dst as usize, [region.destination_span, 1, 0]));
+        deferred.back_regions.push(region);
+        deferred.back_leases.push(lease);
+    }
+
+    pub(crate) fn refresh_textures_ahead(&self) -> u64 {
+        let textures: Vec<_> = self
+            .deferred()
+            .copies
+            .iter()
+            .filter_map(|step| match step {
+                Step::Texture(staging) => Some(staging.clone()),
+                _ => None,
+            })
+            .collect();
+        textures
+            .iter()
+            .filter(|staging| !staging.refresh_ahead())
+            .count() as u64
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -9372,7 +9429,11 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = if card_steps::stage() > 1 {
+            recycle::recycled(recycle::Kind::Shared, size, |n| host.shared_buffer(n))?
+        } else {
+            recycle::recycled(recycle::Kind::Upload, size, |n| host.upload_buffer(n))?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -9516,17 +9577,29 @@ impl HostList {
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            raw.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            raw.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            if let Some(list7) = self.list.enhanced_clamp_list7() {
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                let b = [rec::make_buffer_barrier(
+                    card,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                )];
+                rec::emit_buffer_barriers(list7, &b);
+            } else {
+                raw.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                raw.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
         }
         passtime::end(raw, mark, 1);
     }
@@ -9548,17 +9621,29 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            raw.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            raw.CopyBufferRegion(mapped, 4, card, 4, 16);
-            raw.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            if let Some(list7) = self.list.enhanced_clamp_list7() {
+                let b = [rec::make_buffer_barrier(
+                    card,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                )];
+                rec::emit_buffer_barriers(list7, &b);
+                raw.CopyBufferRegion(mapped, 4, card, 4, 16);
+            } else {
+                raw.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                raw.CopyBufferRegion(mapped, 4, card, 4, 16);
+                raw.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
         }
         passtime::end(raw, mark, 1);
     }
@@ -9618,6 +9703,9 @@ impl HostList {
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        if self.list.enhanced_clamp_list7().is_some() {
+            return;
+        }
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
@@ -9642,6 +9730,9 @@ impl HostList {
                 return;
             }
             deferred.indirect_readable = 0;
+        }
+        if self.list.enhanced_clamp_list7().is_some() {
+            return;
         }
         let barrier = transition(
             scratch,
@@ -11746,6 +11837,13 @@ impl Host {
 
     /// A buffer in the upload heap, mapped for writing.
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Upload, size) {
+            return Some(cut);
+        }
+        self.upload_buffer_own(size)
+    }
+
+    pub(crate) fn upload_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12106,6 +12204,7 @@ impl Meter {
             crate::resource::e5_line(frames);
             crate::pipeline::library::samplers_line();
             crate::tiles::status();
+            crate::heap_worker::log_line(frames);
             {
                 let [queued, due, away, partly, oldest] =
                     [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
@@ -12916,6 +13015,10 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_own(size)
+    }
+
+    pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -14298,14 +14401,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn textures_are_kept_while_the_card_has_room() {
-        use super::vram_keep;
+        use super::{vram_keep, vram_keep_for};
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
+        assert_eq!(vram_keep_for(100 * gib, 87 * gib, 90).0, 600_000);
+        let (ms, bytes) = vram_keep_for(100 * gib, 90 * gib, 90);
         assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
+        assert_eq!(vram_keep_for(100 * gib, 120 * gib, 90), (1_500, 35 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+        assert_eq!(vram_keep_for(100 * gib, 88 * gib, 91).0, 600_000);
+        assert_eq!(vram_keep_for(100 * gib, 89 * gib, 91), (5_000, 3 * gib));
     }
 
     #[test]

@@ -921,14 +921,8 @@ fn default_window_card_percent(budget: u64, mapped_bar: bool) -> u64 {
     match budget >> 20 {
         mb if mb >= 20 * 1024 => 91,
         mb if mb > 12 * 1024 => 89,
-        mb if mb >= 10 * 1024 => {
-            if mapped_bar {
-                88
-            } else {
-                84
-            }
-        }
-        _ if mapped_bar => 88,
+        mb if mb >= 10 * 1024 => 84,
+        _ if mapped_bar => 84,
         _ => 80,
     }
 }
@@ -1008,7 +1002,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory() {
-        let effective = used.saturating_sub(crate::pool::texture_room());
+        let effective = used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()));
         let line = window_line(
             budget,
             window_card_percent(budget, true),
@@ -1051,7 +1045,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory() {
-        let effective = used.saturating_sub(crate::pool::texture_room());
+        let effective = used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()));
         let line = window_line(
             budget,
             window_card_percent(budget, false),
@@ -8202,7 +8196,7 @@ mod gpu_readonly_tests {
         assert_eq!(super::default_window_card_mb(Some(10_600 * MIB)), 1280);
         assert_eq!(super::default_window_bar_mb(Some(15_450 * MIB)), 3072);
         assert_eq!(super::default_window_bar_mb(Some(24 * GIB)), 5120);
-        assert_eq!(super::default_window_card_percent(10_600 * MIB, true), 88);
+        assert_eq!(super::default_window_card_percent(10_600 * MIB, true), 84);
         assert_eq!(super::default_window_card_percent(10_600 * MIB, false), 84);
         let b = 10_600 * MIB;
         assert_eq!(super::window_line(b, 88, 3072 * MIB, b / 100 * 91), b / 100 * 80);

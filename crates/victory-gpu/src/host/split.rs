@@ -92,6 +92,22 @@ pub(super) fn wait_sent() {
     SEND_STATS[3].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+/// Prepends `count` worker upload lists (stored at `first..first + count` in
+/// `lists`) ahead of `order` and shifts every joined-part split boundary in
+/// `parts` by `+count` so submission part cuts preserve title split points.
+pub(super) fn prepend_ahead_order(
+    order: &mut Vec<usize>,
+    parts: &[usize],
+    first: usize,
+    count: usize,
+) -> Vec<usize> {
+    if count == 0 {
+        return parts.to_vec();
+    }
+    order.splice(0..0, first..first + count);
+    parts.iter().map(|&p| p + count).collect()
+}
+
 pub(super) fn log_line(frames: f64) {
     let sends: [f64; 4] = SEND_STATS
         .each_ref()
@@ -238,5 +254,19 @@ impl Host {
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepend_ahead_order;
+
+    #[test]
+    fn prepend_ahead_lists_shifts_join_parts() {
+        let mut order = vec![0, 1, 2];
+        let parts = [1, 2];
+        let shifted = prepend_ahead_order(&mut order, &parts, 3, 2);
+        assert_eq!(order, [3, 4, 0, 1, 2]);
+        assert_eq!(shifted, [3, 4]);
     }
 }

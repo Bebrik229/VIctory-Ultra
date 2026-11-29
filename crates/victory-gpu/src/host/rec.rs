@@ -72,6 +72,15 @@ impl Rec {
         self.list7.as_ref()
     }
 
+    /// Pre-cached `ID3D12GraphicsCommandList7` when Enhanced Buffer Barriers are
+    /// active for indirect clamp and budget buffers.
+    #[inline]
+    pub(crate) fn enhanced_clamp_list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        (narrow::kept() && crate::list::native_barriers() && (crate::list::barrier_test() & 2 == 0))
+            .then_some(self.list7.as_ref())
+            .flatten()
+    }
+
     /// Resets narrowed barrier tracking at the start of a new list recording.
     pub(crate) fn restart(&self) {
         self.narrow.store(narrow::State::START.0, Relaxed);
@@ -201,4 +210,52 @@ impl std::ops::Deref for Rec {
         self.wait_due();
         &self.list
     }
+}
+
+/// Constructs an Enhanced `D3D12_BUFFER_BARRIER` borrowing `buf` without COM refcount churn.
+///
+/// # Safety
+/// `buf` must outlive the returned `D3D12_BUFFER_BARRIER` (used immediately in `Barrier`).
+#[inline]
+pub(crate) unsafe fn make_buffer_barrier(
+    buf: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) -> D3D12_BUFFER_BARRIER {
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        // SAFETY: `ManuallyDrop<Option<ID3D12Resource>>` has the same pointer layout as
+        // `ID3D12Resource` (`NonNull<c_void>`); `buf` outlives the immediate `Barrier` call.
+        pResource: unsafe { std::mem::transmute_copy(buf) },
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
+/// Emits Enhanced `D3D12_BUFFER_BARRIER`s on `list7`.
+///
+/// # Safety
+/// Open command list; all referenced buffer resources are live.
+#[inline]
+pub(crate) unsafe fn emit_buffer_barriers(
+    list7: &ID3D12GraphicsCommandList7,
+    barriers: &[D3D12_BUFFER_BARRIER],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: barriers.as_ptr(),
+        },
+    };
+    // SAFETY: open command list and live borrowed buffer pointers.
+    unsafe { list7.Barrier(&[group]) };
 }

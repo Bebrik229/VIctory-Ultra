@@ -110,6 +110,9 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The frame it was read in ahead of its submission
+    /// ([`Staging::refresh_ahead`]).
+    ahead: Option<u64>,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -205,6 +208,17 @@ pub(crate) unsafe fn record_alias_copy(
     to: &ID3D12Resource,
     through: &Through,
 ) {
+    // SAFETY: caller's contract.
+    unsafe { record_alias_copy_with(list, None, from, to, through) };
+}
+
+unsafe fn record_alias_copy_with(
+    list: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+    from: &ID3D12Resource,
+    to: &ID3D12Resource,
+    through: &Through,
+) {
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -221,14 +235,44 @@ pub(crate) unsafe fn record_alias_copy(
             PlacedFootprint: *row,
         },
     };
+    let mark = crate::host::passtime::begin(
+        list,
+        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::AliasCopy),
+    );
+    if let Some(l7) = list7 {
+        // SAFETY: caller's contract; `through.buffer` lives across the barriers and uses
+        // only Enhanced Buffer Barriers on `HostList`.
+        unsafe {
+            let before = [crate::host::rec::make_buffer_barrier(
+                &through.buffer,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+            )];
+            let mid = [crate::host::rec::make_buffer_barrier(
+                &through.buffer,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            )];
+            crate::host::rec::emit_buffer_barriers(l7, &before);
+            for (index, (of_written, _)) in through.parts.iter().enumerate() {
+                list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+            }
+            crate::host::rec::emit_buffer_barriers(l7, &mid);
+            for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                list.CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
+        }
+        crate::host::passtime::end(list, mark, 2 * through.parts.len() as u32);
+        return;
+    }
     let (common, read, written) = (
         D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
-    );
-    let mark = crate::host::passtime::begin(
-        list,
-        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::AliasCopy),
     );
     // SAFETY: caller's contract.
     unsafe {
@@ -380,7 +424,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
         // SAFETY: open list; `from` and `to` are in `COPY_SOURCE` / `COPY_DEST`.
-        unsafe { record_alias_copy(list.list.raw(), from, to, &through) };
+        unsafe { record_alias_copy_with(list.list.raw(), list.list.enhanced_clamp_list7(), from, to, &through) };
         list.keep(&through.buffer);
         ALIAS_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if same_draw_writes
@@ -413,7 +457,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // SAFETY: an open list and live resources; the buffer rests in common state between copies.
-    unsafe { record_alias_copy(list.list.raw(), from, to, &through) };
+    unsafe { record_alias_copy_with(list.list.raw(), list.list.enhanced_clamp_list7(), from, to, &through) };
     list.keep(&through.buffer);
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
@@ -826,7 +870,11 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    let first = if crate::resource::held_only() && crate::resource::host_tiled(resource).is_none() {
+        first
+    } else {
+        0
+    };
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1434,11 +1482,10 @@ impl Staging {
         // the hash, which is taken every eighth frame only, by the
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
-        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
         if !alone
-            && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
+            && Self::guard_on()
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
             static HASH_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1452,15 +1499,17 @@ impl Staging {
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
+            let stale_ahead = last.ahead.is_none_or(|at| frame > at + 1);
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(hash_every);
+                .is_multiple_of(hash_every)
+                && stale_ahead;
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
                 last.hot_until = frame + HOT_FRAMES;
             }
-            let hot = hot_textures() && frame < last.hot_until;
+            let hot = hot_textures() && frame < last.hot_until && stale_ahead;
             if !exact && unwritten && !turn && !hot {
                 return 0;
             }
@@ -1559,6 +1608,46 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
+    }
+
+    fn guard_on() -> bool {
+        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
+    }
+
+    /// Detiles texture memory into the staging buffer ahead of submission on
+    /// `victory-heap`, reading through the kernel so title memory remapping
+    /// never blocks on it. Any subsequent write by the title is caught at
+    /// submission time by write-watch / digest checks.
+    pub(crate) fn refresh_ahead(&self) -> bool {
+        let size = self.read;
+        let start = self.memory as usize;
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let last = &mut *last;
+        if last.hash.is_some() || last.asked != 0 {
+            return true;
+        }
+        let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
+        let now = if alone || !Self::guard_on() {
+            0
+        } else {
+            let Some((now, _)) = crate::watch::writes(start, start + size, false)
+                .or_else(|| crate::watch::writes(start, start + size, true))
+            else {
+                return false;
+            };
+            now
+        };
+        with_read(size, |read| {
+            if !crate::host::read_into(self.memory, read) {
+                return false;
+            }
+            last.hash = Some(digest(read));
+            self.detile(read);
+            last.asked = now;
+            last.ahead = Some(crate::frame::current());
+            true
+        })
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
@@ -2007,9 +2096,11 @@ fn mapped_texture_blocks(start: usize, end: usize) -> u64 {
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
-    // Asked before the table is locked: the sweep lets go of a staging
-    // buffer with its texture's host side locked, in that order.
-    let on_demand = crate::resource::host_tiled(resource).is_some();
+    // Tiled (`on_demand`) textures must stage every mip from level 0 so
+    // `record_upload` writes any newly mapped level; non-tiled textures keep
+    // per-view `first` trimming when `held_only()` is active.
+    let on_demand = copy.tiled.is_some();
+    let first = if on_demand { 0 } else { first };
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))

@@ -200,6 +200,15 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    /// A closed list of ours, to run among the title's.
+    pub(crate) fn ours(host: crate::host::HostList) -> Self {
+        Detached {
+            host,
+            _uploads: Vec::new(),
+            _state: Default::default(),
+        }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -251,7 +260,7 @@ fn pools() -> bool {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+pub(crate) fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
@@ -1429,7 +1438,8 @@ fn read_back(
         .checked_add(region.destination_offset)
         .ok_or("a destination outside its buffer")?;
     let data = buffer_range(dst.resource, destination, region.destination_span()).ok_or("a destination outside its buffer")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let lease = host.texture_readback_buffer(size).ok_or("no read-back buffer")?;
+    let buffer = lease.resource().clone();
     // As a texture source of any copy: what shaders wrote to a depth twin,
     // an aliased target, or title memory first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1461,7 +1471,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), x, y, z, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, region);
+    list.defer_pooled_read_back(lease, data, region);
     Ok(())
 }
 

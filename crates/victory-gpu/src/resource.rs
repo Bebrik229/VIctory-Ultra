@@ -1435,13 +1435,21 @@ pub(crate) fn is_castable_e5_resource(this: This) -> bool {
 }
 
 #[cfg(windows)]
-struct HeldTarget(This);
+pub(crate) struct Held(This);
 
 #[cfg(windows)]
-impl Drop for HeldTarget {
+impl Drop for Held {
     fn drop(&mut self) {
         resource_release(self.0);
     }
+}
+
+/// Holds title texture `this` alive for work on a background worker thread;
+/// returns `None` if `this` is not a live texture or is already being released.
+#[cfg(windows)]
+pub(crate) fn hold(this: This) -> Option<Held> {
+    let all = textures();
+    (all.contains(&(this as usize)) && crate::object::add_ref_alive(this)).then(|| Held(this))
 }
 
 /// Returns an existing `R32_UINT` UAV target at `address` with matching shape
@@ -1476,7 +1484,7 @@ pub(crate) fn castable_e5_target(address: u64, desc: &[u32; 14]) -> Option<This>
         if !matches || !crate::object::add_ref_alive(other) {
             return None;
         }
-        HeldTarget(other)
+        Held(other)
     };
     let (host, _) = hosted(held.0, true)?;
     if !host.castable_e5 {
@@ -1554,9 +1562,7 @@ struct Hosted {
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0"))
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1910,9 +1916,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // pick by index among them, for textures not made tiled above (such
+        // as those under `tiles::floor()`).
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2048,7 +2055,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()))
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(targets_room_kept())
                 < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
@@ -2205,7 +2214,7 @@ pub(crate) fn room_lately() -> bool {
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
-fn room_percent() -> u64 {
+pub(crate) fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
@@ -2253,7 +2262,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
     let memory = r.data() as u64;
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     Some(match made.as_ref() {
-        Some((host, _)) => (2, host.bytes, memory),
+        Some((host, _)) => (2, host.held_bytes(), memory),
         None => (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory),
     })
 }
@@ -2571,9 +2580,10 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+            let used = used
+                .saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()))
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(targets_room_kept());
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -2723,17 +2733,18 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            let held = host.held_bytes();
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            KINDS[3].fetch_add(held, Relaxed);
             went += 1;
-            bytes += host.bytes;
+            bytes += held;
             if card_eligible {
-                card_bytes += host.bytes;
+                card_bytes += held;
             }
             if unmapped_eligible {
                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
-                HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
+                HOST_PRESSURE[1].fetch_add(held, Relaxed);
             }
             if first.is_none() {
                 first = Some(at);
@@ -2757,6 +2768,8 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    drop(all);
+    reclaim_pending_tiles();
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -2974,6 +2987,13 @@ impl HostTexture {
         self.flags
     }
 
+    /// Physical video memory held by this host texture right now: `self.bytes`
+    /// for committed/pooled textures, or the mapped tile bytes for reserved
+    /// (`on_demand`) textures.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.tiled.as_ref().map_or(self.bytes, crate::tiles::Tiled::given_bytes)
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -3034,6 +3054,10 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if let Some(tiled) = self.tiled.as_mut() {
+            let lease = tiled.take_lease();
+            crate::tiles::retire_when_released(&self.texture, lease);
+        }
         if self.castable_e5 {
             use windows::core::Interface;
             let removed = CASTABLE_E5_COM
@@ -3397,6 +3421,44 @@ pub(crate) fn first_shown(this: This) -> Option<u32> {
     host_tiled(this)?.tiled()?.first_shown()
 }
 
+/// Tiled host textures that have unheld standard mip levels waiting out the
+/// reclaim hysteresis window (`crate::tiles::Tiled::reclaim_unheld`).
+#[cfg(windows)]
+static PENDING_TILE_RECLAIM: std::sync::Mutex<Vec<std::sync::Weak<HostTexture>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Sweeps [`PENDING_TILE_RECLAIM`] outside `TEXTURES` and `r.host.made` locks,
+/// unmapping any standard mip levels that have stayed unheld past hysteresis.
+#[cfg(windows)]
+fn reclaim_pending_tiles() {
+    let entries = {
+        let mut queue = PENDING_TILE_RECLAIM.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *queue)
+    };
+    let mut keep = Vec::new();
+    for weak in entries {
+        let Some(host) = weak.upgrade() else {
+            continue;
+        };
+        let Some(tiled) = &host.tiled else {
+            continue;
+        };
+        tiled.reclaim_unheld(&host.texture);
+        if tiled.finish_reclaim_sweep() {
+            keep.push(weak);
+        }
+    }
+    if !keep.is_empty() {
+        PENDING_TILE_RECLAIM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(keep);
+    }
+}
+
 /// A host copy made without memory of its own (`crate::tiles`), as a
 /// submission-time step of a list holds it.
 #[cfg(windows)]
@@ -3419,7 +3481,9 @@ impl OnDemand {
     /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
     /// title memory starts (its slots are made again if the first level
     /// they may show changed).
-    /// Held levels get tiles only while the card has room ([`room`]).
+    /// Standard held levels get tiles only while the card has room ([`room`]);
+    /// when out of room, tiny packed tail levels can still draw from existing
+    /// free tiles in the tile pool.
     /// Returns whether a level is still without its tiles: the caller
     /// records the upload again later.
     pub(crate) fn uploaded(&self, held: u32, memory: u64) -> bool {
@@ -3427,6 +3491,12 @@ impl OnDemand {
             return false;
         };
         let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        if tiled.try_queue_reclaim() {
+            PENDING_TILE_RECLAIM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(std::sync::Arc::downgrade(&self.0));
+        }
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }

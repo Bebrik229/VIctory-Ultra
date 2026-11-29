@@ -440,9 +440,11 @@ fn clamp_into(
     let waits = crate::list::barrier_test() & 2 == 0;
     let budget_dirty = list.take_budget_dirty();
     list.list.before_dispatch();
+    let list7 = list.list.enhanced_clamp_list7();
     let recorded = record_clamp_with(
         c,
         list.list.raw(),
+        list7,
         (dst, before),
         budget,
         src,
@@ -490,6 +492,7 @@ fn record_clamp_as(
     record_clamp_with(
         c,
         l,
+        None,
         (dst, before),
         budget,
         (src, src_offset),
@@ -505,6 +508,7 @@ fn record_clamp_as(
 fn record_clamp_with(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -574,6 +578,74 @@ fn record_clamp_with(
     );
     let waits = crate::list::barrier_test() & 2 == 0;
     let native = waits && crate::list::native_barriers();
+    if native
+        && let Some(l7) = list7
+    {
+        let mut src_barriers = Vec::new();
+        if uav_dirty {
+            src_barriers.push(crate::host::uav_barrier_for(src));
+            if let Some((cbuf, _)) = count
+                && cbuf.as_raw() != src.as_raw()
+            {
+                src_barriers.push(crate::host::uav_barrier_for(cbuf));
+            }
+        }
+        let mut buf_barriers = Vec::with_capacity(2);
+        // SAFETY: live borrowed buffer pointers used immediately in `emit_buffer_barriers`.
+        unsafe {
+            if budget_dirty
+                && let Some(bres) = budget_res
+            {
+                buf_barriers.push(crate::host::rec::make_buffer_barrier(
+                    bres,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                ));
+            }
+            if before == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT {
+                buf_barriers.push(crate::host::rec::make_buffer_barrier(
+                    dst,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                ));
+            }
+            if !src_barriers.is_empty() {
+                crate::list::count_barrier_targeted(src_barriers.len() as u64);
+                l.ResourceBarrier(&src_barriers);
+            } else if buf_barriers.is_empty() {
+                crate::list::count_barrier_elided(1);
+            }
+            if !buf_barriers.is_empty() {
+                crate::list::count_barrier_targeted(buf_barriers.len() as u64);
+                crate::host::rec::emit_buffer_barriers(l7, &buf_barriers);
+            }
+            if records > 0 {
+                l.SetComputeRootSignature(&c.root);
+                l.SetPipelineState(&c.pso);
+                l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, src_gpu);
+                l.SetComputeRootShaderResourceView(2, count_gpu);
+                l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+                l.SetComputeRootUnorderedAccessView(4, budget);
+                l.Dispatch(records.div_ceil(64), 1, 1);
+            }
+            let after = [crate::host::rec::make_buffer_barrier(
+                dst,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            )];
+            crate::host::rec::emit_buffer_barriers(l7, &after);
+        }
+        crate::list::count_barrier_elided(1);
+        crate::host::passtime::end(l, mark, 1);
+        return true;
+    }
     if native {
         let mut first = Vec::with_capacity(4);
         if uav_dirty {
@@ -703,9 +775,11 @@ pub(crate) fn open_batch(
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     let waits = crate::list::barrier_test() & 2 == 0;
     list.list.before_dispatch();
+    let list7 = list.list.enhanced_clamp_list7();
     batch::record_with(
         c,
         list.list.raw(),
+        list7,
         (&dst, before),
         budget,
         sources,
