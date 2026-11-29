@@ -5321,12 +5321,19 @@ impl State {
                             None => crate::port_cbv::copied(true),
                         }
                     }
+                    let forwarded_src = list.forward_fill_addr(address as usize, size as usize);
+                    if forwarded_src == address as usize
+                        && let Some((buffer, gpu)) = list.place_fill_from_card(address as usize, size as usize)
+                    {
+                        host.constant_at(index, &buffer, gpu, size);
+                        continue;
+                    }
                     let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                         host.make_null(index);
                         continue;
                     };
                     let slot = (std::ptr::from_ref(heap) as usize, index);
-                    list.defer_constants(to, address as *const u8, size as usize, slot);
+                    list.defer_constants_resolved(to, forwarded_src, size as usize, slot);
                     host.constant_at(index, &buffer, gpu, size);
                 }
                 Some(view) => {

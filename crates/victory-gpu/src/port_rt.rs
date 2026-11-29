@@ -58,7 +58,7 @@ thread_local! {
 /// card's way only by the old rule (the order lets them through); cut behind
 /// such a copy; left to wait, as the step in its way is in the copy's own list;
 /// submissions refused for it with the switch off.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) const BY_ORDER: usize = 0;
 pub(crate) const CUT: usize = 1;
 pub(crate) const SAME_LIST: usize = 2;
@@ -66,6 +66,9 @@ pub(crate) const REFUSED_OFF: usize = 3;
 /// Fills that take their bytes out of the source of a copy at its place ahead
 /// of them in their list (`HostList::forward_fill`).
 pub(crate) const FORWARDED: usize = 4;
+/// Fills behind a shader-sourced copy at its place in the same list, copied
+/// directly into shared CBV scratch at the draw's place on the GPU.
+pub(crate) const IN_LIST_CBV: usize = 5;
 
 pub(crate) fn count(what: usize) {
     COUNTS[what].fetch_add(1, Relaxed);
@@ -129,13 +132,14 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "renderer port RT (VICTORY_PORT_RT={}) per frame: submissions with a copy at its place over what the card brings: \
              {:.2} let through by the order, {:.2} cut behind the copy, {:.2} left to wait (the step in the copy's own list); \
-             {:.2} refused with the switch off; {:.1} fills that take a copy's bytes out of its source",
+             {:.2} refused with the switch off; {:.1} fills that take a copy's bytes out of its source, {:.1} copied in-list on GPU",
             u8::from(on()),
             n[BY_ORDER],
             n[CUT],
             n[SAME_LIST],
             n[REFUSED_OFF],
             n[FORWARDED],
+            n[IN_LIST_CBV],
         );
     }
 }

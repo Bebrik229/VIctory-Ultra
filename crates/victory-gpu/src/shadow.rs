@@ -2865,6 +2865,23 @@ pub(crate) fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
     all.get(i).is_some_and(|&(a, _)| a < end)
 }
 
+/// Whether every byte of `[start, start + len)` lies inside a `GPU_READONLY`
+/// region (`PAGE_GRAPHICS_READONLY` / `EXECUTE` / `EXECUTE_READ`), so no GPU
+/// shader can write to it.
+pub(crate) fn is_gpu_readonly_range(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    if len == 0
+        || !gpu_ro_skip()
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) < end
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) > start
+    {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(a, b)| a <= start && end <= b)
+}
+
 /// Subtracts GPU-read-only regions from `[start, start + len)`.
 /// Returns `None` when nothing overlaps (fast path, zero allocation), or
 /// `Some(remaining)` with the GPU-writable sub-ranges inside `[start, end)`.
@@ -7877,6 +7894,10 @@ mod gpu_readonly_tests {
         assert!(overlaps_gpu_readonly(base as u64, 0x1000));
         assert!(overlaps_gpu_readonly((base + ro_len - 0x1000) as u64, 0x2000));
         assert!(!overlaps_gpu_readonly((base + ro_len) as u64, 0x1000));
+        assert!(super::is_gpu_readonly_range(base as u64, ro_len as u64));
+        assert!(super::is_gpu_readonly_range((base + 0x4000) as u64, 0xb0));
+        assert!(!super::is_gpu_readonly_range((base + ro_len - 0x1000) as u64, 0x2000));
+        assert!(!super::is_gpu_readonly_range((base + ro_len) as u64, 0x1000));
         assert_eq!(writable_subranges((base + ro_len) as u64, rw_len as u64), None);
 
         gpu_readonly_freed(base, ro_len + rw_len);

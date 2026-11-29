@@ -1627,6 +1627,10 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// Lock-free hint so resets and preludes skip `twins` locking when untouched.
     has_twins: std::sync::atomic::AtomicBool,
+    /// Lock-free hint set when [`HostList::place_copy`] records a `Step::Placed`.
+    pub(super) has_placed: std::sync::atomic::AtomicBool,
+    /// Reusable device-local scratch buffer for same-buffer [`HostList::place_copy`].
+    pub(super) place_between: Mutex<Option<(ID3D12Resource, u64)>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: prelude_pool::Slot,
@@ -5520,6 +5524,8 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
+                has_placed: std::sync::atomic::AtomicBool::new(false),
+                place_between: Mutex::default(),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -7889,6 +7895,7 @@ impl HostList {
         self.changed_something();
         self.uav_dirty.store(true, Ordering::Relaxed);
         self.budget_dirty.store(false, Ordering::Relaxed);
+        self.has_placed.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -8545,7 +8552,7 @@ impl HostList {
     /// takes them out of that source: the same bytes the card has there when
     /// the list reads them (`crate::port_rt`). Else `src`.
     fn forward_fill(&self, src: usize, len: usize) -> usize {
-        if !crate::port_rt::on() || len == 0 {
+        if !self.has_placed.load(Ordering::Relaxed) || !crate::port_rt::on() || len == 0 {
             return src;
         }
         let deferred = self.deferred();
@@ -8574,6 +8581,13 @@ impl HostList {
         if known.is_some() {
             return known;
         }
+        let forwarded = self.forward_fill(src as usize, len as usize);
+        if forwarded == src as usize
+            && let Some((_, gpu)) = self.place_fill_from_card(src as usize, len as usize)
+        {
+            self.deferred().filled.insert(key, gpu);
+            return Some(gpu);
+        }
         if card_steps::stage() > 0
             && let Some(host) = host()
             && let Some((buffer, at, to)) = self
@@ -8584,7 +8598,6 @@ impl HostList {
         {
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-            let forwarded = self.forward_fill(src as usize, len as usize);
             let mut deferred = self.deferred();
             deferred.copies.push(Step::Fill(
                 to as usize,
@@ -8601,10 +8614,13 @@ impl HostList {
         Some(gpu)
     }
 
+    pub(crate) fn forward_fill_addr(&self, src: usize, len: usize) -> usize {
+        self.forward_fill(src, len)
+    }
+
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
-    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        let src = self.forward_fill(src as usize, len);
+    pub(crate) fn defer_constants_resolved(&self, dst: *mut u8, src: usize, len: usize, slot: (usize, u32)) {
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
