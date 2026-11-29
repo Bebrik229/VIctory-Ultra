@@ -30,22 +30,36 @@ pub(crate) static CARD_IDLE_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 /// since when it works now ([`now_us`] plus one; 0: it does not).
 static WORKING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+thread_local! {
+    /// Whether this thread currently owns the active [`WORKING`] span.
+    /// Callers like `relay_wait` may run without holding the submission lock;
+    /// without per-thread ownership, another thread calling `working(false)`
+    /// steals `was_working = true` from the submitting thread and later leaves
+    /// `WORKING[1]` stuck non-zero while nobody holds the submission lock.
+    static OWNS_WORKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The thread that holds the submission lock starts (`on`) or stops
-/// working; whether it worked until now.
+/// working; whether *this thread* worked until now.
 pub(super) fn working(on: bool) -> bool {
-    let now = now_us() + 1;
-    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
-    if since != 0 {
-        WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    let was_mine = OWNS_WORKING.get();
+    if !on && !was_mine {
+        return false;
     }
-    since != 0
+    OWNS_WORKING.set(on);
+    let now = now_us() + 1;
+    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::AcqRel);
+    if since != 0 {
+        WORKING[0].fetch_add(now.saturating_sub(since), Ordering::AcqRel);
+    }
+    was_mine
 }
 
 /// [`WORKING`] as of now: microseconds worked so far (also `crate::ab`'s, per phase).
 pub(crate) fn worked() -> u64 {
-    let since = WORKING[1].load(Ordering::Relaxed);
+    let since = WORKING[1].load(Ordering::Acquire);
     let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
-    WORKING[0].load(Ordering::Relaxed) + now
+    WORKING[0].load(Ordering::Acquire) + now
 }
 
 /// The thread that holds the submission lock stood waiting for the card
@@ -110,4 +124,42 @@ pub(super) fn card_clock_line(frames: f64, ms: f64) -> [u64; 3] {
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
     raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_owner_thread_cannot_steal_or_stick_working_span() {
+        WORKING[0].store(0, Ordering::SeqCst);
+        WORKING[1].store(0, Ordering::SeqCst);
+        OWNS_WORKING.set(false);
+
+        assert!(!working(true));
+        // Another thread enters `relay_wait` (`working(false)` .. `working(was)`)
+        // while this thread holds the submission lock.
+        let stolen = std::thread::spawn(|| {
+            let was = working(false);
+            (was, WORKING[1].load(Ordering::SeqCst))
+        })
+        .join()
+        .unwrap();
+        assert!(!stolen.0, "non-owner thread must not observe `was_working = true`");
+        assert_ne!(stolen.1, 0, "non-owner thread must leave active WORKING[1] intact");
+
+        // Submitting thread finishes and goes idle.
+        assert!(working(false));
+        assert_eq!(WORKING[1].load(Ordering::SeqCst), 0);
+        let settled = worked();
+
+        // Non-owner thread wakes and restores `was` (`false`); WORKING must stay 0.
+        std::thread::spawn(move || {
+            working(stolen.0);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(WORKING[1].load(Ordering::SeqCst), 0);
+        assert_eq!(worked(), settled);
+    }
 }

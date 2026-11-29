@@ -51,6 +51,8 @@ struct Phase {
     began: std::time::Instant,
     last: std::time::Instant,
     drawn: u64,
+    frames: Vec<f32>,
+    draws: u64,
     /// When the host last handed a frame over to be shown ([`shown`]), and the intervals between
     /// those of the phase, in order (ms).
     shown_last: Option<std::time::Instant>,
