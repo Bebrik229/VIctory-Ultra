@@ -53,6 +53,7 @@ impl Rec {
     }
 
     /// Pre-cached `ID3D12GraphicsCommandList1` for action commands (flushes any held wait).
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
         self.wait_due();

@@ -590,13 +590,43 @@ pub(super) fn pack_barrier_groups(count: u32, skip: bool) -> u64 {
     u64::from(count) | (u64::from(skip) << 32)
 }
 
+pub(super) fn pack_barrier_groups_textures(count: u32, tex_len: u8) -> u64 {
+    u64::from(count) | ((2 + u64::from(tex_len)) << 32)
+}
+
+#[cfg(test)]
 pub(super) fn unpack_barrier_groups(packed: u64) -> (u32, bool) {
-    (packed as u32, (packed >> 32) != 0)
+    (packed as u32, (packed >> 32) == 1)
+}
+
+pub(super) fn unpack_barrier_groups_tag(packed: u64) -> (u32, u32) {
+    (packed as u32, (packed >> 32) as u32)
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    let skip = count == 0 || !super::groups_need_uav_bool(count, groups);
-    front(this).put(BARRIER_GROUPS, &[pack_barrier_groups(count, skip)]);
+    if count == 0 {
+        front(this).put(BARRIER_GROUPS, &[pack_barrier_groups(0, true)]);
+        return;
+    }
+    if !super::native_barriers() {
+        front(this).put(BARRIER_GROUPS, &[pack_barrier_groups(count, false)]);
+        return;
+    }
+    match super::scan_barrier_groups_thin(count, groups) {
+        super::ThinBarrierSync::Skip => {
+            front(this).put(BARRIER_GROUPS, &[pack_barrier_groups(count, true)]);
+        }
+        super::ThinBarrierSync::Global => {
+            front(this).put(BARRIER_GROUPS, &[pack_barrier_groups(count, false)]);
+        }
+        super::ThinBarrierSync::Textures { len, handles } => {
+            let n = usize::from(len);
+            let mut words = [0u64; 17];
+            words[0] = pack_barrier_groups_textures(count, len);
+            words[1..1 + n].copy_from_slice(&handles[..n]);
+            front(this).put(BARRIER_GROUPS, &words[..1 + n]);
+        }
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -768,8 +798,15 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
-                let (count, skip) = unpack_barrier_groups(w.first().copied().unwrap_or(0));
-                super::barrier_groups_known(list, count, !skip);
+                let (count, tag) = unpack_barrier_groups_tag(w.first().copied().unwrap_or(0));
+                match tag {
+                    1 => super::barrier_groups_known(list, count, false),
+                    t if t >= 2 => {
+                        let tex_len = (t as usize - 2).min(w.len().saturating_sub(1));
+                        super::barrier_groups_textures(list, count, &w[1..1 + tex_len]);
+                    }
+                    _ => super::barrier_groups_known(list, count, true),
+                }
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),

@@ -2990,9 +2990,9 @@ impl State {
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
-                    list.list.SetComputeRootUnorderedAccessView(param, gpu);
+                    list.list.raw().SetComputeRootUnorderedAccessView(param, gpu);
                 } else {
-                    list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
+                    list.list.raw().SetGraphicsRootUnorderedAccessView(param, gpu);
                 }
             }
             return true;
@@ -3048,9 +3048,9 @@ impl State {
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
+                list.list.raw().SetComputeRootDescriptorTable(param, handle);
             } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+                list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
             }
         }
         true
@@ -3138,9 +3138,9 @@ impl State {
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
+                list.list.raw().SetComputeRootDescriptorTable(param, handle);
             } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+                list.list.raw().SetGraphicsRootDescriptorTable(param, handle);
             }
         }
         true
@@ -4387,7 +4387,7 @@ impl State {
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
-                unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                unsafe { list.list.raw().SetComputeRoot32BitConstant(param, threads[0], word) };
                 // (`VICTORY_BIND_FILTER`) Set outside the record.
                 if let Some(g) = self.given[1].get_mut(param as usize) {
                     *g = GivenRoot::None;
@@ -5769,7 +5769,7 @@ impl State {
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            unsafe { list.list.raw().IASetVertexBuffers(slot, Some(&[view])) };
         }
         true
     }
