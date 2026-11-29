@@ -11098,8 +11098,9 @@ impl Batch {
             self.refresh_spans(spans, due, planning);
             return;
         }
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
+            ByCopy::with_capacity_and_hasher(64, Default::default());
+        let mut touches = Vec::with_capacity(steps + parts.len());
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 touches.push(Touch::Part);
@@ -11248,8 +11249,10 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
+            ByCopy::with_capacity_and_hasher(64, Default::default());
+        let cap: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+        let mut touches = Vec::with_capacity(cap);
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {

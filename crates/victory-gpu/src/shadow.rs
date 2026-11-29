@@ -6801,7 +6801,10 @@ const WINDOW: u64 = 4 << 20;
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
-        let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = std::env::var("VICTORY_WINDOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .or(Some(1024));
         grid(kb)
     })
 }
@@ -6840,7 +6843,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_none_or(|v| v != "0"))
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -7182,7 +7185,14 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             (buf, data, true)
         }
         None => {
-            let (buf, data) = host()?.shared_buffer(cap)?;
+            let h = host()?;
+            let bar_ok = h
+                .video_memory()
+                .is_some_and(|[budget, used, ..]| used + cap <= budget / 100 * 98);
+            let (buf, data) = match bar_ok.then(|| h.mapped_card_buffer(cap, true)).flatten() {
+                Some(made) => made,
+                None => h.shared_buffer(cap)?,
+            };
             crate::host::name(&buf, || format!("title view {cap:#x}"));
             (buf, data, false)
         }

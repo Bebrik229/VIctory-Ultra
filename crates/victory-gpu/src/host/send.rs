@@ -198,7 +198,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |a: usize, b: usize| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    let mut chunk_words: Vec<usize> = Vec::new();
+    let mut chunk_words: Vec<usize> = Vec::with_capacity(dirty.len() * 2);
+    let mut total_runs = 0usize;
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
         let mut words = 0usize;
@@ -223,6 +224,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         if chunk_len > 0 {
             chunk_words.push(in_chunk);
         }
+        total_runs += runs.len();
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -230,8 +232,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_runs);
+    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::with_capacity(chunk_words.len());
     let mut chunk_idx = 0usize;
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
