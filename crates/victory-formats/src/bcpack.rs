@@ -129,8 +129,10 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 16 + 16 i16;
+    /// in every entry but the first the first i16 repeats the two widths, and
+    /// is pixel 0's index all the same, as Microsoft's decoder reads it).
+    /// Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
@@ -222,10 +224,16 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // All 32 slots in order, as Microsoft's decoder reads them: in
+                // every entry but the first the word after the widths (the
+                // widths again) is pixel 0's index, so the stored indices land
+                // one pixel later, and the last one spills into set 1, which
+                // no entry uses (0 bits). Read the other way (that word
+                // skipped), 2,101,646 of the 2,866,176 blocks of 381 of the
+                // title's BC7 streams came out unlike that decoder's, and none
+                // this way (BC1-BC6 were alike either way). After
+                // trustno1-coder/VIctory-NVIDIA f9de61c5 (GPL-3.0, as this).
+                for v in ix.ix.as_flattened_mut() {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -1594,15 +1602,23 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// The BC7 dictionary as Microsoft's decoder reads it: all 32 slots in
+    /// order, so in every entry but the first pixel 0 holds the word that
+    /// repeats the two index widths, and set 1 never has index bits.
+    /// (Checked against that decoder on 381 of the title's streams: every
+    /// block alike this way, 73 % unlike with that word skipped.)
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+        // Entry 0 has no repeated widths: its indices start at once.
+        let (ep0, ix0) = &t.bc7[0];
+        assert_eq!(ep0.ctrl, 0);
+        assert_eq!(ix0.bits, [4, 0]);
+        assert_eq!(ix0.ix[0], [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ix0.ix[1], [0; 16]);
+        for (k, (_, ix)) in t.bc7.iter().enumerate().skip(1) {
+            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+            assert!(ix.bits[1] == 0 && ix.ix[0][0] == widths, "entry {k}: {:?}", ix.ix);
         }
     }
 }

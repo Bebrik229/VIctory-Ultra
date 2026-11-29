@@ -19,7 +19,7 @@
 - **`trustno1-coder/VIctory-NVIDIA`** — NVIDIA descriptor/performance speedups.
   - The F1 settings menu and its dot font (`host/menu.rs`, `host/font.rs`), and the input held back from the title while it is open (PR #32, `wike1701`)
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)** (`beloooo`) — Indirect-light ambient stand-in discovery (`VICTORY_AMBIENT`), pipeline worker threading, and `romainhedouin`'s contributions.
-- **Leonida (`mandy-main`, GPL-3.0-or-later)** — Release-ready in-run alternating-phase A/B telemetry (`VICTORY_AB`, `ab.rs`, `host/clock.rs`).
+- **Leonida (`mandy-main`, GPL-3.0-or-later)** — Release-ready in-run alternating-phase A/B telemetry (`VICTORY_AB`, `ab.rs`, `host/clock.rs`), and BC7 32-slot dictionary index fix (`bcpack.rs`, after `trustno1-coder/VIctory-NVIDIA` `f9de61c5`, GPL-3.0).
 - **`triippywhale`** — `fix/amd-view-heap-clamp` view heap clamping work.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[DexNom/VIctory](https://github.com/DexNom/VIctory)**, **[myokex/victory-amd](https://github.com/myokex/victory-amd)**, **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**, `Geckomacabre`, `cxy0072019-sketch`, `Spexivus`, `joroyt`, `tightfall`, `Joshua Odom` — Additional D3D12, texture readback, sparse texture, cube gradient, and guard improvements noted in upstream documentation.
 
