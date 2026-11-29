@@ -163,7 +163,6 @@ pub(crate) fn on() -> bool {
 /// lose the device with it in 357 frames, so the default follows this tree and
 /// the switch is the way out if a device loss ever names such a texture.
 fn small_placement() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
     }

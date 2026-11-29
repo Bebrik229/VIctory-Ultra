@@ -3277,7 +3277,6 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 /// the card and is not compared, fetched and merged into title memory
 /// (`VICTORY_WC_NO_BACK=0` turns it off; on by default).
 fn wc_no_back() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_WC_NO_BACK") {
         return on;
     }

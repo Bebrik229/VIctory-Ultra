@@ -98,7 +98,7 @@ mod shadow;
 mod tiles;
 pub mod signature;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod ab;
 #[cfg(windows)]
 mod tdr;
@@ -132,7 +132,7 @@ pub use host::on_failure;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }

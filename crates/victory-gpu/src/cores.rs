@@ -108,7 +108,6 @@ fn l3_of_sets() -> Vec<(u32, u32, u64)> {
 /// frame) is the kind the larger cache serves. Nothing changes on a processor
 /// whose caches are all alike, or with two kinds of cores.
 fn cache_cores() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_CACHE_CORES") {
         return on;
     }
@@ -151,7 +150,6 @@ fn fast_by_cache(sets: &[(u32, u8, u8)], l3: &[(u32, u32, u64)]) -> Vec<u32> {
 fn split() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let level = *LEVEL.get_or_init(|| std::env::var("VICTORY_SPLIT_CCDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SPLIT_CCDS") {
         return if on { if level == 0 { 2 } else { level } } else { 0 };
     }
@@ -418,7 +416,6 @@ fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
 /// exist so 7 console cores map to 7 physical cores + 1 dedicated submit core):
 /// nothing else of it runs on the core's two threads.
 fn lane_core() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         return on;
     }

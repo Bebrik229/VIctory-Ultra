@@ -659,7 +659,6 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// a time (`VICTORY_SYNC_IN_PLACE=0` turns it off; on by default).
 #[cfg(windows)]
 fn sync_in_place() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SYNC_IN_PLACE") {
         return on;
     }
@@ -709,7 +708,6 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// default: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`]).
 #[cfg(windows)]
 fn sync_jobs() -> (usize, usize) {
-    #[cfg(feature = "diagnostics")]
     if let Some(fine) = crate::ab::pick("VICTORY_SYNC_FINE") {
         return if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) };
     }

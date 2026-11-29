@@ -471,7 +471,6 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
 /// the lane works 42.9 -> 40.4 ms and the frame is 1.3-2.9 ms faster in the
 /// same run (A/B p7-1, p7-2), 46.1 -> 45.1-45.2 ms across runs.
 pub(crate) fn port_journal() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PORT_JOURNAL") {
         return on;
     }
@@ -747,7 +746,6 @@ thread_local! {
 /// before the caller copies it, so a write after the walk is in the copy or
 /// seen by the next asking; a page not found is not reset.
 fn no_reset() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_ASK_NORESET") {
         return on;
     }
@@ -776,7 +774,6 @@ fn reset_found(found: &[usize]) {
 /// (`VICTORY_ASK_SPREAD=1`; off by default): the same askings of the same
 /// ranges, all held by the asking thread meanwhile.
 fn spread() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_ASK_SPREAD") {
         return on;
     }
@@ -1987,7 +1984,6 @@ pub(crate) fn light() -> bool {
 ///   title writes again soon after each time it was taken rests longer.
 ///   Measured worse (run guard-6: 45.6 -> 47.8 ms a frame): off.
 pub(crate) fn port_guard() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PORT_GUARD") {
         return on;
     }
@@ -2013,7 +2009,6 @@ pub(crate) fn port_guard_plan() -> bool {
     if !port_guard() {
         return false;
     }
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PORT_GUARD_PLAN") {
         return on;
     }
@@ -2958,7 +2953,6 @@ fn hot_rest() -> std::time::Duration {
     if HOT_IN_TEST.get() != 0 {
         return std::time::Duration::from_millis(HOT_IN_TEST.get());
     }
-    #[cfg(feature = "diagnostics")]
     if crate::ab::pick("VICTORY_GUARD_HOT") == Some(false) {
         return std::time::Duration::ZERO;
     }

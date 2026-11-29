@@ -99,7 +99,6 @@ fn placed_order() -> bool {
     if crate::port_rt::on() {
         return true;
     }
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
         return on;
     }

@@ -32,10 +32,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Whether the port is on. A/B-able as `VICTORY_AB=<s>,VICTORY_PORT_RT` in
-/// diagnostics builds; on in tests for the threads that ask for it.
+/// Whether the port is on. A/B-able as `VICTORY_AB=<s>,VICTORY_PORT_RT`;
+/// on in tests for the threads that ask for it.
 pub(crate) fn on() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PORT_RT") {
         return on;
     }
