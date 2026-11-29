@@ -341,7 +341,42 @@ fn block_class(size: usize) -> usize {
     }
 }
 
+fn alloc_count() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        match ON.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
+                }
+                const NAME: &[u16] = &[
+                    b'V' as u16, b'I' as u16, b'C' as u16, b'T' as u16, b'O' as u16, b'R' as u16, b'Y' as u16,
+                    b'_' as u16, b'A' as u16, b'L' as u16, b'L' as u16, b'O' as u16, b'C' as u16, b'_' as u16,
+                    b'C' as u16, b'O' as u16, b'U' as u16, b'N' as u16, b'T' as u16, 0,
+                ];
+                let mut buf = [0u16; 4];
+                // SAFETY: null-terminated name and stack buffer.
+                let len = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+                let on = len == 1 && buf[0] == b'1' as u16;
+                ON.store(if on { 2 } else { 1 }, Relaxed);
+                on
+            }
+        }
+    }
+}
+
 fn own(size: usize, made: bool) {
+    if !alloc_count() {
+        return;
+    }
     let class = block_class(size);
     let own = &OWN[bank()].0;
     if made {

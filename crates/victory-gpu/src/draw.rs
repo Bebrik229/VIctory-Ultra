@@ -645,9 +645,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -1667,9 +1667,110 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 }
 
 impl State {
-    pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
-        self.pipeline = pipeline as usize;
+    pub(crate) fn reset(&mut self, next_pipeline: This) {
+        let State {
+            pipeline,
+            heaps,
+            graphics,
+            compute,
+            vertex,
+            index,
+            targets,
+            depth,
+            depth_state,
+            topology,
+            topology_set,
+            target_handles,
+            depth_handle,
+            targets_set,
+            host_targets,
+            viewports,
+            scissors,
+            blend,
+            stencil,
+            depth_bounds,
+            window,
+            batch,
+            #[cfg(feature = "diagnostics")]
+            user,
+            ambient_tables,
+            host_pipeline,
+            host_roots,
+            given,
+            host_heaps,
+            host_heaps_set,
+            view_bank,
+            fresh_tables,
+            dynamic,
+            root_srv_slots,
+            root_uav_slots,
+            tables_gone,
+            recording,
+            entry_memo,
+            view_memo,
+            copy_batch,
+            last_bind,
+        } = self;
+        for (heap, id, first, n) in dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, id, first, n);
+        }
+        *pipeline = next_pipeline as usize;
+        *heaps = [0; 2];
+        graphics.clear();
+        compute.clear();
+        *vertex = Default::default();
+        *index = Default::default();
+        targets.clear();
+        *depth = 0;
+        *depth_state = 0;
+        *topology = 0;
+        *topology_set = false;
+        target_handles.clear();
+        *depth_handle = 0;
+        *targets_set = false;
+        *host_targets = None;
+        viewports.clear();
+        scissors.clear();
+        *blend = None;
+        *stencil = None;
+        *depth_bounds = None;
+        *window = None;
+        *batch = None;
+        #[cfg(feature = "diagnostics")]
+        user.clear();
+        ambient_tables.clear();
+        *host_pipeline = 0;
+        *host_roots = [0; 2];
+        given[0].clear();
+        given[1].clear();
+        *host_heaps = [0; 2];
+        *host_heaps_set = false;
+        *view_bank = None;
+        fresh_tables.clear();
+        if fresh_tables.capacity() > 1 << 14 {
+            fresh_tables.shrink_to(1 << 12);
+        }
+        root_srv_slots.clear();
+        if root_srv_slots.capacity() > 1 << 12 {
+            root_srv_slots.shrink_to(1 << 10);
+        }
+        root_uav_slots.clear();
+        if root_uav_slots.capacity() > 1 << 12 {
+            root_uav_slots.shrink_to(1 << 10);
+        }
+        *tables_gone = false;
+        *recording = 0;
+        entry_memo.clear();
+        if entry_memo.capacity() > 1 << 15 {
+            entry_memo.shrink_to(1 << 13);
+        }
+        view_memo.clear();
+        if view_memo.capacity() > 1 << 13 {
+            view_memo.shrink_to(1 << 11);
+        }
+        copy_batch.keep.clear();
+        copy_batch.now = false;
+        *last_bind = None;
     }
 
     /// The title's topology; console-only ones become host lists (see

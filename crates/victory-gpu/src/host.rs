@@ -9200,8 +9200,16 @@ impl HostList {
         }
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a pipeline the list binds (opt-in or DRED only so normal
+    /// gameplay avoids per-list `String` + `BTreeSet` churn).
     pub(crate) fn used_pipeline(&self, name: &str) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let track = *ON.get_or_init(|| {
+            dred_on() || dred_light() || std::env::var_os("VICTORY_SLOW_PIPELINES").is_some_and(|v| v == "1")
+        });
+        if !track {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -10010,23 +10018,59 @@ pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::Build
 pub(crate) struct AddressHash(u64);
 
 impl std::hash::Hasher for AddressHash {
+    #[inline(always)]
     fn finish(&self) -> u64 {
-        self.0
+        let h = self.0;
+        h ^ (h >> 32)
     }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_usize(usize::from(b));
+    #[inline(always)]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, rest) = bytes.split_at(8);
+            self.write_u64(u64::from_ne_bytes(head.try_into().unwrap()));
+            bytes = rest;
+        }
+        if bytes.len() >= 4 {
+            let (head, rest) = bytes.split_at(4);
+            self.write_u32(u32::from_ne_bytes(head.try_into().unwrap()));
+            bytes = rest;
+        }
+        if bytes.len() >= 2 {
+            let (head, rest) = bytes.split_at(2);
+            self.write_u16(u16::from_ne_bytes(head.try_into().unwrap()));
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            self.write_u8(b);
         }
     }
+    #[inline(always)]
     fn write_usize(&mut self, n: usize) {
-        let h = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.0 = h ^ (h >> 32);
+        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
+    #[inline(always)]
     fn write_u64(&mut self, n: u64) {
         self.write_usize(n as usize);
     }
+    #[inline(always)]
     fn write_u32(&mut self, n: u32) {
         self.write_usize(n as usize);
+    }
+    #[inline(always)]
+    fn write_u16(&mut self, n: u16) {
+        self.write_usize(n as usize);
+    }
+    #[inline(always)]
+    fn write_u8(&mut self, n: u8) {
+        self.write_usize(n as usize);
+    }
+    #[inline(always)]
+    fn write_isize(&mut self, n: isize) {
+        self.write_usize(n as usize);
+    }
+    #[inline(always)]
+    fn write_i32(&mut self, n: i32) {
+        self.write_usize(n as u32 as usize);
     }
 }
 
