@@ -354,17 +354,28 @@ pub fn builder_bounds() -> bool {
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(v) = TEST_SHADER_OPT.get() {
+        return v & bitcode::opt::ALL;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
         let passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
-        // (portB) `VICTORY_HOIST_LOADS=1`: reads reused across blocks and
-        // loop-invariant work before the loop, in modules that write no memory.
-        if std::env::var_os("VICTORY_HOIST_LOADS").is_some_and(|v| v == "1") {
-            passes | bitcode::opt::HOIST
-        } else {
-            passes
-        }
+        passes & bitcode::opt::ALL
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    let was = TEST_SHADER_OPT.replace(Some(passes));
+    let out = f();
+    TEST_SHADER_OPT.set(was);
+    out
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -934,6 +945,21 @@ fn emit_forms(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if !too_wide(*wave));
+        if crate::fold::enabled() && fold_named(c) {
+            match folded(c, native, why) {
+                Ok(shader) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY folded: wave Some(32)");
+                    }
+                    return Ok((shader, Some(32)));
+                }
+                Err(e) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY folded: {e}");
+                    }
+                }
+            }
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -1468,8 +1494,159 @@ pub(crate) fn tiled_lighting_uint_srvs(digest: [u8; 16]) -> &'static [(u8, u32, 
     }
 }
 
-/// The translated program, and the wave size it requires of the host.
+fn shares_lanes(i: &ir::Inst) -> bool {
+    let n = i.name();
+    n == "s_barrier"
+        || matches!(i.fields, crate::gfx10::Fields::Ds { .. }) && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+}
+
+pub(crate) fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+    if !p.blocks.iter().flat_map(|b| &b.insts).any(shares_lanes) {
+        return std::collections::HashSet::new();
+    }
+    (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
+}
+
+fn widens_exec(native: &NativeProgram) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let code = native.patched_code();
+    let Ok(list) = crate::gfx10::decode(&code) else { return false };
+    list.iter().any(|i| {
+        let Some(name) = i.name() else { return false };
+        let Fields::Sop { dst, src, .. } = i.fields(true) else { return false };
+        src.iter().any(|s| matches!(s, Operand::Const(193)))
+            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
+    })
+}
+
+fn fold_named(c: &Container) -> bool {
+    type Texts = std::sync::OnceLock<Option<Vec<String>>>;
+    static ONLY: Texts = std::sync::OnceLock::new();
+    static SKIP: Texts = std::sync::OnceLock::new();
+    let texts = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect::<Vec<_>>())
+    };
+    let holds = |list: &Vec<String>| {
+        list.iter().any(|t| {
+            let t = t.as_bytes();
+            c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
+        })
+    };
+    let only = ONLY.get_or_init(|| texts("VICTORY_WAVE_FOLDED_ONLY"));
+    let skip = SKIP.get_or_init(|| texts("VICTORY_WAVE_FOLDED_SKIP"));
+    only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
+}
+
+fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader, ShaderError> {
+    let (f, info) = crate::fold::fold(native).map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    if why {
+        eprintln!(
+            "WAVE64-FOLD {} console VGPRs, {} host threads per group, {} bytes of code",
+            info.console_vgprs,
+            info.host_threads,
+            f.code.len()
+        );
+    }
+    let p = crate::spill::build(&f)?;
+    let exec_branches: std::collections::HashSet<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            matches!(b.exit, ir::Exit::Branch { .. })
+                && b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let wide_exec = |what: &str| {
+        if why {
+            eprintln!("WAVE64-FOLD {what}: {} EXEC branches taken wave-wide", exec_branches.len());
+        }
+        match structure::structure_wide(&p, &exec_branches) {
+            Ok(st) => {
+                let more = wave_wide_branches(&p, &st);
+                if more.is_subset(&exec_branches) {
+                    Ok(st)
+                } else {
+                    let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                    structure::structure_wide(&p, &all)
+                }
+            }
+            e => e,
+        }
+    };
+    let st = if widens_exec(native) {
+        wide_exec("EXEC set to every lane again")
+    } else {
+        match structure::structure(&p) {
+            Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec("lane conditions too large"),
+            Ok(st) => {
+                let wide = wave_wide_branches(&p, &st);
+                if wide.is_empty() {
+                    Ok(st)
+                } else {
+                    structure::structure_wide(&p, &wide)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &f)?;
+    let st = st?;
+    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+}
+
+fn loops_wave(native: &NativeProgram) -> bool {
+    if native.stage != HwStage::Cs {
+        return false;
+    }
+    match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("2") => true,
+        _ => native.wave64 && lower::host_max_wave() == 32,
+    }
+}
+
 fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let first = emit_program_plain(c, native, p, st, io, res);
+    let Ok((_, Some(wave))) = &first else {
+        return first;
+    };
+    if !loops_wave(native) || !st.host_wide.is_empty() {
+        return first;
+    }
+    let loops = lower::loop_branches(p, st);
+    if loops.is_empty() {
+        return first;
+    }
+    let needs = lower::take_needs();
+    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        emit_program_plain(c, native, p, &st, io, &res)
+    });
+    match again {
+        Ok((shader, Some(w))) if w <= *wave => {
+            lower::take_needs();
+            Ok((shader, Some(w)))
+        }
+        _ => {
+            lower::set_needs(needs);
+            first
+        }
+    }
+}
+
+fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1862,13 +2039,13 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(usual, all & !64, "the passes of the builds before the wide loads");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST);
-        assert_eq!(parse_shader_opt(Some("255")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127 & all);
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

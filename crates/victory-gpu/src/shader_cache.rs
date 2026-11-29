@@ -24,6 +24,7 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -88,6 +89,12 @@ fn build() -> [u8; 32] {
             "VICTORY_EXPORT_CLAMP",
             "VICTORY_WAVE_PAIRS",
             "VICTORY_WAVE_PAIRS_ONLY",
+            "VICTORY_WAVE_FOLDED",
+            "VICTORY_WAVE_FOLDED_ONLY",
+            "VICTORY_WAVE_FOLDED_SKIP",
+            "VICTORY_LOOPS_WAVE",
+            "VICTORY_LDS_BOUNDS",
+            "VICTORY_LDS_FIRST_INIT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -199,6 +206,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        crate::pipeline::samplers::know(&shader.static_samplers);
         Ok(encode(&shader))
     }
 }

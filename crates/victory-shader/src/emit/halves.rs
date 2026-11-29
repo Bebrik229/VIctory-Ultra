@@ -82,7 +82,7 @@ impl<'a> Lower<'a> {
             .strip_prefix("buffer_load_format_")
             .or(name.strip_prefix("tbuffer_load_format_"))
         {
-            Some("x") => 1,
+            Some("x") => 1u16,
             Some("xy") => 2,
             Some("xyz") => 3,
             Some("xyzw") => 4,

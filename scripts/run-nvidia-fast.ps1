@@ -13,7 +13,7 @@ param(
     [string]$Console = 'series-s',
     [ValidateSet('1280x720', '1664x936', '1920x1080', '2560x1440', '3840x2160')]
     [string]$Output = '1920x1080',
-    [double]$Scale = 0.5,
+    [double]$Scale = 1.0,
     [ValidateSet('off', 'quality', 'balanced', 'performance', 'ultra-performance')]
     [string]$Dlss = 'off',
     [string]$DlssDir = '',
@@ -187,11 +187,14 @@ $env:VICTORY_AMBIENT_AIR = if ($env:VICTORY_AMBIENT_AIR) { $env:VICTORY_AMBIENT_
 $env:VICTORY_AMBIENT_REFLECT = if ($env:VICTORY_AMBIENT_REFLECT) { $env:VICTORY_AMBIENT_REFLECT } else { '1.0' }
 $env:VICTORY_AMBIENT_MOST = '2'
 $env:VICTORY_AMBIENT_MARCH = if ($env:VICTORY_AMBIENT_MARCH) { $env:VICTORY_AMBIENT_MARCH } else { '1' }
-if ($Hair) {
-    $env:VICTORY_HAIR = '1'
-}
+$env:VICTORY_HAIR = if ($env:VICTORY_HAIR) { $env:VICTORY_HAIR } else { '1' }
+$env:VICTORY_WATER_LIGHT = if ($env:VICTORY_WATER_LIGHT) { $env:VICTORY_WATER_LIGHT } else { '1' }
+$env:VICTORY_WET_WEATHERING = if ($env:VICTORY_WET_WEATHERING) { $env:VICTORY_WET_WEATHERING } else { '1' }
+$env:VICTORY_SKIN_WEATHERING = if ($env:VICTORY_SKIN_WEATHERING) { $env:VICTORY_SKIN_WEATHERING } else { '1' }
+$env:VICTORY_DOF = if ($env:VICTORY_DOF) { $env:VICTORY_DOF } else { '1' }
+$env:VICTORY_ACTIVATE_RAYS = if ($env:VICTORY_ACTIVATE_RAYS) { $env:VICTORY_ACTIVATE_RAYS } else { '1' }
 
-$env:VICTORY_SKIP_PIPELINES = ($hashes -join ',')
+$env:VICTORY_SKIP_PIPELINES = if ($env:VICTORY_SKIP_PIPELINES) { $env:VICTORY_SKIP_PIPELINES } else { 'none' }
 $env:VICTORY_PIPELINE_WAIT_MS = '25'
 $env:VICTORY_PIPELINE_WORKERS = '4'
 $env:VICTORY_PLACED_ORDER = '1'
@@ -204,11 +207,13 @@ $env:VICTORY_COPY_AHEAD = if ($env:VICTORY_COPY_AHEAD) { $env:VICTORY_COPY_AHEAD
 $env:VICTORY_PRELUDE_POOL = if ($env:VICTORY_PRELUDE_POOL) { $env:VICTORY_PRELUDE_POOL } else { '1' }
 $env:VICTORY_SECTION_MB = if ($env:VICTORY_SECTION_MB) { $env:VICTORY_SECTION_MB } else { '2' }
 $env:VICTORY_THIN_THREADS = if ($env:VICTORY_THIN_THREADS) { $env:VICTORY_THIN_THREADS } else { '8' }
-$env:VICTORY_RT_SKIP_DEAD = if ($env:VICTORY_RT_SKIP_DEAD) { $env:VICTORY_RT_SKIP_DEAD } else { '1' }
+$env:VICTORY_RT_SKIP_DEAD = if ($env:VICTORY_RT_SKIP_DEAD) { $env:VICTORY_RT_SKIP_DEAD } else { '0' }
 $env:VICTORY_BVH_NO_HIT = if ($env:VICTORY_BVH_NO_HIT) { $env:VICTORY_BVH_NO_HIT } else { '1' }
 $env:VICTORY_PROBE_RAYS = if ($env:VICTORY_PROBE_RAYS) { $env:VICTORY_PROBE_RAYS } else { '1' }
-$env:VICTORY_SAMPLERS_MADE = if ($env:VICTORY_SAMPLERS_MADE) { $env:VICTORY_SAMPLERS_MADE } else { '1' }
-$env:VICTORY_MOTION_BLUR_OFF = if ($env:VICTORY_MOTION_BLUR_OFF) { $env:VICTORY_MOTION_BLUR_OFF } else { '1' }
+$env:VICTORY_SAMPLERS_MADE = if ($env:VICTORY_SAMPLERS_MADE) { $env:VICTORY_SAMPLERS_MADE } else { '0' }
+$env:VICTORY_LIBRARY_STATIC_SAMPLERS = if ($env:VICTORY_LIBRARY_STATIC_SAMPLERS) { $env:VICTORY_LIBRARY_STATIC_SAMPLERS } else { '1' }
+$env:VICTORY_D3D12_BACKGROUND_LOW = if ($env:VICTORY_D3D12_BACKGROUND_LOW) { $env:VICTORY_D3D12_BACKGROUND_LOW } else { '1' }
+$env:VICTORY_MOTION_BLUR_OFF = if ($env:VICTORY_MOTION_BLUR_OFF) { $env:VICTORY_MOTION_BLUR_OFF } else { '0' }
 $env:VICTORY_TABLE_MEMO = if ($env:VICTORY_TABLE_MEMO) { $env:VICTORY_TABLE_MEMO } else { '1' }
 $env:VICTORY_TABLE_MEMO_SLOTS = if ($env:VICTORY_TABLE_MEMO_SLOTS) { $env:VICTORY_TABLE_MEMO_SLOTS } else { '1' }
 $env:VICTORY_TABLE_NAMED_ONLY = if ($env:VICTORY_TABLE_NAMED_ONLY) { $env:VICTORY_TABLE_NAMED_ONLY } else { '1' }

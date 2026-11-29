@@ -6141,14 +6141,24 @@ struct NullTemplates {
     step: usize,
 }
 
+fn integer_srv_format(raw: u32) -> bool {
+    let f = DXGI_FORMAT(crate::resource::pc_format(raw) as i32);
+    crate::pipeline::host::integer_format(f)
+        || matches!(
+            f,
+            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+        )
+}
+
 fn null_templates(host: &crate::host::Host) -> Option<&'static NullTemplates> {
     static TEMPLATES: std::sync::OnceLock<Option<NullTemplates>> = std::sync::OnceLock::new();
     TEMPLATES
         .get_or_init(|| {
             // Slots:
-            // 0: buffer SRV, 1: 2D tex SRV, 2..=10 (slots 2..=10): `null_like` dims 2..=10,
-            // 11: buffer UAV, 12..=16: tex UAV dims (Tex2D, Tex1D, Tex1DArray, Tex2DArray, Tex3D).
-            const COUNT: u32 = 17;
+            // 0: buffer SRV, 1: 2D tex SRV, 2..=10 (slots 2..=10): `null_like` float dims 2..=10,
+            // 11: buffer UAV, 12..=16: tex UAV dims (Tex2D, Tex1D, Tex1DArray, Tex2DArray, Tex3D),
+            // 17..=25: `null_like` integer (`R32G32B32A32_UINT`) dims 2..=10.
+            const COUNT: u32 = 26;
             // SAFETY: non-shader-visible CPU descriptor heap owned for the process lifetime.
             let heap: ID3D12DescriptorHeap = unsafe {
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -6204,6 +6214,12 @@ fn null_templates(host: &crate::host::Host) -> Option<&'static NullTemplates> {
                     d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
                     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                     host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), slot(dim as usize));
+                    d.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+                    host.device.CreateShaderResourceView(
+                        None::<&ID3D12Resource>,
+                        Some(&d),
+                        slot(17 + (dim - 2) as usize),
+                    );
                 }
                 let buf_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_UINT,
@@ -6398,7 +6414,13 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         return null_view(at);
     }
     let Some(host) = host() else { return };
-    if copy_null_template(host, words[1] as usize, at) {
+    let int_fmt = integer_srv_format(words[0]);
+    let template = if int_fmt {
+        17 + (words[1] - 2) as usize
+    } else {
+        words[1] as usize
+    };
+    if copy_null_template(host, template, at) {
         return;
     }
     // One mip, one slice or cube, plane 0: fields a null view still checks.
@@ -6411,7 +6433,11 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => w[5] = 1,
     }
     let mut desc = srv_desc(&w);
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = if int_fmt {
+        DXGI_FORMAT_R32G32B32A32_UINT
+    } else {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    };
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {

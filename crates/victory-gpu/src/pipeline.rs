@@ -123,10 +123,13 @@ fn idle_without_rays(container: &[u8]) -> bool {
 /// any value but an empty one, `0`, `off`, `false` or `no` (issue #59: only
 /// whether the variable was set was asked, so `VICTORY_HAIR=0` ran them).
 fn hair_asked(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.to_string_lossy();
-        !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
-    })
+    match value {
+        None => true,
+        Some(v) => {
+            let v = v.to_string_lossy();
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        }
+    }
 }
 
 /// Whether a container's program is one of those that animate and draw hair
@@ -783,7 +786,7 @@ pub(super) fn parse_skip_hashes(value: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in value.split([',', '\n', '\r']) {
         let token = raw.trim();
-        if token.is_empty() || token.starts_with('#') {
+        if token.is_empty() || token.starts_with('#') || token.eq_ignore_ascii_case("none") {
             continue;
         }
         if let Some(file) = token.strip_prefix('@') {
@@ -859,15 +862,15 @@ fn build_skip_hashes(
     dof: Option<&std::ffi::OsStr>,
 ) -> HashSet<String> {
     let mut value = user.to_owned();
-    if wet.is_none_or(|v| v != "1") {
+    if wet.is_some_and(|v| v == "0") {
         value.push(',');
         value.push_str(WET_WEATHERING);
     }
-    if skin.is_none_or(|v| v != "1") {
+    if skin.is_some_and(|v| v == "0") {
         value.push(',');
         value.push_str(SKIN_WEATHERING);
     }
-    if dof.is_none_or(|v| v != "1") {
+    if dof.is_some_and(|v| v == "0") {
         value.push(',');
         value.push_str(DEPTH_OF_FIELD);
     }
@@ -1273,6 +1276,8 @@ pub mod known;
 pub(crate) mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
 
 /// The shader translator's fingerprint (its sources, `build.rs`): the
 /// start-up warm-up runs again when it changes.

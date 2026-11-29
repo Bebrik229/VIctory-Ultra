@@ -59,6 +59,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    super::samplers::use_folder(dir.clone());
     let _ = DIR.set(dir);
 }
 
@@ -291,6 +292,9 @@ fn samplers_made_for(
     }
     if let Some(v) = library_static_env {
         return v != "1";
+    }
+    if std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0") {
+        return false;
     }
     is_nvidia
 }
@@ -583,6 +587,11 @@ fn agility_sdk() -> Option<u32> {
 /// the SDK version for an Agility runtime (`host-pipelines-sdk722.bin`).
 fn library_file(name: &str) -> String {
     library_file_for(name, agility_sdk())
+}
+
+/// Whether `dir` already holds the library file for the active D3D12 runtime.
+pub(super) fn has_file(dir: &std::path::Path) -> bool {
+    dir.join(library_file(LIBRARY_FILE)).is_file() || dir.join(library_file(NEXT_FILE)).is_file()
 }
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;

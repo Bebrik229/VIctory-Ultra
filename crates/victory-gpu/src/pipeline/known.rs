@@ -233,6 +233,7 @@ pub fn fingerprint() -> String {
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
 }
 
@@ -240,6 +241,24 @@ pub fn fingerprint() -> String {
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// Stores pipelines made by [`make`] in the host pipeline library in `dir`.
+pub fn use_library(dir: PathBuf) {
+    super::library::use_pipeline_cache(dir);
+    if let Some(host) = crate::host::host_made() {
+        super::samplers::prime(&host.device);
+    }
+}
+
+/// Saves the host pipeline library now if entries were added.
+pub fn keep_library() {
+    super::library::save(true);
+}
+
+/// Whether `dir` holds a saved host pipeline library for the active runtime.
+pub fn has_library(dir: &Path) -> bool {
+    super::library::has_file(dir)
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

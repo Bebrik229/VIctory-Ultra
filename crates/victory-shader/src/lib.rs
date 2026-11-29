@@ -10,6 +10,7 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod fold;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -22,7 +23,7 @@ pub mod structure;
 /// cached translation (`victory-gpu`'s `shader_cache`): bump it with any
 /// change that alters the translation of a shader (its DXIL or what the
 /// host binds for it) so stale cached entries rebuild automatically.
-pub const TRANSLATOR_VERSION: u32 = 19; // 19: Lower::scrub_nan (±Inf/NaN->0), RDNA2 -qNaN sqrt/rsq/log, code_table_start, s_bitreplicate/bfm_b64
+pub const TRANSLATOR_VERSION: u32 = 21; // 21: static SSA integer SRV lowering (uint_srv), folded wave64, DXIL opt
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

@@ -1277,12 +1277,14 @@ fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate
     let bytes = crate::dxbc::build(&[]);
     let c = super::Container::parse(&bytes).expect("container");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let fold_was = crate::fold::TEST_FOLDED.replace(Some(false));
     let pairs = super::paired(&c, &native, &p, &io, &res);
     let chosen = super::emit(&c, &native, &p, &st, &io, &res);
     // (as before: the paired form only where no other form takes the program)
     let off = super::TEST_PAIRS.replace(Some(false));
     let approximate = super::emit(&c, &native, &p, &st, &io, &res);
     super::TEST_PAIRS.set(off);
+    crate::fold::TEST_FOLDED.set(fold_was);
     lower::TEST_HOST_WAVE.set(was);
     let (pairs, wave) = pairs.expect("the paired form");
     assert_eq!(wave, Some(32));

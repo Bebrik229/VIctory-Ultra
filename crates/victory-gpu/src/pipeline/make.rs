@@ -216,7 +216,7 @@ fn left_out(
     dead_rt: DeadRtPolicy,
 ) -> Option<&'static str> {
     static WATER_ASKED: OnceLock<bool> = OnceLock::new();
-    let asked = *WATER_ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"));
+    let asked = *WATER_ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_none_or(|v| v != "0"));
     if water_light_left_out(asked, victory_shader::emit::host_settings()[0], shaders.iter().map(|s| s.hash.as_str())) {
         return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
     }
@@ -234,13 +234,8 @@ fn left_out(
         return Some("shades ray-tracing hits without BVH, left out");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
-    let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
-            return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
-        }
-        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
-    });
+    let skip_activate =
+        *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }

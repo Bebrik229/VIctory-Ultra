@@ -142,8 +142,35 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// One-shot backbuffer PNG trigger (`VICTORY_SHOT_ON_FILE` + `VICTORY_SHOT_OUT`),
+/// checked outside the measurement window so screenshots never depend on GDI.
+static SHOT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn shot_paths() -> Option<&'static (PathBuf, PathBuf)> {
+    static PATHS: std::sync::OnceLock<Option<(PathBuf, PathBuf)>> = std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| {
+            let trigger = PathBuf::from(std::env::var_os("VICTORY_SHOT_ON_FILE")?);
+            let out = PathBuf::from(std::env::var_os("VICTORY_SHOT_OUT")?);
+            Some((trigger, out))
+        })
+        .as_ref()
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    if SHOT_FRAME.load(std::sync::atomic::Ordering::Relaxed) == n {
+        return true;
+    }
+    if let Some((trigger, _)) = shot_paths()
+        && n.is_multiple_of(4)
+        && SHOT_FRAME.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX
+        && trigger.exists()
+    {
+        let _ = std::fs::remove_file(trigger);
+        SHOT_FRAME.store(n, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -317,18 +344,19 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit RGBA/BGRA or 10-bit RGB10A2).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+    let mode = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => 0u8,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 1u8,
+        DXGI_FORMAT_R10G10B10A2_UNORM => 2u8,
         other => {
-            tracing::warn!(format = other.0, "frame not saved: not 8-bit color");
+            tracing::warn!(format = other.0, "frame not saved: unsupported backbuffer format");
             return;
         }
     };
@@ -341,7 +369,39 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if SHOT_FRAME.load(std::sync::atomic::Ordering::Relaxed) == frame
+            && let Some((_, out)) = shot_paths()
+        {
+            let (w, h) = ((f.Width / 2).max(1), (f.Height / 2).max(1));
+            let pitch = f.RowPitch as usize;
+            let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+            for y in 0..h as usize {
+                raw.push(0);
+                let row = &rows[(2 * y).min(f.Height as usize - 1) * pitch..];
+                for x in 0..w as usize {
+                    let px = &row[(2 * x).min(f.Width as usize - 1) * 4..][..4];
+                    match mode {
+                        0 => raw.extend_from_slice(&px[..3]),
+                        1 => raw.extend([px[2], px[1], px[0]]),
+                        _ => {
+                            let u = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                            let r = (((u & 0x3ff) * 255 + 511) / 1023) as u8;
+                            let g = ((((u >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
+                            let b = ((((u >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;
+                            raw.extend([r, g, b]);
+                        }
+                    }
+                }
+            }
+            let png = encode(w, h, &raw);
+            match std::fs::write(out, png) {
+                Ok(()) => tracing::info!(path = %out.display(), w, h, "shot saved from backbuffer"),
+                Err(e) => tracing::warn!(error = %e, path = %out.display(), "shot not saved"),
+            }
+        }
+        if mode != 2 {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, mode == 1, rows);
+        }
         buffer.Unmap(0, None);
     }
 }

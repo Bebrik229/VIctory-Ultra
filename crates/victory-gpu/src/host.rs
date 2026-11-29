@@ -1129,6 +1129,10 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+pub(crate) fn host_made() -> Option<&'static Host> {
+    HOST.get().and_then(|h| h.as_ref())
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| {
         // Before the title's streaming fills [4 GiB, 2^37) (g6-vt2).
@@ -1207,6 +1211,7 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        crate::pipeline::samplers::prime(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -11033,10 +11038,85 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
+
+struct PresentJob(IDXGISwapChain3, DXGI_PRESENT);
+// SAFETY: DXGI flip-model swap chain `Present` is serialized after `ExecuteCommandLists`
+// and before any subsequent `GetCurrentBackBufferIndex` / `ResizeBuffers` via `wait_idle`.
+unsafe impl Send for PresentJob {}
+
+struct PresentState {
+    pending: Option<PresentJob>,
+    busy: bool,
+}
+
+struct PresentWorker {
+    inner: std::sync::Arc<(Mutex<PresentState>, std::sync::Condvar, std::sync::Condvar)>,
+}
+
+impl PresentWorker {
+    fn new() -> Option<Self> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_ASYNC_PRESENT").is_none_or(|v| v != "0")) {
+            return None;
+        }
+        let inner = std::sync::Arc::new((
+            Mutex::new(PresentState { pending: None, busy: false }),
+            std::sync::Condvar::new(),
+            std::sync::Condvar::new(),
+        ));
+        let worker_inner = inner.clone();
+        std::thread::Builder::new()
+            .name("victory-present".into())
+            .spawn(move || {
+                let (lock, wake, done) = &*worker_inner;
+                loop {
+                    let PresentJob(swap_chain, flags) = {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(job) = state.pending.take() {
+                                break job;
+                            }
+                            state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    // SAFETY: serialized with queue submission and backbuffer indexing.
+                    unsafe {
+                        let _ = swap_chain.Present(0, flags);
+                    }
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.busy = false;
+                    done.notify_all();
+                }
+            })
+            .ok()?;
+        Some(Self { inner })
+    }
+
+    fn wait_idle(&self) {
+        let (lock, _, done) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.busy {
+            state = done.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn submit(&self, swap_chain: IDXGISwapChain3, flags: DXGI_PRESENT) {
+        let (lock, wake, done) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.busy {
+            state = done.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.busy = true;
+        state.pending = Some(PresentJob(swap_chain, flags));
+        wake.notify_one();
+    }
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    worker: Option<PresentWorker>,
+    allow_tearing: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -11462,6 +11542,9 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        if let Some(worker) = &p.worker {
+            worker.wait_idle();
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -11475,10 +11558,15 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            let resize_flags = if p.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, resize_flags)
             };
             match resized {
                 Ok(()) => {
@@ -11692,7 +11780,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            if let (false, Some(worker)) = (read_now, &p.worker) {
+                worker.submit(p.swap_chain.clone(), present_flags);
+            } else {
+                let _ = p.swap_chain.Present(0, present_flags);
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
@@ -11719,6 +11816,17 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let allow_tearing = std::env::var_os("VICTORY_TEARING").is_none_or(|v| v != "0")
+                && factory.cast::<IDXGIFactory5>().is_ok_and(|f5| {
+                    let mut supported: i32 = 0;
+                    f5.CheckFeatureSupport(
+                        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        std::ptr::from_mut(&mut supported).cast(),
+                        std::mem::size_of::<i32>() as u32,
+                    )
+                    .is_ok()
+                        && supported != 0
+                });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -11730,17 +11838,36 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            if allow_tearing {
+                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            let worker = PresentWorker::new();
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                allow_tearing,
+                async_present = worker.is_some(),
+                buffers = BUFFERS,
+                "presenting to a window"
+            );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                worker,
+                allow_tearing,
                 width,
                 height,
                 format,

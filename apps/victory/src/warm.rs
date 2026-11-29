@@ -40,13 +40,25 @@ pub fn run(
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    let fingerprint = known::fingerprint();
+    let shared = std::env::var_os("VICTORY_WARM_SHARED").is_none_or(|v| v != "0");
+    let fingerprint = if shared {
+        let mut h = blake3::Hasher::new();
+        h.update(known::fingerprint().as_bytes());
+        h.update(b"shared-library");
+        h.finalize().to_hex()[..16].to_owned()
+    } else {
+        known::fingerprint()
+    };
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
     let skipped = known::skipped(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let done = recorded_keys(&listed, &fingerprint);
+    let done = if !shared || known::has_library(&dir) {
+        recorded_keys(&listed, &fingerprint)
+    } else {
+        HashSet::new()
+    };
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad = recorded_keys(&bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
@@ -76,6 +88,7 @@ pub fn run(
     let failure = Mutex::new(None);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+    let made_indices = Mutex::new(Vec::<usize>::new());
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
@@ -104,7 +117,11 @@ pub fn run(
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            if there && shared {
+                                lock(&made_indices).push(n);
+                            } else if there {
+                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            }
                         });
                         let (made, ended) = match result {
                             Ok(done) => done,
@@ -142,10 +159,79 @@ pub fn run(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
-    match failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        Some(error) => Err(error),
-        None => Ok(()),
+    if let Some(error) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(error);
     }
+    if shared {
+        let mut made = made_indices.into_inner().unwrap_or_else(|e| e.into_inner());
+        made.sort_unstable();
+        if !made.is_empty() {
+            fill_library(&dir, &keys, &fingerprint, &made, &done_out)?;
+        }
+    }
+    Ok(())
+}
+
+fn fill_library(
+    dir: &Path,
+    keys: &[String],
+    fingerprint: &str,
+    made: &[usize],
+    done_out: &Mutex<std::fs::File>,
+) -> Result<()> {
+    const THREADS: usize = 8;
+    const SAVE_EVERY: usize = 1000;
+    let began = Instant::now();
+    known::use_library(dir.to_path_buf());
+    let threads = std::env::var("VICTORY_WARM_LIBRARY_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(THREADS)
+        .clamp(1, 16);
+    let (count, stored) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let pending = Mutex::new(Vec::<usize>::new());
+    let flush = || {
+        let taken = std::mem::take(&mut *lock(&pending));
+        known::keep_library();
+        let mut out = lock(done_out);
+        for n in taken {
+            let _ = writeln!(out, "{fingerprint} {}", keys[n]);
+        }
+    };
+    println!("host pipeline library: storing {} pipelines on {threads} threads", made.len());
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
+            let (count, stored, pending, flush) = (&count, &stored, &pending, &flush);
+            s.spawn(move || {
+                let mut last = None;
+                known::make(dir, &these, |n, came| match came {
+                    None => last = Some(n),
+                    Some((_, there)) => {
+                        if there && last == Some(n) {
+                            stored.fetch_add(1, Ordering::Relaxed);
+                            lock(pending).push(n);
+                        }
+                        let c = count.fetch_add(1, Ordering::Relaxed) + 1;
+                        if c.is_multiple_of(500) {
+                            println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
+                        }
+                        if c.is_multiple_of(SAVE_EVERY) {
+                            flush();
+                        }
+                    }
+                });
+            });
+        }
+    });
+    flush();
+    println!(
+        "host pipeline library: {} of {} stored and marked, {:.0} s",
+        stored.load(Ordering::Relaxed),
+        made.len(),
+        began.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 /// Collects keys recorded with the current translator settings and driver.
