@@ -488,9 +488,19 @@ fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
-        Ok("2") => 2,
-        _ => 1,
+        Ok("1") => 1,
+        _ => 2,
     })
+}
+
+/// Whether single-record indirect mesh draws execute directly from the host
+/// copy's buffer via `ExecuteIndirect` (`VICTORY_MESH_DIRECT=0`: off, clamped
+/// via `indirect` as before). Requires [`crate::host::narrow::kept`] so held
+/// UAV waits include `D3D12_BARRIER_SYNC_EXECUTE_INDIRECT` / `INDIRECT_ARGUMENT`.
+fn mesh_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::host::narrow::kept()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_DIRECT").is_none_or(|v| v != "0"))
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
@@ -2311,6 +2321,11 @@ impl State {
     }
 
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if compute {
+            list.list.before_dispatch();
+        } else {
+            list.list.before_draw(false);
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -5758,6 +5773,47 @@ impl State {
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
+        }
+        if kind == MESH && max == 1 && count.is_none() && mesh_direct() {
+            let offset = args.offset(arguments);
+            if offset.is_multiple_of(4) {
+                list.list.before_draw(true);
+                args.refresh(list, arguments, len);
+                self.march(list, p);
+                if !self.prepare_for(list, false, true) {
+                    why("prepare failed");
+                    return false;
+                }
+                list.list.before_draw(true);
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| {
+                    self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), false)
+                });
+                #[cfg(feature = "diagnostics")]
+                list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+                self.mesh_scissor(list, true);
+                // SAFETY: open list with graphics root signature, mesh PSO, and
+                // narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
+                unsafe {
+                    list.list.ExecuteIndirect(
+                        &signature,
+                        1,
+                        &args.buffer,
+                        offset,
+                        None::<&ID3D12Resource>,
+                        0,
+                    );
+                }
+                self.mesh_scissor(list, false);
+                self.drew(list, Some(p));
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        if kind == DISPATCH {
+            list.list.before_dispatch();
+        } else {
+            list.list.before_draw(false);
         }
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before

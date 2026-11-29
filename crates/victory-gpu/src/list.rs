@@ -963,6 +963,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         let host = host.as_slice();
         if !host.is_empty() {
+            if host.iter().any(|h| h.kind == 2 && h.first.is_null()) {
+                list.list.full_wait(false);
+            }
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -1797,6 +1800,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             } else {
                 list.clear_uav_dirty();
             }
+            list.list.full_wait(false);
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -2727,8 +2731,27 @@ pub(super) fn barrier_groups_known(this: This, count: u32, needs_uav: bool) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        if crate::host::narrow::on() {
+            if !native_elide() {
+                list.clear_uav_dirty();
+                list.list.title_wait();
+                return;
+            }
+            if !needs_uav {
+                count_barrier_group_skipped(1);
+                count_barrier_elided(1);
+                return;
+            }
+            if !list.take_uav_dirty() {
+                count_barrier_elided(1);
+                return;
+            }
+            list.list.title_wait();
+            return;
+        }
         if !native_elide() {
             list.clear_uav_dirty();
+            list.list.full_wait(false);
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -2745,6 +2768,7 @@ pub(super) fn barrier_groups_known(this: This, count: u32, needs_uav: bool) {
             return;
         }
         count_barrier_emitted(1);
+        list.list.full_wait(false);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
@@ -2775,6 +2799,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         with_state(this, |_, state| state.synced());
         if !native_elide() {
             list.clear_uav_dirty();
+            if crate::host::narrow::on() {
+                list.list.title_wait();
+                return;
+            }
+            list.list.full_wait(false);
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -2799,7 +2828,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     count_barrier_elided(1);
                     return;
                 }
+                if crate::host::narrow::on() {
+                    list.list.title_wait();
+                    return;
+                }
                 count_barrier_emitted(1);
+                list.list.full_wait(false);
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 // SAFETY: an open list.

@@ -1,0 +1,479 @@
+//! Narrowed D3D12 Enhanced Global Barriers for the title's `barrier_groups`
+//! (`VICTORY_NARROW_WAITS`, on by default when `EnhancedBarriersSupported` is
+//! available; `VICTORY_NARROW_WAITS=0` restores legacy null UAV barriers).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+/// Compute shader stages after a barrier ([`Scope::after`]).
+pub(crate) const COMPUTE: u8 = 1;
+/// Vertex, mesh, amplification and pixel shader stages, plus IA vertex/index input.
+pub(crate) const GRAPHICS: u8 = 2;
+/// Indirect command argument fetch (`D3D12_BARRIER_SYNC_EXECUTE_INDIRECT`).
+pub(crate) const FETCH: u8 = 4;
+
+/// One barrier synthesized from the title's held waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Scope {
+    /// Whether graphics shader stages before the barrier must also be waited for
+    /// (compute shaders are always waited for).
+    pub(crate) drawn: bool,
+    /// Stages waiting after the barrier ([`COMPUTE`], [`GRAPHICS`], [`FETCH`]).
+    pub(crate) after: u8,
+}
+
+/// Upcoming command kind on a [`crate::host::HostList`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Use {
+    /// Title compute dispatch (`wide`: keep all shader stages after the wait).
+    Dispatch { wide: bool },
+    /// Title draw (`fetch`: indirect mesh draw reading title-written arguments directly).
+    Draw { fetch: bool },
+    /// Any other command recorded onto the list.
+    Other,
+}
+
+const PENDING: u8 = 1;
+const PENDING_DRAWN: u8 = 1 << 1;
+const DRAWN: u8 = 1 << 2;
+const OWED_GRAPHICS: u8 = 1 << 3;
+const OWED_GRAPHICS_DRAWN: u8 = 1 << 4;
+const OWED_FETCH: u8 = 1 << 5;
+const OWED_FETCH_DRAWN: u8 = 1 << 6;
+
+/// Per-list barrier narrowing state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct State(pub(crate) u8);
+
+impl State {
+    /// Initial state at list creation and after reset: earlier lists on the
+    /// queue may have drawn and left graphics stages or indirect fetch owed.
+    pub(crate) const START: Self =
+        Self(DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN | OWED_FETCH | OWED_FETCH_DRAWN);
+
+    fn has(self, bits: u8) -> bool {
+        self.0 & bits != 0
+    }
+
+    pub(crate) fn pending(self) -> bool {
+        self.has(PENDING)
+    }
+
+    /// Holds a title wait; returns `(next_state, joined_existing_pending)`.
+    pub(crate) fn wait(self) -> (Self, bool) {
+        let drawn = if self.has(DRAWN) { PENDING_DRAWN } else { 0 };
+        (Self(self.0 | PENDING | drawn), self.has(PENDING))
+    }
+
+    /// Computes the barrier (if any) required immediately before recording `what`.
+    pub(crate) fn before(self, what: Use) -> (Self, Option<Scope>) {
+        let s = self.0;
+        let pending = self.has(PENDING);
+        match what {
+            Use::Other | Use::Dispatch { wide: true } if pending => {
+                let drawn = self.has(PENDING_DRAWN | DRAWN) || self.has(OWED_GRAPHICS_DRAWN);
+                let mut n = s & !(PENDING | PENDING_DRAWN | DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+                n |= OWED_FETCH | if drawn { OWED_FETCH_DRAWN } else { 0 };
+                (Self(n), Some(Scope { drawn, after: COMPUTE | GRAPHICS }))
+            }
+            Use::Dispatch { wide: false } if pending => {
+                let drawn = self.has(PENDING_DRAWN | DRAWN);
+                let mut n = s & !(PENDING | PENDING_DRAWN | DRAWN);
+                n |= OWED_GRAPHICS | OWED_FETCH;
+                if drawn {
+                    n |= OWED_GRAPHICS_DRAWN | OWED_FETCH_DRAWN;
+                }
+                (Self(n), Some(Scope { drawn, after: COMPUTE }))
+            }
+            Use::Other | Use::Dispatch { .. } => (self, None),
+            Use::Draw { fetch } => {
+                let fetch_due = fetch && self.has(PENDING | OWED_FETCH);
+                let owed = self.has(OWED_GRAPHICS);
+                if !pending && !owed && !fetch_due {
+                    return (Self(s | DRAWN), None);
+                }
+                let mut drawn = owed && self.has(OWED_GRAPHICS_DRAWN);
+                let mut after = 0;
+                if pending {
+                    drawn |= self.has(PENDING_DRAWN | DRAWN);
+                    after |= COMPUTE | GRAPHICS;
+                }
+                if owed {
+                    after |= GRAPHICS;
+                }
+                if fetch_due {
+                    drawn |= self.has(OWED_FETCH_DRAWN);
+                    after |= FETCH;
+                }
+                let mut n = s & !(PENDING | PENDING_DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+                if pending && !fetch_due {
+                    n |= OWED_FETCH | if drawn { OWED_FETCH_DRAWN } else { 0 };
+                }
+                if fetch_due {
+                    n &= !(OWED_FETCH | OWED_FETCH_DRAWN);
+                }
+                (Self(n | DRAWN), Some(Scope { drawn, after }))
+            }
+        }
+    }
+
+    /// Notes a legacy null-UAV barrier (`ResourceBarrier`) recorded directly.
+    /// Since a legacy UAV barrier orders shader stages (`COMPUTE | GRAPHICS`)
+    /// but not `EXECUTE_INDIRECT` unless `fetch` is true, `OWED_FETCH` is set
+    /// when `fetch` is false so a later direct mesh indirect draw still syncs.
+    pub(crate) fn full(self, fetch: bool) -> (Self, bool) {
+        let absorbed = self.has(PENDING);
+        let drawn = self.has(PENDING_DRAWN | DRAWN);
+        let mut n = self.0 & !(PENDING | PENDING_DRAWN | DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+        if fetch {
+            n &= !(OWED_FETCH | OWED_FETCH_DRAWN);
+        } else {
+            n |= OWED_FETCH;
+            if drawn {
+                n |= OWED_FETCH_DRAWN;
+            }
+        }
+        (Self(n), absorbed)
+    }
+}
+
+/// Builds the `D3D12_GLOBAL_BARRIER` for `scope`.
+pub(crate) fn global(scope: Scope) -> D3D12_GLOBAL_BARRIER {
+    let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    if scope.drawn {
+        sync_before |= D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+    }
+    let mut sync_after = D3D12_BARRIER_SYNC_NONE;
+    let mut access_after = D3D12_BARRIER_ACCESS_COMMON;
+    let shaders = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER;
+    if scope.after & COMPUTE != 0 {
+        sync_after |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        access_after |= shaders;
+    }
+    if scope.after & GRAPHICS != 0 {
+        sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT
+            | D3D12_BARRIER_SYNC_VERTEX_SHADING
+            | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+        access_after |=
+            shaders | D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_INDEX_BUFFER;
+    }
+    if scope.after & FETCH != 0 {
+        sync_after |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT;
+        access_after |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+    }
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: access_after,
+    }
+}
+
+/// Whether the host D3D12 device supports Enhanced Barriers.
+pub(crate) fn supported() -> Option<bool> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return Some(on);
+    }
+    let host = crate::host::host_made()?;
+    Some(*ON.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: valid feature query buffer.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        };
+        let on = known.is_ok() && o.EnhancedBarriersSupported.as_bool();
+        if !on {
+            tracing::warn!(
+                "the host has no enhanced barriers: the title's waits are recorded whole (VICTORY_NARROW_WAITS)"
+            );
+        }
+        on
+    }))
+}
+
+fn switch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_WAITS").is_none_or(|v| v != "0"))
+}
+
+/// Whether lists track narrowed barrier state.
+pub(crate) fn kept() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    if let Some(&kept) = KEPT.get() {
+        return kept;
+    }
+    if !(cfg!(test) || switch_on()) {
+        return *KEPT.get_or_init(|| false);
+    }
+    match supported() {
+        Some(on) => *KEPT.get_or_init(|| on),
+        None => false,
+    }
+}
+
+/// Whether the title's `barrier_groups` waits are narrowed (`VICTORY_NARROW_WAITS=0`: off).
+pub(crate) fn on() -> bool {
+    kept() && switch_on()
+}
+
+/// `VICTORY_NARROW_WAITS_WIDE_AFTER=1` (default off): keep all shader stages after dispatches.
+pub(crate) fn wide_after() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_WAITS_WIDE_AFTER").is_some_and(|v| v == "1"))
+}
+
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+#[derive(Clone, Copy)]
+pub(crate) enum Count {
+    Held,
+    Joined,
+    Absorbed,
+    AtDispatch,
+    AtDraw,
+    AtOther,
+    OwedOnly,
+    Legacy,
+}
+
+pub(crate) fn count(what: Count) {
+    COUNTS[what as usize].fetch_add(1, Relaxed);
+}
+
+static BY_SCOPE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+pub(crate) fn made(scope: Scope) {
+    BY_SCOPE[usize::from(scope.drawn) * 8 + usize::from(scope.after & 7)].fetch_add(1, Relaxed);
+}
+
+fn named(drawn: bool, after: u8) -> String {
+    let before = if drawn { "shaders" } else { "compute" };
+    let mut to = match after & (COMPUTE | GRAPHICS) {
+        COMPUTE => "compute",
+        GRAPHICS => "draws",
+        0 => "",
+        _ => "shaders",
+    }
+    .to_owned();
+    if after & FETCH != 0 {
+        to.push_str(if to.is_empty() { "fetch" } else { "+fetch" });
+    }
+    format!("{before}->{to}")
+}
+
+pub(crate) fn line(frames: f64) {
+    let counts = COUNTS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let scopes = BY_SCOPE.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    if counts[Count::Held as usize] == 0.0 && scopes.iter().all(|&n| n == 0.0) {
+        return;
+    }
+    let made: f64 = scopes.iter().sum();
+    let by: Vec<String> = scopes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &n)| n > 0.0)
+        .map(|(i, &n)| format!("{} {n:.0}", named(i >= 8, (i % 8) as u8)))
+        .collect();
+    tracing::info!(
+        "the title's waits narrowed per frame (VICTORY_NARROW_WAITS: now {}, wide after {}): {:.0} held, {:.0} joined to one \
+         held, {:.0} recorded whole by another wait; {made:.0} barriers made: {:.0} at its dispatches, {:.0} at draws, {:.0} at \
+         other uses, {:.0} for owed stages alone, {:.0} as null barriers; by scope (before->after): {}",
+        if on() { "on" } else { "off" },
+        if wide_after() { "on" } else { "off" },
+        counts[Count::Held as usize],
+        counts[Count::Joined as usize],
+        counts[Count::Absorbed as usize],
+        counts[Count::AtDispatch as usize],
+        counts[Count::AtDraw as usize],
+        counts[Count::AtOther as usize],
+        counts[Count::OwedOnly as usize],
+        counts[Count::Legacy as usize],
+        if by.is_empty() { "none".to_owned() } else { by.join(", ") },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: u8 = COMPUTE | GRAPHICS;
+
+    fn scope(drawn: bool, after: u8) -> Option<Scope> {
+        Some(Scope { drawn, after })
+    }
+
+    fn run(start: State, steps: &[Use]) -> (State, Vec<Option<Scope>>) {
+        let mut s = start;
+        let mut out = Vec::new();
+        for &u in steps {
+            let (n, b) = s.before(u);
+            s = n;
+            out.push(b);
+        }
+        (s, out)
+    }
+
+    #[test]
+    fn a_wait_is_recorded_before_the_next_command_with_the_scopes_it_needs() {
+        const DISPATCH: Use = Use::Dispatch { wide: false };
+        const WIDE: Use = Use::Dispatch { wide: true };
+        const DRAW: Use = Use::Draw { fetch: false };
+        const FETCHED: Use = Use::Draw { fetch: true };
+        let cases: &[(bool, &[Use], &[Option<Scope>])] = &[
+            (false, &[DISPATCH], &[scope(false, COMPUTE)]),
+            (true, &[DISPATCH], &[scope(true, COMPUTE)]),
+            (false, &[DISPATCH, DRAW, DRAW], &[scope(false, COMPUTE), scope(false, GRAPHICS), None]),
+            (true, &[DISPATCH, DRAW], &[scope(true, COMPUTE), scope(true, GRAPHICS)]),
+            (false, &[WIDE, DRAW], &[scope(false, ALL), None]),
+            (false, &[DRAW, FETCHED], &[scope(false, ALL), scope(false, FETCH)]),
+            (false, &[FETCHED], &[scope(false, ALL | FETCH)]),
+            (true, &[FETCHED, FETCHED], &[scope(true, ALL | FETCH), None]),
+            (false, &[DISPATCH, FETCHED], &[scope(false, COMPUTE), scope(false, GRAPHICS | FETCH)]),
+            (false, &[Use::Other, Use::Other, DRAW], &[scope(false, ALL), None, None]),
+            (true, &[Use::Other], &[scope(true, ALL)]),
+            (false, &[DISPATCH, Use::Other, DISPATCH], &[scope(false, COMPUTE), None, None]),
+        ];
+        for (i, &(drawn, steps, expected)) in cases.iter().enumerate() {
+            let start = if drawn { State::START } else { State(0) };
+            let (held, joined) = start.wait();
+            assert!(!joined && held.pending(), "case {i}");
+            let (_, got) = run(held, steps);
+            assert_eq!(got, expected, "case {i}: {steps:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_starts_owing_the_draws_and_the_fetch() {
+        let (s, b) = State::START.before(Use::Dispatch { wide: false });
+        assert_eq!(b, None);
+        let (s, b) = s.before(Use::Draw { fetch: false });
+        assert_eq!(b, scope(true, GRAPHICS));
+        let (s, b) = s.before(Use::Draw { fetch: false });
+        assert_eq!(b, None);
+        let (s, b) = s.before(Use::Draw { fetch: true });
+        assert_eq!(b, scope(true, FETCH));
+        assert_eq!(s.before(Use::Draw { fetch: true }).1, None);
+        let (s, _) = State::START.wait();
+        assert_eq!(s.before(Use::Draw { fetch: true }).1, scope(true, ALL | FETCH));
+    }
+
+    #[test]
+    fn scopes_become_the_sync_and_access_bits_they_name() {
+        let g = global(Scope { drawn: false, after: COMPUTE });
+        assert_eq!(g.SyncBefore, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(g.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+        assert_eq!(g.AccessBefore, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        let g_fetch = global(Scope { drawn: false, after: FETCH });
+        assert_eq!(g_fetch.SyncAfter, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
+        assert_eq!(g_fetch.AccessAfter, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Dispatch(bool),
+        Draw(bool),
+        Other,
+        Wait,
+        Full(bool),
+    }
+
+    const C: u8 = COMPUTE;
+    const G: u8 = GRAPHICS;
+    const F: u8 = FETCH;
+
+    #[test]
+    fn narrowed_waits_order_what_the_full_ones_did() {
+        const STEPS: [Step; 8] = [
+            Step::Dispatch(false),
+            Step::Dispatch(true),
+            Step::Draw(false),
+            Step::Draw(true),
+            Step::Other,
+            Step::Wait,
+            Step::Full(false),
+            Step::Full(true),
+        ];
+        let mut seq = [Step::Wait; 6];
+        for len in 1..=seq.len() {
+            let total = STEPS.len().pow(len as u32);
+            for n in 0..total {
+                let mut k = n;
+                for slot in seq.iter_mut().take(len) {
+                    *slot = STEPS[k % STEPS.len()];
+                    k /= STEPS.len();
+                }
+                for start_drawn in [false, true] {
+                    check(&seq[..len], start_drawn);
+                }
+            }
+        }
+    }
+
+    fn check(seq: &[Step], start_drawn: bool) {
+        let mut s = if start_drawn { State::START } else { State(0) };
+        let mut barriers: Vec<(usize, u8, u8)> = Vec::new();
+        let record = |barriers: &mut Vec<(usize, u8, u8)>, at: usize, scope: Option<Scope>| {
+            if let Some(scope) = scope {
+                barriers.push((at, C | if scope.drawn { G } else { 0 }, scope.after));
+            }
+        };
+        let mut work: Vec<(usize, u8, u8)> = Vec::new();
+        let mut waits: Vec<(usize, u8)> = Vec::new();
+        if start_drawn {
+            work.push((0, G, 0));
+            work.push((0, C, 0));
+            barriers.push((1, C | G, C));
+            waits.push((1, C | G | F));
+        }
+        for (i, &step) in seq.iter().enumerate() {
+            let at = i + 2;
+            let (use_, stage, stages) = match step {
+                Step::Dispatch(wide) => (Use::Dispatch { wide }, C, C),
+                Step::Draw(fetch) => (Use::Draw { fetch }, G, G | if fetch { F } else { 0 }),
+                Step::Other => (Use::Other, C, C),
+                Step::Wait => {
+                    s = s.wait().0;
+                    waits.push((at, C | G | F));
+                    continue;
+                }
+                Step::Full(fetch) => {
+                    s = s.full(fetch).0;
+                    let after = C | G | if fetch { F } else { 0 };
+                    barriers.push((at, C | G, after));
+                    waits.push((at, after));
+                    continue;
+                }
+            };
+            let (n, b) = s.before(use_);
+            s = n;
+            record(&mut barriers, at, b);
+            work.push((at, stage, stages));
+        }
+        let (_, b) = s.before(Use::Other);
+        record(&mut barriers, seq.len() + 2, b);
+        for &(x, x_stage, _) in &work {
+            for &(w, ordered) in waits.iter().filter(|&&(w, _)| w > x) {
+                for &(y, _, y_stages) in work.iter().filter(|&&(y, _, _)| y > w) {
+                    for stage in [C, G, F].into_iter().filter(|&st| y_stages & ordered & st != 0) {
+                        let done = barriers
+                            .iter()
+                            .any(|&(at, before, after)| at > x && at <= y && before & x_stage != 0 && after & stage != 0);
+                        assert!(
+                            done,
+                            "{seq:?} (start drawn {start_drawn}): work at {x} not ordered before stage {stage} at {y} (wait {w}); barriers {barriers:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

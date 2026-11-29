@@ -1606,7 +1606,7 @@ const BATCHES: u32 = 8;
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -2668,7 +2668,7 @@ mod readback_pool_tests {
         let lease_a = take();
         let address_a = lease_a.resource().as_raw();
         let list_a = record(&source_a, lease_a, &mut dst_a);
-        if !submit(&[Some(list_a.list.cast().unwrap())], 1) {
+        if !submit(&[Some(list_a.list.raw().cast().unwrap())], 1) {
             // Keep potential GPU uses alive on the failure path.
             std::mem::forget((list_a, source_a, queue.clone(), fence.clone()));
             panic!("first readback fence did not complete");
@@ -2686,7 +2686,7 @@ mod readback_pool_tests {
         let list_b = record(&source_b, lease_b, &mut dst_b);
         // SAFETY: the previous GPU read of source_a has finished.
         unsafe { data_a.write_bytes(0x3c, ROW as usize) };
-        let lists = [Some(list_a.list.cast().unwrap()), Some(list_b.list.cast().unwrap())];
+        let lists = [Some(list_a.list.raw().cast().unwrap()), Some(list_b.list.raw().cast().unwrap())];
         if !submit(&lists, 2) {
             std::mem::forget((list_a, list_b, source_a, source_b, queue.clone(), fence.clone()));
             panic!("second readback fence did not complete");
@@ -5056,6 +5056,7 @@ fn late_line(frames: f64) {
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
     crate::port_rt::line(frames);
+    narrow::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -5077,9 +5078,11 @@ mod card_steps;
 pub(crate) mod indirects;
 mod font;
 mod menu;
+pub(crate) mod narrow;
 mod panel;
 mod place;
 mod prelude_pool;
+pub(crate) mod rec;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -5528,7 +5531,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator,
-                list,
+                list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::default(),
@@ -7319,7 +7322,7 @@ impl Host {
                 }
                 PlannedPrelude::Barriers(barriers) => lists.push(list.record_prelude(&barriers)),
             }
-            lists.push(list.list.cast().ok());
+            lists.push(list.list.raw().cast().ok());
         }
         for (at, prelude) in record_preludes(&later) {
             lists[at] = prelude;
@@ -8090,11 +8093,12 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset();
+        self.list.restart();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
                 .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+                .and_then(|()| self.list.raw().Reset(&self.allocator, None))
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -8333,6 +8337,7 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
+        self.list.before_draw(false);
         record_plane_pass(&self.list, &depth.texture, &plane.texture);
         self.settle(plane, UNORDERED_ACCESS);
     }
