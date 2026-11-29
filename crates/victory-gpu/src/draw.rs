@@ -686,7 +686,10 @@ fn memo_copy(view: &crate::descriptor::View) -> Option<Seen> {
     let texture = |r: usize| -> Option<(usize, usize)> {
         if crate::resource::buffer_bytes(r as This).is_some() { None } else { Some((r, copy_of(r))) }
     };
-    let aliased = |r: usize| crate::resource::alias_of(r as This).is_some();
+    let aliased = |r: usize| {
+        crate::resource::alias_of(r as This).is_some()
+            || crate::resource::is_castable_e5_resource(r as This)
+    };
     if let View::Shader(r, _) | View::Unordered(r, _, _) = view
         && aliased(*r)
     {
@@ -801,7 +804,10 @@ fn aliased_view(view: &View) -> bool {
         },
         _ => None,
     };
-    resource.is_some_and(|r| crate::resource::alias_of(r as This).is_some())
+    resource.is_some_and(|r| {
+        crate::resource::alias_of(r as This).is_some()
+            || crate::resource::is_castable_e5_resource(r as This)
+    })
 }
 
 /// The texture an aliased view shows, for the log: size, format.
@@ -1675,6 +1681,7 @@ impl State {
         // SAFETY: an open list.
         unsafe {
             list.list
+                .raw()
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
     }
@@ -1837,7 +1844,7 @@ impl State {
             let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
             // SAFETY: an open list; the views were just made.
             unsafe {
-                list.list.OMSetRenderTargets(
+                list.list.raw().OMSetRenderTargets(
                     count as u32,
                     (count > 0).then_some(rtvs.as_ptr()),
                     false,
@@ -1883,7 +1890,7 @@ impl State {
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
-            list.list.OMSetRenderTargets(
+            list.list.raw().OMSetRenderTargets(
                 rtvs.len() as u32,
                 (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
                 false,
@@ -2179,7 +2186,7 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
-        let l = &list.list;
+        let l = list.list.raw();
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
@@ -2569,6 +2576,7 @@ impl State {
         }
         // Stages reading different lengths of the same native table share
         // its largest snapshot. Resource readiness remains stage-specific.
+        clear_draw_wrote_textures();
         let extents = if p.stages.len() > 1 {
             self.table_extents(p.stages.iter().map(|stage| &stage.translated().tables), compute)
         } else {
@@ -4638,8 +4646,8 @@ impl State {
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            && match list.list.list6() {
+                Some(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
@@ -4659,7 +4667,7 @@ impl State {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
+                None => false,
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6265,6 +6273,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
+            note_draw_wrote_texture(*resource);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
@@ -6274,6 +6283,32 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+}
+
+thread_local! {
+    static DRAW_WROTE_TEX: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+fn clear_draw_wrote_textures() {
+    DRAW_WROTE_TEX.set([0; 4]);
+}
+
+fn note_draw_wrote_texture(resource: usize) {
+    let mut cur = DRAW_WROTE_TEX.get();
+    for slot in &mut cur {
+        if *slot == resource {
+            return;
+        }
+        if *slot == 0 {
+            *slot = resource;
+            DRAW_WROTE_TEX.set(cur);
+            return;
+        }
+    }
+}
+
+pub(crate) fn draw_wrote_texture(resource: usize) -> bool {
+    resource != 0 && DRAW_WROTE_TEX.get().contains(&resource)
 }
 
 /// The pixel shaders whose draws get their slots listed
@@ -6434,24 +6469,24 @@ const QUAD_STRIP: u32 = 20;
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    unsafe { list.list.raw().RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    unsafe { list.list.raw().RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    unsafe { list.list.raw().OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    unsafe { list.list.raw().OMSetStencilRef(reference) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
@@ -6460,7 +6495,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         format!("DEPTH BOUNDS {min}..{max}")
     });
     if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
+        && let Some(l1) = list.list.raw_list1()
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };

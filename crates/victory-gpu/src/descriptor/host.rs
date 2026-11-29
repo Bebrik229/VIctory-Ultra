@@ -5539,6 +5539,12 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         }
         return true;
     }
+    // Relaxed format casting (`VICTORY_CAST_E5`): R32_UINT UAV textures created
+    // via CreateCommittedResource3 with R9G9B9E5_SHAREDEXP in their castable
+    // format list can be sampled directly as R9G9B9E5 without an alias copy.
+    if !unordered && own == 42 && view == 67 && crate::resource::is_castable_e5(texture) {
+        return true;
+    }
     if family(view) != family(own) {
         once!(view, own, "view format of another family");
         return false;
@@ -6306,6 +6312,18 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let view_fmt = crate::resource::pc_format(if desc[0] != 0 { desc[0] } else { resource[8] });
+    if view_fmt == 67
+        && let Some(target) = crate::resource::castable_e5_target(address, resource)
+    {
+        let mut words: Option<[u32; 10]> = desc[..10].try_into().ok();
+        if let Some(w) = words.as_mut()
+            && w[0] == 0
+        {
+            w[0] = 67;
+        }
+        return Some(View::Shader(target as usize, words));
+    }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))

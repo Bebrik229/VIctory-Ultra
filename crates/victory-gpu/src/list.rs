@@ -888,11 +888,11 @@ fn emit_targeted_uav_barriers(
         // SAFETY: `texs.len()` entries were initialized above with borrowed pointers (no Drop ownership).
         let uavs = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), texs.len()) };
         // SAFETY: an open list and live host textures.
-        unsafe { list.list.ResourceBarrier(uavs) };
+        unsafe { list.list.barriers(uavs) };
     } else {
         let uavs: Vec<_> = texs.iter().map(crate::host::uav_barrier_for).collect();
         // SAFETY: an open list and live host textures.
-        unsafe { list.list.ResourceBarrier(&uavs) };
+        unsafe { list.list.barriers(&uavs) };
     }
 }
 
@@ -963,9 +963,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         let host = host.as_slice();
         if !host.is_empty() {
-            if host.iter().any(|h| h.kind == 2 && h.first.is_null()) {
-                list.list.full_wait(false);
-            }
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -977,7 +974,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.list.barriers(host) };
         }
     }
     0
@@ -987,11 +984,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.list.barriers(&[barrier]) };
+    }
+    if state & WRITE_STATES != 0 {
+        list.note_alias_source_write(resource);
     }
 }
 
@@ -1494,11 +1495,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1521,7 +1519,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else if let Some(list1) = list.list.list1() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1583,12 +1581,13 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
+        list.note_alias_source_write(record.resource);
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list.barriers(&[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),

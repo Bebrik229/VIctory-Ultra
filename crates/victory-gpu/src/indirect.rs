@@ -1140,59 +1140,92 @@ void main() {
         const SKEW: u32 = 4096;
         let size = PIECE * (PIECES as usize - 1);
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_now2, now2_ptr, now2_gpu) = warp.shared_buffer(size as u64);
         let (_h_single, h_single_ptr, h_single_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_h2_single, h2_single_ptr, h2_single_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
         let (_h_batch, h_batch_ptr, h_batch_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_h2_batch, h2_batch_ptr, h2_batch_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
         let (_d_single, d_single_ptr, d_single_gpu) = warp.shared_buffer(256);
         let (_d_batch, d_batch_ptr, d_batch_gpu) = warp.shared_buffer(256);
         let (_jobs, jobs_ptr, jobs_gpu) = warp.upload_buffer(256);
         let content: Vec<u8> = (0..size).map(|i| ((i * 53) ^ (i >> 7) ^ 0xA5) as u8).collect();
+        let content2: Vec<u8> = (0..size).map(|i| ((i * 97) ^ (i >> 5) ^ 0x3C) as u8).collect();
         // SAFETY: mappings hold the respective byte sizes.
-        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
-        let scattered: &[(u32, u32)] = &[(0, 2), (2, 0), (4, 5), (5, 3), (1, 1)];
-        let dup_mode0: &[(u32, u32)] = &[(0, 0), (2, 1), (2, 2), (5, 3)];
+        unsafe {
+            std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size);
+            std::ptr::copy_nonoverlapping(content2.as_ptr(), now2_ptr, size);
+        }
+        let scattered: &[(usize, u32, u32)] = &[(0, 0, 2), (5, 1, 6), (0, 2, 0), (5, 4, 7), (0, 4, 5), (0, 5, 3), (5, 0, 4), (0, 1, 1)];
+        let dup_mode0: &[(usize, u32, u32)] = &[(0, 0, 0), (5, 1, 4), (0, 2, 1), (0, 2, 2), (5, 4, 5), (0, 5, 3), (5, 0, 6)];
         let job_base_entries = 3u32;
-        let run_both = |warp: &mut WarpHarness, pairs: &[(u32, u32)], mode: u32| {
+        let run_both = |warp: &mut WarpHarness, pairs: &[(usize, u32, u32)], mode: u32| {
             // SAFETY: open list, live buffers, exact root signatures.
             unsafe {
-                for slot in 0..8usize {
+                for slot in 0..10usize {
                     d_single_ptr.cast::<u32>().add(slot).write_volatile(0xDEAD_BEEF);
                     d_batch_ptr.cast::<u32>().add(slot).write_volatile(0xDEAD_BEEF);
                 }
                 warp.list.SetComputeRootSignature(&single.root);
                 warp.list.SetPipelineState(&single.pso);
-                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
-                warp.list.SetComputeRootUnorderedAccessView(2, h_single_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, d_single_gpu);
-                for &(piece, out_slot) in pairs {
-                    let constants = [piece, SKEW, size as u32, 1u32, out_slot * 4, mode];
+                for &(buf_slot, piece, out_slot) in pairs {
+                    let (n_gpu, h_gpu, sk) = if buf_slot == 0 {
+                        (now_gpu, h_single_gpu, SKEW)
+                    } else {
+                        (now2_gpu, h2_single_gpu, 2048u32)
+                    };
+                    warp.list.SetComputeRootShaderResourceView(1, n_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(2, h_gpu);
+                    let constants = [piece, sk, size as u32, 1u32, out_slot * 4, mode];
                     warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                     warp.list.Dispatch(1, 1, 1);
                 }
-                for (i, &(piece, out_slot)) in pairs.iter().enumerate() {
+                for (i, &(buf_slot, piece, out_slot)) in pairs.iter().enumerate() {
                     jobs_ptr
                         .cast::<[u32; 2]>()
                         .add(job_base_entries as usize + i)
-                        .write_volatile([piece, out_slot * 4]);
+                        .write_volatile([
+                            crate::host::card_batch::pack_job(buf_slot, mode, piece),
+                            out_slot * 4,
+                        ]);
                 }
+                let mut slots = [crate::host::card_batch::SlotBind {
+                    buf_gpu: now_gpu,
+                    before_gpu: h_batch_gpu,
+                    skew: SKEW,
+                    size: size as u32,
+                }; crate::host::card_batch::SLOTS];
+                slots[5] = crate::host::card_batch::SlotBind {
+                    buf_gpu: now2_gpu,
+                    before_gpu: h2_batch_gpu,
+                    skew: 2048,
+                    size: size as u32,
+                };
+                let mut primed = false;
                 warp.list.SetComputeRootSignature(&batch.root);
                 warp.list.SetPipelineState(&batch.pso);
-                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
-                warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
-                warp.list.SetComputeRootUnorderedAccessView(3, h_batch_gpu);
-                warp.list.SetComputeRootUnorderedAccessView(4, d_batch_gpu);
-                let constants = [SKEW, size as u32, job_base_entries * 8, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                warp.list.Dispatch(pairs.len() as u32, 1, 1);
+                warp.list.SetComputeRootShaderResourceView(9, jobs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(18, d_batch_gpu);
+                crate::host::card_batch::pass(
+                    &warp.list,
+                    &slots,
+                    &mut primed,
+                    job_base_entries,
+                    pairs.len() as u32,
+                );
             }
             warp.submit_and_wait();
             // SAFETY: GPU completed both dispatches.
             unsafe {
-                let d_s = std::slice::from_raw_parts(d_single_ptr.cast::<u32>().cast_const(), 8);
-                let d_b = std::slice::from_raw_parts(d_batch_ptr.cast::<u32>().cast_const(), 8);
+                let d_s = std::slice::from_raw_parts(d_single_ptr.cast::<u32>().cast_const(), 10);
+                let d_b = std::slice::from_raw_parts(d_batch_ptr.cast::<u32>().cast_const(), 10);
                 assert_eq!(d_s, d_b, "differs mismatch for mode {mode}");
                 let h_s = std::slice::from_raw_parts(h_single_ptr.cast_const(), 16 * PIECES as usize);
                 let h_b = std::slice::from_raw_parts(h_batch_ptr.cast_const(), 16 * PIECES as usize);
-                assert_eq!(h_s, h_b, "hashes mismatch for mode {mode}");
+                assert_eq!(h_s, h_b, "hashes slot 0 mismatch for mode {mode}");
+                let h2_s = std::slice::from_raw_parts(h2_single_ptr.cast_const(), 16 * PIECES as usize);
+                let h2_b = std::slice::from_raw_parts(h2_batch_ptr.cast_const(), 16 * PIECES as usize);
+                assert_eq!(h2_s, h2_b, "hashes slot 5 mismatch for mode {mode}");
             }
         };
         run_both(&mut warp, dup_mode0, 0);

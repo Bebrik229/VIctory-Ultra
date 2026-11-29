@@ -1,33 +1,75 @@
 //! Wrapper around [`ID3D12GraphicsCommandList`] on [`super::HostList`] that
-//! holds the title's `barrier_groups` waits and emits narrowed Enhanced Global
-//! Barriers right before the next command (`super::narrow`).
+//! pre-caches D3D12 command-list interfaces once per list, holds the title's
+//! `barrier_groups` waits, emits narrowed Enhanced Global Barriers right before
+//! the next action command (`super::narrow`), and routes barriers on
+//! `VICTORY_CAST_E5` textures to `D3D12_TEXTURE_BARRIER`.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::narrow;
 
+fn waits_for_all(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    // SAFETY: union variant matches `D3D12_RESOURCE_BARRIER_TYPE_UAV`.
+    b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && unsafe { b.Anonymous.UAV.pResource.is_none() }
+}
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list1: Option<ID3D12GraphicsCommandList1>,
+    list6: Option<ID3D12GraphicsCommandList6>,
+    list7: Option<ID3D12GraphicsCommandList7>,
     narrow: AtomicU8,
-    list7: OnceLock<Option<ID3D12GraphicsCommandList7>>,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
+        let list1 = list.cast::<ID3D12GraphicsCommandList1>().ok();
+        let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
         Self {
             list,
+            list1,
+            list6,
+            list7,
             narrow: AtomicU8::new(narrow::State::START.0),
-            list7: OnceLock::new(),
         }
     }
 
-    /// Underlying D3D12 command list without flushing held waits (for reset or
-    /// casting an already-closed list for `ExecuteCommandLists`).
+    /// Underlying D3D12 command list without flushing held waits (for reset,
+    /// closing, or pure fixed-function pipeline state setters that do not read
+    /// or write GPU memory until an action command).
+    #[inline]
     pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
         &self.list
+    }
+
+    /// Pre-cached `ID3D12GraphicsCommandList1` without flushing held waits (e.g. `OMSetDepthBounds`).
+    #[inline]
+    pub(crate) fn raw_list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.list1.as_ref()
+    }
+
+    /// Pre-cached `ID3D12GraphicsCommandList1` for action commands (flushes any held wait).
+    #[inline]
+    pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.wait_due();
+        self.list1.as_ref()
+    }
+
+    /// Pre-cached `ID3D12GraphicsCommandList6` (`DispatchMesh`; `prepare_for` already ran `before_draw`).
+    #[inline]
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        self.wait_due();
+        self.list6.as_ref()
+    }
+
+    /// Pre-cached `ID3D12GraphicsCommandList7` without COM `QueryInterface`.
+    #[inline]
+    pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.list7.as_ref()
     }
 
     /// Resets narrowed barrier tracking at the start of a new list recording.
@@ -39,7 +81,7 @@ impl Rec {
         narrow::State(self.narrow.load(Relaxed))
     }
 
-    /// Holds a title wait until the list's next command (`VICTORY_NARROW_WAITS`).
+    /// Holds a title wait until the list's next action command (`VICTORY_NARROW_WAITS`).
     pub(crate) fn title_wait(&self) {
         let (state, joined) = self.narrowed().wait();
         self.narrow.store(state.0, Relaxed);
@@ -60,6 +102,23 @@ impl Rec {
             narrow::count(narrow::Count::Absorbed);
         }
         self.narrow.store(next.0, Relaxed);
+    }
+
+    /// Emits resource barriers directly without prematurely widening a held
+    /// `title_wait()` into `AtOther`, and routes any `VICTORY_CAST_E5` texture
+    /// barrier to `ID3D12GraphicsCommandList7::Barrier` (`D3D12_TEXTURE_BARRIER`).
+    ///
+    /// # Safety
+    /// Open command list; all referenced resources are live.
+    pub(crate) unsafe fn barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        if barriers.is_empty() {
+            return;
+        }
+        if barriers.iter().any(waits_for_all) {
+            self.full_wait(false);
+        }
+        // SAFETY: caller guarantees open list and live resources.
+        unsafe { super::emit_barriers(&self.list, self.list7.as_ref(), barriers) };
     }
 
     pub(crate) fn before(&self, what: narrow::Use) {
@@ -100,10 +159,7 @@ impl Rec {
 
     fn record_wait(&self, scope: narrow::Scope) {
         narrow::made(scope);
-        let list7 = self
-            .list7
-            .get_or_init(|| windows::core::Interface::cast(&self.list).ok());
-        if let Some(list7) = list7 {
+        if let Some(list7) = &self.list7 {
             let barrier = [narrow::global(scope)];
             let group = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,

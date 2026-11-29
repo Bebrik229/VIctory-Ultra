@@ -38,6 +38,8 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    pub(crate) device10: Option<ID3D12Device10>,
+    pub(crate) casts_relaxed_formats: bool,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -1260,6 +1262,22 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let device10 = device.cast::<ID3D12Device10>().ok();
+        let casts_relaxed_formats = device10.is_some()
+            && device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut o12).cast(),
+                    size_of_val(&o12) as u32,
+                )
+                .is_ok()
+            && o12.RelaxedFormatCastingSupported.as_bool();
+        tracing::info!(
+            casts_relaxed_formats,
+            device10 = device10.is_some(),
+            "host relaxed format casting (R32_UINT <-> R9G9B9E5)"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1301,6 +1319,8 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
+            device10,
+            casts_relaxed_formats,
             queue,
             fence,
             submitted: Mutex::new(0),
@@ -1627,6 +1647,9 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// Lock-free hint so resets and preludes skip `twins` locking when untouched.
     has_twins: std::sync::atomic::AtomicBool,
+    /// Cross-list and intra-list alias tracking (`VICTORY_ALIAS_SYNC`).
+    aliases: Mutex<AliasUses>,
+    has_aliases: std::sync::atomic::AtomicBool,
     /// Lock-free hint set when [`HostList::place_copy`] records a `Step::Placed`.
     pub(super) has_placed: std::sync::atomic::AtomicBool,
     /// Reusable device-local scratch buffer for same-buffer [`HostList::place_copy`].
@@ -1709,12 +1732,28 @@ pub(crate) struct LandedObjects {
     _deferred: Deferred,
     _states: States,
     _twins: std::collections::HashMap<usize, TwinUse>,
+    _aliases: AliasUses,
     _coming: Option<(usize, std::sync::Arc<aside::Coming>)>,
     /// The scratch chunks the recording filled, given to the next list
     /// (or freed) only once the lag is over; left with the list when lists
     /// keep their own chunks (`VICTORY_SCRATCH_POOL=0`).
     _scratch: Scratch,
     _shared_scratch: card_steps::SharedScratch,
+}
+
+#[derive(Default)]
+struct AliasUses {
+    wrote: std::collections::HashMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
+    pairs: std::collections::HashMap<
+        usize,
+        (
+            std::sync::Arc<crate::resource::HostTexture>,
+            std::sync::Arc<crate::resource::HostTexture>,
+            std::sync::Arc<crate::texture::Through>,
+            bool,
+            bool,
+        ),
+    >,
 }
 
 /// What a list does with a depth texture that has a colour twin
@@ -5057,6 +5096,7 @@ fn late_line(frames: f64) {
     crate::port_journal::line(frames);
     crate::port_rt::line(frames);
     narrow::line(frames);
+    crate::texture::alias_line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -5072,7 +5112,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
-mod card_batch;
+pub(crate) mod card_batch;
 pub(crate) use card_batch::CARD_COMPARE_BATCH;
 mod card_steps;
 pub(crate) mod indirects;
@@ -5538,6 +5578,8 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
+                aliases: Mutex::default(),
+                has_aliases: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
                 place_between: Mutex::default(),
                 prelude,
@@ -5817,20 +5859,39 @@ impl Host {
                         list.ResourceBarrier(&sent);
                     }
                     let mut bound_batch: Option<bool> = None;
+                    let mut primed_slots = false;
                     let batch_enabled = card_batch::on();
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
                     let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
                     let jobs_cap = (work.jobs.2 / 8) as u32;
+                    let mut batch_slots = [card_batch::SlotBind::default(); card_batch::SLOTS];
+                    let mut slot_count = 0usize;
+                    let mut pending_first_job = 0u32;
+                    let mut pending_jobs = 0u32;
+                    let flush_rehash = |list: &ID3D12GraphicsCommandList,
+                                        bound_batch: &mut Option<bool>,
+                                        primed_slots: &mut bool,
+                                        slots: &[card_batch::SlotBind],
+                                        first_job: u32,
+                                        count: u32| {
+                        if count == 0 || slots.is_empty() {
+                            return;
+                        }
+                        if *bound_batch != Some(true) {
+                            list.SetComputeRootSignature(&work.batch_root);
+                            list.SetPipelineState(&work.batch_pso);
+                            list.SetComputeRootShaderResourceView(9, jobs_gpu);
+                            list.SetComputeRootUnorderedAccessView(18, differs_gpu);
+                            *bound_batch = Some(true);
+                            *primed_slots = false;
+                        }
+                        let dispatches = card_batch::pass(list, slots, primed_slots, first_job, count);
+                        CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
+                    };
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
                         };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
                         let buf_gpu = shadow.buffer.GetGPUVirtualAddress();
                         let before_gpu = before.GetGPUVirtualAddress();
                         let joins = rehash_runs() || own.is_some();
@@ -5850,32 +5911,59 @@ impl Host {
                             continue;
                         }
                         CARD_PASSES[1].fetch_add(total_pieces_u64, Ordering::Relaxed);
-                        let batch_pieces = (batch_enabled && runs.len() > 1)
+                        let fits_piece = runs
+                            .iter()
+                            .all(|r| u64::from(r.first) + u64::from(r.pieces) <= u64::from(card_batch::PIECE_LIMIT));
+                        let batch_pieces = (batch_enabled && fits_piece)
                             .then(|| u32::try_from(total_pieces_u64).ok())
                             .flatten()
                             .filter(|&t| t <= jobs_cap - work.jobs_taken);
                         if let Some(total_pieces) = batch_pieces {
-                            if bound_batch != Some(true) {
-                                list.SetComputeRootSignature(&work.batch_root);
-                                list.SetPipelineState(&work.batch_pso);
-                                list.SetComputeRootShaderResourceView(2, jobs_gpu);
-                                list.SetComputeRootUnorderedAccessView(4, differs_gpu);
-                                bound_batch = Some(true);
+                            if slot_count == card_batch::SLOTS {
+                                flush_rehash(
+                                    list,
+                                    &mut bound_batch,
+                                    &mut primed_slots,
+                                    &batch_slots[..slot_count],
+                                    pending_first_job,
+                                    pending_jobs,
+                                );
+                                slot_count = 0;
+                                pending_jobs = 0;
                             }
-                            list.SetComputeRootShaderResourceView(1, buf_gpu);
-                            list.SetComputeRootUnorderedAccessView(3, before_gpu);
-                            let first_job = work.jobs_taken;
-                            let mut out = (work.jobs.1 as *mut [u32; 2]).add(first_job as usize);
+                            if slot_count == 0 {
+                                pending_first_job = work.jobs_taken;
+                            }
+                            let slot_idx = slot_count;
+                            batch_slots[slot_idx] = card_batch::SlotBind {
+                                buf_gpu,
+                                before_gpu,
+                                skew: runs[0].skew,
+                                size: size as u32,
+                            };
+                            slot_count += 1;
+                            let mut out = (work.jobs.1 as *mut [u32; 2]).add(work.jobs_taken as usize);
                             for run in &runs {
                                 for p in 0..run.pieces {
-                                    out.write([run.first + p, 0]);
+                                    out.write([card_batch::pack_job(slot_idx, 0, run.first + p), 0]);
                                     out = out.add(1);
                                 }
                             }
-                            work.jobs_taken = first_job + total_pieces;
-                            let dispatches = card_batch::pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0);
-                            CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
+                            work.jobs_taken += total_pieces;
+                            pending_jobs += total_pieces;
                         } else {
+                            if slot_count > 0 {
+                                flush_rehash(
+                                    list,
+                                    &mut bound_batch,
+                                    &mut primed_slots,
+                                    &batch_slots[..slot_count],
+                                    pending_first_job,
+                                    pending_jobs,
+                                );
+                                slot_count = 0;
+                                pending_jobs = 0;
+                            }
                             if bound_batch != Some(false) {
                                 list.SetComputeRootSignature(&work.root);
                                 list.SetPipelineState(&work.pso);
@@ -5889,6 +5977,16 @@ impl Host {
                                 card_pass(list, &run, size as u32, 0, 0);
                             }
                         }
+                    }
+                    if slot_count > 0 {
+                        flush_rehash(
+                            list,
+                            &mut bound_batch,
+                            &mut primed_slots,
+                            &batch_slots[..slot_count],
+                            pending_first_job,
+                            pending_jobs,
+                        );
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -6009,15 +6107,14 @@ impl Host {
                     }
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
                     if card_batch::on() {
-                        #[derive(PartialEq, Eq)]
-                        struct BatchKey {
+                        #[derive(Clone, Copy, PartialEq, Eq)]
+                        struct SlotKey {
                             buf_gpu: u64,
                             before_gpu: u64,
                             skew: u32,
                             size: u32,
-                            mode: u32,
                         }
-                        let mut groups: Vec<(BatchKey, u64, Vec<usize>)> = Vec::new();
+                        let mut groups: Vec<(SlotKey, u64, bool, Vec<(usize, u32)>)> = Vec::new();
                         for (idx, r) in compare_runs.iter().enumerate() {
                             if r.span.pieces == 0 {
                                 continue;
@@ -6026,57 +6123,106 @@ impl Host {
                                 continue;
                             };
                             let mode = if flown && !r.picked { 2 } else { 1 };
-                            let key = BatchKey {
+                            let fits = u64::from(r.span.first) + u64::from(r.span.pieces) <= u64::from(card_batch::PIECE_LIMIT);
+                            let key = SlotKey {
                                 buf_gpu: r.shadow.buffer.GetGPUVirtualAddress(),
                                 before_gpu: before.GetGPUVirtualAddress(),
                                 skew: r.span.skew,
                                 size: size as u32,
-                                mode,
                             };
-                            if let Some((_, pieces, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
+                            if let Some((_, pieces, all_fit, items)) = groups.iter_mut().find(|(k, _, _, _)| *k == key) {
                                 *pieces += u64::from(r.span.pieces);
-                                indices.push(idx);
+                                *all_fit &= fits;
+                                items.push((idx, mode));
                             } else {
-                                groups.push((key, u64::from(r.span.pieces), vec![idx]));
+                                groups.push((key, u64::from(r.span.pieces), fits, vec![(idx, mode)]));
                             }
                         }
                         let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
                         let jobs_cap = (work.jobs.2 / 8) as u32;
                         let mut bound_batch: Option<bool> = None;
+                        let mut primed_slots = false;
                         let mut last_bound = (0u64, 0u64);
-                        for (key, total_pieces_u64, indices) in groups {
-                            let batch_pieces = (indices.len() > 1)
+                        let mut batch_slots = [card_batch::SlotBind::default(); card_batch::SLOTS];
+                        let mut slot_count = 0usize;
+                        let mut pending_first_job = 0u32;
+                        let mut pending_jobs = 0u32;
+                        let flush_compare = |list: &ID3D12GraphicsCommandList,
+                                             bound_batch: &mut Option<bool>,
+                                             primed_slots: &mut bool,
+                                             last_bound: &mut (u64, u64),
+                                             slots: &[card_batch::SlotBind],
+                                             first_job: u32,
+                                             count: u32| {
+                            if count == 0 || slots.is_empty() {
+                                return;
+                            }
+                            if *bound_batch != Some(true) {
+                                list.SetComputeRootSignature(&work.batch_root);
+                                list.SetPipelineState(&work.batch_pso);
+                                list.SetComputeRootShaderResourceView(9, jobs_gpu);
+                                list.SetComputeRootUnorderedAccessView(18, differs_gpu);
+                                *bound_batch = Some(true);
+                                *primed_slots = false;
+                                *last_bound = (0, 0);
+                            }
+                            let dispatches = card_batch::pass(list, slots, primed_slots, first_job, count);
+                            CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
+                        };
+                        for (key, total_pieces_u64, all_fit, items) in groups {
+                            let batch_pieces = all_fit
                                 .then(|| u32::try_from(total_pieces_u64).ok())
                                 .flatten()
                                 .filter(|&t| t <= jobs_cap - work.jobs_taken);
                             if let Some(total_pieces) = batch_pieces {
-                                if bound_batch != Some(true) {
-                                    list.SetComputeRootSignature(&work.batch_root);
-                                    list.SetPipelineState(&work.batch_pso);
-                                    list.SetComputeRootShaderResourceView(2, jobs_gpu);
-                                    list.SetComputeRootUnorderedAccessView(4, differs_gpu);
-                                    bound_batch = Some(true);
-                                    last_bound = (0, 0);
+                                if slot_count == card_batch::SLOTS {
+                                    flush_compare(
+                                        list,
+                                        &mut bound_batch,
+                                        &mut primed_slots,
+                                        &mut last_bound,
+                                        &batch_slots[..slot_count],
+                                        pending_first_job,
+                                        pending_jobs,
+                                    );
+                                    slot_count = 0;
+                                    pending_jobs = 0;
                                 }
-                                if last_bound != (key.buf_gpu, key.before_gpu) {
-                                    list.SetComputeRootShaderResourceView(1, key.buf_gpu);
-                                    list.SetComputeRootUnorderedAccessView(3, key.before_gpu);
-                                    last_bound = (key.buf_gpu, key.before_gpu);
+                                if slot_count == 0 {
+                                    pending_first_job = work.jobs_taken;
                                 }
-                                let first_job = work.jobs_taken;
-                                let mut out = (work.jobs.1 as *mut [u32; 2]).add(first_job as usize);
-                                for idx in indices {
+                                let slot_idx = slot_count;
+                                batch_slots[slot_idx] = card_batch::SlotBind {
+                                    buf_gpu: key.buf_gpu,
+                                    before_gpu: key.before_gpu,
+                                    skew: key.skew,
+                                    size: key.size,
+                                };
+                                slot_count += 1;
+                                let mut out = (work.jobs.1 as *mut [u32; 2]).add(work.jobs_taken as usize);
+                                for (idx, mode) in items {
                                     let r = &compare_runs[idx];
                                     for p in 0..r.span.pieces {
-                                        out.write([r.span.first + p, (r.at + p) * 4]);
+                                        out.write([card_batch::pack_job(slot_idx, mode, r.span.first + p), (r.at + p) * 4]);
                                         out = out.add(1);
                                     }
                                 }
-                                work.jobs_taken = first_job + total_pieces;
-                                let dispatches =
-                                    card_batch::pass(list, key.skew, key.size, first_job, total_pieces, key.mode);
-                                CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
+                                work.jobs_taken += total_pieces;
+                                pending_jobs += total_pieces;
                             } else {
+                                if slot_count > 0 {
+                                    flush_compare(
+                                        list,
+                                        &mut bound_batch,
+                                        &mut primed_slots,
+                                        &mut last_bound,
+                                        &batch_slots[..slot_count],
+                                        pending_first_job,
+                                        pending_jobs,
+                                    );
+                                    slot_count = 0;
+                                    pending_jobs = 0;
+                                }
                                 if bound_batch != Some(false) {
                                     list.SetComputeRootSignature(&work.root);
                                     list.SetPipelineState(&work.pso);
@@ -6089,12 +6235,23 @@ impl Host {
                                     list.SetComputeRootUnorderedAccessView(2, key.before_gpu);
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
-                                for idx in indices {
+                                for (idx, mode) in items {
                                     let r = &compare_runs[idx];
-                                    card_pass(list, &r.span, key.size, r.at, key.mode);
+                                    card_pass(list, &r.span, key.size, r.at, mode);
                                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
+                        }
+                        if slot_count > 0 {
+                            flush_compare(
+                                list,
+                                &mut bound_batch,
+                                &mut primed_slots,
+                                &mut last_bound,
+                                &batch_slots[..slot_count],
+                                pending_first_job,
+                                pending_jobs,
+                            );
                         }
                     } else {
                         list.SetComputeRootSignature(&work.root);
@@ -8039,6 +8196,7 @@ impl HostList {
             _deferred: std::mem::take(self.deferred.get_mut().unwrap_or_else(|e| e.into_inner())),
             _states: std::mem::take(self.states.get_mut().unwrap_or_else(|e| e.into_inner())),
             _twins: std::mem::take(self.twins.get_mut().unwrap_or_else(|e| e.into_inner())),
+            _aliases: std::mem::take(self.aliases.get_mut().unwrap_or_else(|e| e.into_inner())),
             _coming: self.coming.get_mut().unwrap_or_else(|e| e.into_inner()).take(),
             _scratch: if scratch_pool() {
                 std::mem::take(self.scratch.get_mut().unwrap_or_else(|e| e.into_inner()))
@@ -8074,6 +8232,11 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if self.has_twins.swap(false, Ordering::Relaxed) {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_aliases.swap(false, Ordering::Relaxed) {
+            let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
+            a.wrote.clear();
+            a.pairs.clear();
         }
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8177,6 +8340,68 @@ impl HostList {
         (windows::core::Interface::as_raw(&copy.texture) as usize, state)
     }
 
+    /// Notes a GPU write (`RENDER_TARGET`, `UNORDERED_ACCESS`, `COPY_DEST`, or
+    /// `RESOLVE_DEST`) to `resource` in this list for [`crate::texture::alias`].
+    pub(crate) fn note_alias_source_write(&self, resource: crate::object::This) {
+        if !crate::texture::alias_sync() {
+            return;
+        }
+        let Some(copy) = crate::resource::made_copy(resource) else {
+            return;
+        };
+        if copy.flags() & 0x5 == 0 {
+            return;
+        }
+        self.has_aliases.store(true, Ordering::Relaxed);
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
+        let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
+        a.wrote.entry(key).or_insert_with(|| copy.clone());
+        for (_, src, _, _, synced_after_write) in a.pairs.values_mut() {
+            if std::sync::Arc::as_ptr(src) as usize == key {
+                *synced_after_write = false;
+            }
+        }
+    }
+
+    /// Determines whether [`crate::texture::alias`] must emit an inline copy at
+    /// this point in the list (`true`), or whether the prelude / an earlier
+    /// inline copy in this list already covers it (`false`).
+    pub(crate) fn alias_action(
+        &self,
+        placed: &std::sync::Arc<crate::resource::HostTexture>,
+        source: &std::sync::Arc<crate::resource::HostTexture>,
+        through: &std::sync::Arc<crate::texture::Through>,
+    ) -> bool {
+        self.has_aliases.store(true, Ordering::Relaxed);
+        let p_key = std::sync::Arc::as_ptr(placed) as usize;
+        let s_key = std::sync::Arc::as_ptr(source) as usize;
+        let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
+        let wrote_earlier = a.wrote.contains_key(&s_key);
+        let first_pair = !a.pairs.contains_key(&p_key);
+        let entry = a.pairs.entry(p_key).or_insert_with(|| {
+            (
+                placed.clone(),
+                source.clone(),
+                through.clone(),
+                !wrote_earlier,
+                false,
+            )
+        });
+        if wrote_earlier {
+            if entry.4 {
+                crate::texture::ALIAS_STATS[2].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            entry.4 = true;
+            true
+        } else {
+            if !first_pair {
+                crate::texture::ALIAS_STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        }
+    }
+
     /// Moves a title texture's host copy to `wanted` (a host state) in this
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
@@ -8234,7 +8459,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
             // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { self.list.barriers(&[barrier]) };
         }
     }
 
@@ -8463,7 +8688,50 @@ impl HostList {
                 u.twin.behind.store(left, Ordering::Relaxed);
             }
         }
-        if syncs.is_empty() {
+        if syncs.is_empty() && !self.has_aliases.load(Ordering::Relaxed) {
+            let barriers: Vec<(ID3D12Resource, u32, u32)> = states
+                .values()
+                .filter_map(|(first, last, copy)| {
+                    let real = copy.state.swap(*last, Ordering::Relaxed);
+                    (real != *first).then(|| (copy.texture.clone(), real, *first))
+                })
+                .collect();
+            return if barriers.is_empty() {
+                PlannedPrelude::None
+            } else {
+                PlannedPrelude::Barriers(barriers)
+            };
+        }
+        let mut alias_copies: Vec<(
+            std::sync::Arc<crate::resource::HostTexture>,
+            std::sync::Arc<crate::resource::HostTexture>,
+            std::sync::Arc<crate::texture::Through>,
+        )> = Vec::new();
+        if self.has_aliases.load(Ordering::Relaxed) {
+            let a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
+            for (placed, source, through, needs_prelude, _) in a.pairs.values() {
+                if *needs_prelude {
+                    let src_ver = source.write_epoch.load(Ordering::Relaxed);
+                    if placed.synced_epoch.load(Ordering::Relaxed) != src_ver {
+                        alias_copies.push((source.clone(), placed.clone(), through.clone()));
+                        placed.synced_epoch.store(src_ver, Ordering::Relaxed);
+                    } else {
+                        crate::texture::ALIAS_STATS[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            for source in a.wrote.values() {
+                source.write_epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            for (placed, source, _, _, synced_after_write) in a.pairs.values() {
+                if *synced_after_write {
+                    placed
+                        .synced_epoch
+                        .store(source.write_epoch.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+        }
+        if syncs.is_empty() && alias_copies.is_empty() {
             let barriers: Vec<(ID3D12Resource, u32, u32)> = states
                 .values()
                 .filter_map(|(first, last, copy)| {
@@ -8488,7 +8756,7 @@ impl HostList {
             };
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
+                let real = copying.get(&key).copied().unwrap_or_else(|| texture.state.load(Ordering::Relaxed));
                 copying.insert(key, state);
                 if real != state {
                     to_copy.push(transition(
@@ -8497,11 +8765,24 @@ impl HostList {
                         host_state(state),
                     ));
                     if !states.contains_key(&key) {
-                        barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
+                        texture.state.store(state, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        for (from, to, _) in &alias_copies {
+            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                let key = std::sync::Arc::as_ptr(texture) as usize;
+                let real = copying.get(&key).copied().unwrap_or_else(|| texture.state.load(Ordering::Relaxed));
+                copying.insert(key, state);
+                if real != state {
+                    to_copy.push(transition(
+                        &texture.texture,
+                        host_state(real),
+                        host_state(state),
+                    ));
+                    if !states.contains_key(&key) {
+                        texture.state.store(state, Ordering::Relaxed);
                     }
                 }
             }
@@ -8512,9 +8793,10 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && alias_copies.is_empty() {
             return PlannedPrelude::None;
         }
+        crate::texture::ALIAS_STATS[1].fetch_add(alias_copies.len() as u64, Ordering::Relaxed);
         let recorded = self
             .prelude
             .record(&prelude_pool::IDLE, |(allocator, list)| {
@@ -8523,13 +8805,16 @@ impl HostList {
                     allocator.Reset().and_then(|()| {
                         list.Reset(allocator, None)?;
                         if !to_copy.is_empty() {
-                            list.ResourceBarrier(&to_copy);
+                            emit_barriers(list, None, &to_copy);
                         }
                         for (depth, twin, colour) in &syncs {
                             record_twin_copy(list, &depth.texture, twin, *colour);
                         }
+                        for (from, to, through) in &alias_copies {
+                            crate::texture::record_alias_copy(list, &from.texture, &to.texture, through);
+                        }
                         if !barriers.is_empty() {
-                            list.ResourceBarrier(&barriers);
+                            emit_barriers(list, None, &barriers);
                         }
                         list.Close()
                     })
@@ -8562,7 +8847,7 @@ impl HostList {
                     allocator.Reset().and_then(|()| {
                         list.Reset(allocator, None)?;
                         if !transitions.is_empty() {
-                            list.ResourceBarrier(&transitions);
+                            emit_barriers(list, None, &transitions);
                         }
                         list.Close()
                     })
@@ -12710,6 +12995,182 @@ pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
                 pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
             }),
         },
+    }
+}
+
+fn state_to_enhanced_texture(
+    state: D3D12_RESOURCE_STATES,
+) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_LAYOUT) {
+    match state.0 as u32 {
+        0 => (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_LAYOUT_COMMON,
+        ),
+        0x4 => (
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        ),
+        0x8 => (
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        ),
+        0x40 | 0x80 | 0xc0 => (
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        ),
+        0x400 => (
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_LAYOUT_COPY_DEST,
+        ),
+        0x800 => (
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        ),
+        _ => (
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_LAYOUT_COMMON,
+        ),
+    }
+}
+
+/// Emits `barriers`, routing any barrier on an Enhanced-Layout `VICTORY_CAST_E5`
+/// texture (`CreateCommittedResource3`) to `ID3D12GraphicsCommandList7::Barrier`
+/// (`D3D12_TEXTURE_BARRIER`) as required by native Windows 11 D3D12.
+///
+/// # Safety
+/// Open command list; all referenced resources are live.
+pub(crate) unsafe fn emit_barriers(
+    list: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
+    barriers: &[D3D12_RESOURCE_BARRIER],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    if !crate::resource::any_castable_e5() {
+        // SAFETY: caller guarantees open list and live resources.
+        unsafe { list.ResourceBarrier(barriers) };
+        return;
+    }
+    let barrier_raw = |b: &D3D12_RESOURCE_BARRIER| -> usize {
+        // SAFETY: union variant matches `b.Type`.
+        unsafe {
+            match b.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    b.Anonymous.Transition.pResource.as_ref().map_or(0, |r| r.as_raw() as usize)
+                }
+                D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                    b.Anonymous.UAV.pResource.as_ref().map_or(0, |r| r.as_raw() as usize)
+                }
+                _ => 0,
+            }
+        }
+    };
+    if !barriers
+        .iter()
+        .any(|b| crate::resource::is_castable_e5_raw(barrier_raw(b)))
+    {
+        // SAFETY: caller guarantees open list and live resources.
+        unsafe { list.ResourceBarrier(barriers) };
+        return;
+    }
+    let owned_l7;
+    let l7 = match list7 {
+        Some(l7) => Some(l7),
+        None => {
+            owned_l7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+            owned_l7.as_ref()
+        }
+    };
+    let Some(l7) = l7 else {
+        // SAFETY: fallback when `ID3D12GraphicsCommandList7` is unavailable.
+        unsafe { list.ResourceBarrier(barriers) };
+        return;
+    };
+    let mut legacy: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    let mut enhanced: Vec<D3D12_TEXTURE_BARRIER> = Vec::new();
+    for b in barriers {
+        let raw = barrier_raw(b);
+        if crate::resource::is_castable_e5_raw(raw) {
+            // SAFETY: union variant matches `b.Type`; borrowed `pResource` is not released by `D3D12_TEXTURE_BARRIER`.
+            unsafe {
+                match b.Type {
+                    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                        let t = &b.Anonymous.Transition;
+                        let (sb, ab, lb) = state_to_enhanced_texture(t.StateBefore);
+                        let (sa, aa, la) = state_to_enhanced_texture(t.StateAfter);
+                        if lb == la && ab == aa {
+                            continue;
+                        }
+                        enhanced.push(D3D12_TEXTURE_BARRIER {
+                            SyncBefore: sb,
+                            SyncAfter: sa,
+                            AccessBefore: ab,
+                            AccessAfter: aa,
+                            LayoutBefore: lb,
+                            LayoutAfter: la,
+                            pResource: std::mem::transmute_copy(&t.pResource),
+                            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                                IndexOrFirstMipLevel: t.Subresource,
+                                NumMipLevels: 0,
+                                FirstArraySlice: 0,
+                                NumArraySlices: 0,
+                                FirstPlane: 0,
+                                NumPlanes: 0,
+                            },
+                            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                        });
+                    }
+                    D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                        let u = &b.Anonymous.UAV;
+                        enhanced.push(D3D12_TEXTURE_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                            LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                            pResource: std::mem::transmute_copy(&*u.pResource),
+                            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                NumMipLevels: 0,
+                                FirstArraySlice: 0,
+                                NumArraySlices: 0,
+                                FirstPlane: 0,
+                                NumPlanes: 0,
+                            },
+                            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                        });
+                    }
+                    _ => legacy.push(std::ptr::read(b)),
+                }
+            }
+        } else {
+            // SAFETY: `D3D12_RESOURCE_BARRIER` contains ManuallyDrop borrowed pointers; bitwise copy does not AddRef/Release.
+            legacy.push(unsafe { std::ptr::read(b) });
+        }
+    }
+    // SAFETY: open command list and live resources.
+    unsafe {
+        if !legacy.is_empty() {
+            list.ResourceBarrier(&legacy);
+        }
+        if !enhanced.is_empty() {
+            l7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: enhanced.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: enhanced.as_ptr(),
+                },
+            }]);
+        }
     }
 }
 

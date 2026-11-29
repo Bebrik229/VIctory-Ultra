@@ -195,10 +195,12 @@ unsafe fn buffer_barriers(list: &ID3D12GraphicsCommandList7, items: &[D3D12_BUFF
 ///
 /// # Safety
 /// An open list.
-unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+unsafe fn wait_for_all(host: &Host, list: &super::rec::Rec) {
     // SAFETY: the caller's.
     unsafe {
-        if enhanced_barriers(host) && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if enhanced_barriers(host)
+            && let Some(list) = list.list7()
+        {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -233,7 +235,7 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
                 }),
             },
         };
-        list.ResourceBarrier(&[alias, uav]);
+        list.barriers(&[alias, uav]);
     }
 }
 
@@ -295,10 +297,10 @@ impl HostList {
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
         let list7 = (crate::list::native_barriers() && enhanced_barriers(host))
-            .then(|| self.list.cast::<ID3D12GraphicsCommandList7>().ok())
+            .then(|| self.list.list7())
             .flatten();
         let sync_or_wait = |specs: &[(&ID3D12Resource, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS)]| unsafe {
-            if let Some(ref l7) = list7 {
+            if let Some(l7) = list7 {
                 let items: Vec<D3D12_BUFFER_BARRIER> = specs
                     .iter()
                     .map(|&(r, sb, sa, ab, aa)| buf_barrier(r, sb, sa, ab, aa))
@@ -534,10 +536,10 @@ impl HostList {
         // SAFETY: live buffer.
         let gpu = unsafe { cbv_buf.GetGPUVirtualAddress() } + cbv_off;
         let list7 = (crate::list::native_barriers() && enhanced_barriers(host))
-            .then(|| self.list.cast::<ID3D12GraphicsCommandList7>().ok())
+            .then(|| self.list.list7())
             .flatten();
         let sync_or_wait = |specs: &[(&ID3D12Resource, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS)]| unsafe {
-            if let Some(ref l7) = list7 {
+            if let Some(l7) = list7 {
                 let items: Vec<D3D12_BUFFER_BARRIER> = specs
                     .iter()
                     .map(|&(r, sb, sa, ab, aa)| buf_barrier(r, sb, sa, ab, aa))
@@ -613,11 +615,11 @@ impl HostList {
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         let list7 = (crate::list::native_barriers() && enhanced_barriers(host))
-            .then(|| self.list.cast::<ID3D12GraphicsCommandList7>().ok())
+            .then(|| self.list.list7())
             .flatten();
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            if let Some(ref l7) = list7 {
+            if let Some(l7) = list7 {
                 buffer_barriers(
                     l7,
                     &[buf_barrier(
@@ -633,8 +635,8 @@ impl HostList {
                 self.clear_uav_dirty();
             }
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
-            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            if let Some(ref l7) = list7 {
+            self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            if let Some(l7) = list7 {
                 buffer_barriers(
                     l7,
                     &[buf_barrier(
