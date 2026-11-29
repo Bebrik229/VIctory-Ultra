@@ -4302,6 +4302,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    crate::shadow::gpu_readonly_freed(at, len);
     let first = at / BLOCK;
     let clear_end = if len != 0 {
         at.saturating_add(len).div_ceil(BLOCK)
