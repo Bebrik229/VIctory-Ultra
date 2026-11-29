@@ -870,7 +870,7 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() && crate::resource::host_tiled(resource).is_none() {
+    let first = if crate::resource::held_only() {
         first
     } else {
         0
@@ -1027,7 +1027,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     };
     list.defer_texture_ready(staging.clone());
     list.defer_host(move || {
-        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
+        let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.first, staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.
@@ -2096,11 +2096,7 @@ fn mapped_texture_blocks(start: usize, end: usize) -> u64 {
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
-    // Tiled (`on_demand`) textures must stage every mip from level 0 so
-    // `record_upload` writes any newly mapped level; non-tiled textures keep
-    // per-view `first` trimming when `held_only()` is active.
     let on_demand = copy.tiled.is_some();
-    let first = if on_demand { 0 } else { first };
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))

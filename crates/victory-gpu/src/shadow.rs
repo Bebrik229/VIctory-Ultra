@@ -7092,63 +7092,131 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
 /// bytes), each with the asking that last took it; and the askings so far.
+type ExactMap = std::collections::HashMap<
+    (u64, u64),
+    (Arc<Shadow>, u64, u64),
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
 #[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+static EXACT: Mutex<(u64, Option<ExactMap>)> = Mutex::new((0, None));
+
+#[allow(clippy::type_complexity)]
+static EXACT_FREE: Mutex<(Vec<(u64, ID3D12Resource, usize, u64)>, u64)> = Mutex::new((Vec::new(), 0));
 
 /// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// A copy of the title memory `[address, address + len)` that starts at
-/// `address` itself: for a buffer view whose bytes do not start on an
-/// element of the copy its buffer has (`descriptor/host.rs` `view_home`).
-/// A host view counts its first element from its buffer's start; a console
-/// view starts at any address, and the title places views at ring
-/// positions inside its big GPU heap. Such a view was refused and its slot
-/// read zeros ("buffer view not on an element of its host copy", in every
-/// run; upstream VIctory 86a5ed6 found its meshlet culling constants and
-/// colour-bake parameter blocks among them and gives each a copy of its
-/// own bytes, as here).
-///
-/// The copy is brought up to date and written back like any other (a list
-/// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
-/// (start, bytes) for as long as a list or a slot holds it; of the others,
-/// those not asked for lately go once there are many (ring positions
-/// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
     const MANY: usize = 256;
     const LATELY: u64 = 512;
-    /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
+    const FREE_MOST: u64 = 64 << 20;
+    const REST_MS: u64 = 32;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
+    let now_ms = crate::host::now_ms();
+    let mut evicted_shadows: Vec<(Arc<Shadow>, u64)> = Vec::new();
+    {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, slot) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        let map = slot.get_or_insert_with(|| ExactMap::with_capacity_and_hasher(MANY, Default::default()));
+        if let Some((shadow, used, _)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        if map.len() >= MANY {
+            map.retain(|_, (shadow, used, cap)| {
+                let keep = Arc::strong_count(shadow) > 1
+                    || crate::host::references(&shadow.buffer) > 1
+                    || *used + LATELY > now;
+                if !keep {
+                    evicted_shadows.push((shadow.clone(), *cap));
+                }
+                keep
+            });
+        }
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
+    if !evicted_shadows.is_empty() {
+        let mut to_park = Vec::with_capacity(evicted_shadows.len());
+        for (shadow, cap) in evicted_shadows {
+            let buf = shadow.buffer.clone();
+            let ptr = shadow.data as usize;
+            drop(shadow);
+            to_park.push((cap, buf, ptr, now_ms));
+        }
+        let mut free = EXACT_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for (cap, buf, ptr, t) in to_park {
+            if free.1 + cap <= FREE_MOST {
+                free.1 += cap;
+                free.0.push((cap, buf, ptr, t));
+            }
+        }
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    let cap = len.next_multiple_of(256).max(65536).next_power_of_two();
+    let reused = {
+        let mut free = EXACT_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut picked = None;
+        let mut i = 0;
+        while i < free.0.len() {
+            let (c, ref buf, _, t) = free.0[i];
+            if c == cap && now_ms.saturating_sub(t) >= REST_MS && crate::host::references(buf) == 1 {
+                let (c, buf, ptr, _) = free.0.swap_remove(i);
+                free.1 = free.1.saturating_sub(c);
+                picked = Some((buf, ptr as *mut u8));
+                break;
+            }
+            i += 1;
+        }
+        picked
+    };
+    let (buffer, data, was_reused) = match reused {
+        Some((buf, data)) => {
+            // SAFETY: live mapped allocation of `cap >= len` bytes with no active reader.
+            unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+            (buf, data, true)
+        }
+        None => {
+            let (buf, data) = host()?.shared_buffer(cap)?;
+            crate::host::name(&buf, || format!("title view {cap:#x}"));
+            (buf, data, false)
+        }
+    };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, slot) = &mut *guard;
+    let now = *tick;
+    let map = slot.get_or_insert_with(|| ExactMap::with_capacity_and_hasher(MANY, Default::default()));
+    if let Some((existing, used, _)) = map.get_mut(&(address, len)) {
+        *used = now;
+        existing.used.store(crate::host::moment(), Ordering::Relaxed);
+        let won = existing.clone();
+        drop(guard);
+        let buf = shadow.buffer.clone();
+        let ptr = shadow.data as usize;
+        drop(shadow);
+        let mut free = EXACT_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if free.1 + cap <= FREE_MOST {
+            free.1 += cap;
+            free.0.push((cap, buf, ptr, now_ms));
+        }
+        return Some(won);
+    }
+    map.insert((address, len), (shadow.clone(), now, cap));
+    drop(guard);
+    if was_reused {
+        EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+    } else {
+        EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        OWN_MADE.fetch_add(1, Ordering::Relaxed);
+    }
     Some(shadow)
 }
 
@@ -7159,16 +7227,17 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, reused] = [0, 1, 2].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.as_ref().map_or(0, ExactMap::len);
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies made + {:.1} reused per frame, {kept} kept",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        reused as f64 / frames,
     );
 }
 

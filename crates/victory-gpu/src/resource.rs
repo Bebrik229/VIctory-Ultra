@@ -1886,20 +1886,33 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if let Some(levels) = streamed_mip_levels(r)
-            && crate::tiles::wanted()
+        let placed = shape_fits && r.host.placed.load(Relaxed);
+        let start = r.data() as u64;
+        let viewed = if placed {
+            crate::descriptor::host::first_viewed(start)
+        } else {
+            None
+        };
+        let compact = placed && held_only();
+        let sparse_levels = streamed_mip_levels(r).filter(|_| crate::tiles::wanted());
+        let can_stream = (compact || sparse_levels.is_some()) && alias_of(this).is_none();
+        // If every known view starts at a coarser level, build a compact host
+        // copy first so upload-buffer footprint shrinks and shares `pool::texture`.
+        let mut base = 0;
+        if can_stream && compact {
+            let first = r.host.wanted.load(Relaxed).min(viewed.unwrap_or(u32::MAX));
+            if first != u32::MAX {
+                base = base_level(&r.desc, first);
+            }
+        }
+        if can_stream
+            && base == 0
+            && let Some(levels) = sparse_levels
         {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
-            let start = r.data() as u64;
-            // What the upload can read: a console layout, no XOR mode
-            // (`crate::texture` `staging`).
-            let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
-            let partly = readable
-                && bytes >= crate::tiles::floor()
-                && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
-                    || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
-                    || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly {
+            let readable = texture_layout(&r.desc)
+                .is_some_and(|t| t.planes.len() == 1 && !t.planes[0].layout.desc.swizzle.xor());
+            let reserved = if bytes >= crate::tiles::floor() && readable {
                 host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _)| t)
             } else {
                 None
@@ -1908,23 +1921,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 .as_ref()
                 .zip(crate::host::host())
                 .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, levels));
-            // (Both or neither: a reserved texture the card will not cut
-            // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
                 tiled = cut;
                 texture = reserved;
-            }
-        }
-        // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them, for textures not made tiled above (such
-        // as those under `tiles::floor()`).
-        let mut base = 0;
-        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
-            let wanted = r.host.wanted.load(Relaxed);
-            let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
             }
         }
         let (texture, cast_state) = match texture {
@@ -2032,35 +2031,32 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    texture_room(memory, || crate::pool::texture_room().saturating_add(crate::tiles::free_bytes())) != 0
+}
+
+#[cfg(windows)]
+fn texture_room(memory: Option<[u64; 4]>, reusable: impl FnOnce() -> u64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+        mb.trim().parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
     });
-    // (With the tiles of the copies made level by level, whose own bytes
-    // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
-        return filled < limit;
+        return limit.saturating_sub(filled);
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
-    if filled < floor {
-        return true;
-    }
     match memory {
-        // What is kept for card copies of title buffers not made yet
-        // (`crate::shadow::card_room_kept`) and for the render targets a
-        // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()))
+            let used = used
+                .saturating_sub(reusable())
                 .saturating_add(crate::shadow::card_room_kept())
-                .saturating_add(targets_room_kept())
-                < budget / 100 * room_percent()
+                .saturating_add(targets_room_kept());
+            room_line(budget).saturating_sub(used).max(floor.saturating_sub(filled))
         }
-        None => filled < WITHOUT_BUDGET,
+        None => WITHOUT_BUDGET.saturating_sub(filled),
     }
 }
 
@@ -3486,11 +3482,12 @@ impl OnDemand {
     /// free tiles in the tile pool.
     /// Returns whether a level is still without its tiles: the caller
     /// records the upload again later.
-    pub(crate) fn uploaded(&self, held: u32, memory: u64) -> bool {
+    pub(crate) fn uploaded(&self, held: u32, first: u32, memory: u64) -> bool {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        let allowance = texture_room(crate::host::host().and_then(|h| h.video_memory()), crate::tiles::free_bytes);
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, first, allowance);
         if tiled.try_queue_reclaim() {
             PENDING_TILE_RECLAIM
                 .lock()

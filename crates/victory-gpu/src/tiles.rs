@@ -390,6 +390,8 @@ struct Given {
     /// Timestamp (`host::now_ms`, >= 1) when a mapped standard level first
     /// became unheld and strictly above `shown`, or 0.
     unheld_since: Vec<u64>,
+    /// Levels initialized by an upload or a card write.
+    ready: u32,
 }
 
 /// A host texture made without memory, and the tiles its levels have been
@@ -482,6 +484,7 @@ impl Tiled {
                 level_runs: vec![Vec::new(); standard_count],
                 packed_runs: Vec::new(),
                 unheld_since: vec![0; standard_count],
+                ready: 0,
             }),
             standard,
             packed: packed_tiles,
@@ -509,10 +512,10 @@ impl Tiled {
     /// whether a level named is still without tiles (no room, or no heap
     /// could be had): the caller has the upload recorded again later, or
     /// the level would stay empty until the title writes the texture.
-    pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, room: bool) -> (bool, bool) {
+    pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, first: u32, allowance: u64) -> (bool, bool) {
         match host() {
             Some(host) => {
-                let res = self.uploaded_on(host.queue(), &host.device, texture, held, room);
+                let res = self.uploaded_on(host.queue(), &host.device, texture, held, first, allowance);
                 if let Some(lease) = self.reclaim_unheld_on(host.queue(), texture, crate::host::now_ms().max(1)) {
                     crate::host::retire(lease);
                 }
@@ -529,29 +532,21 @@ impl Tiled {
         device: &ID3D12Device,
         texture: &ID3D12Resource,
         held: u32,
-        room: bool,
+        first: u32,
+        allowance: u64,
     ) -> (bool, bool) {
         let held = held & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
-        // The levels the card itself writes are few and are not kept
-        // waiting: a write of the card's into no memory is lost. When out of
-        // room, still grant the tiny packed tail levels (typically 1 tile /
-        // 64 KiB) from existing pool heaps so surfaces render blurry instead
-        // of gray while large standard levels wait for room.
-        let first_packed = self.standard.len() as u32;
-        let packed_mask = if self.packed > 0 && first_packed < 32 {
-            self.every_level() & !((1u32 << first_packed) - 1)
-        } else {
-            0
-        };
-        let may = if room { named } else { card | (held & packed_mask) };
-        let allow_new_heap = if room { named } else { card };
-        let changed = self.give_locked(&mut given, queue, device, texture, named, may, allow_new_heap);
-        let missing = self.without_locked(&given, named) != 0;
-        (changed, missing)
+        let covered = u32::MAX.checked_shl(first).unwrap_or(0);
+        let uploaded = held & covered;
+        self.give_locked(&mut given, queue, device, texture, uploaded, allowance);
+        let missing = self.without_locked(&given, uploaded);
+        given.ready = (given.ready & named & !covered) | (uploaded & !missing) | card;
+        let changed = self.show_locked(&mut given, named);
+        (changed, missing != 0)
     }
 
     /// Whether any mapped standard level is waiting to be reclaimed.
@@ -662,6 +657,7 @@ impl Tiled {
             STATS[12].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
             given.levels[level] = false;
             given.unheld_since[level] = 0;
+            given.ready &= !bit;
             freed.append(&mut given.level_runs[level]);
         }
         self.pending_reclaim.store(still_pending, Ordering::Relaxed);
@@ -681,6 +677,7 @@ impl Tiled {
             *has = false;
         }
         given.packed = false;
+        given.ready = 0;
         TileLease(all)
     }
 
@@ -712,20 +709,13 @@ impl Tiled {
         let claimed = self.claimed.load(Ordering::Relaxed);
         let already = levels & !self.without_locked(&given, levels);
         let safe = already | (levels & claimed);
-        let changed = self.give_locked(
-            &mut given,
-            queue,
-            device,
-            texture,
-            prev | safe | self.held.load(Ordering::Relaxed),
-            safe,
-            safe,
-        );
+        self.give_locked(&mut given, queue, device, texture, safe, u64::MAX);
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
         // dropped, so neither `card` nor `claimed` should keep it.
         let without = self.without_locked(&given, levels);
         let backed = safe & !without;
+        given.ready |= backed;
         if backed != 0 {
             self.card.fetch_or(backed, Ordering::Relaxed);
         }
@@ -733,7 +723,7 @@ impl Tiled {
         if unclaim != 0 {
             self.unclaim(unclaim);
         }
-        changed
+        self.show_locked(&mut given, prev | backed | self.held.load(Ordering::Relaxed))
     }
 
     /// The bits of the levels that get their tiles with level `level`:
@@ -810,40 +800,49 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may, may)
+        let written = named & may;
+        self.give_locked(&mut given, queue, device, texture, written, u64::MAX);
+        given.ready |= written & !self.without_locked(&given, written);
+        self.show_locked(&mut given, named)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn give_locked(
         &self,
         given: &mut Given,
         queue: &ID3D12CommandQueue,
         device: &ID3D12Device,
         texture: &ID3D12Resource,
-        named: u32,
         may: u32,
-        allow_new_heap: u32,
-    ) -> bool {
-        let has = |level: u32| level < 32 && named & (1 << level) != 0;
-        let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
-        let new_heap = |level: u32| level < 32 && allow_new_heap & (1 << level) != 0;
+        mut allowance: u64,
+    ) {
+        let now = |level: u32| level < 32 && may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
         // Map coarsest / packed tail levels first so the texture always gets a
-        // sharp-as-possible fallback even if a fine mip hits a full pool.
-        let mut wanted: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
+        // fallback even when budget is insufficient for its finest level.
+        let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
-            let allow = (first_packed..self.levels).any(|l| now(l) && new_heap(l));
-            wanted.push((first_packed, self.packed, None, allow));
+            wanted.push((first_packed, self.packed, None));
         }
         for level in (0..first_packed).rev() {
             if !given.levels[level as usize] && now(level) {
-                wanted.push((level, self.standard[level as usize], Some(level as usize), new_heap(level)));
+                wanted.push((level, self.standard[level as usize], Some(level as usize)));
             }
         }
-        for (subresource, tiles, level, allow) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles, allow) else {
+        let budgeted = allowance != u64::MAX;
+        for (subresource, tiles, level) in wanted {
+            let bytes = u64::from(tiles) * TILE;
+            if bytes > allowance {
+                break;
+            }
+            let Some((heap, index, runs)) = take(device, tiles, true) else {
+                if budgeted {
+                    break;
+                }
                 continue;
             };
+            if budgeted {
+                allowance -= bytes;
+            }
             let at = D3D12_TILED_RESOURCE_COORDINATE {
                 X: 0,
                 Y: 0,
@@ -854,16 +853,13 @@ impl Tiled {
                 NumTiles: tiles,
                 ..Default::default()
             };
-            // One region, the subresource's tiles in order, on as many
-            // ranges of the heap as the runs taken.
             let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
             let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
             let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
             let began = std::time::Instant::now();
             // SAFETY: a live reserved texture and a live heap of ours; one
             // region of `tiles` tiles from the subresource's first tile;
-            // `runs.len()` ranges whose counts add up to `tiles`, in three
-            // arrays of that length that live through the call.
+            // `runs.len()` ranges whose counts add up to `tiles`.
             unsafe {
                 queue.UpdateTileMappings(
                     texture,
@@ -898,14 +894,12 @@ impl Tiled {
             STATS[2].fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
             STATS[5].fetch_add(1, Ordering::Relaxed);
         }
-        let with_tiles = |level: u32| {
-            if level < first_packed {
-                given.levels[level as usize]
-            } else {
-                given.packed
-            }
-        };
-        let shown = (0..self.levels).find(|&level| has(level) && with_tiles(level)).unwrap_or(u32::MAX);
+    }
+
+    fn show_locked(&self, given: &mut Given, named: u32) -> bool {
+        let ready = given.ready & named;
+        let shown = if ready == 0 { u32::MAX } else { ready.trailing_zeros() };
+        let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now_ms = crate::host::now_ms().max(1);
         let mut pending = 0u32;
         for level in 0..self.standard.len() {
@@ -1714,23 +1708,23 @@ void look() {
                 assert!(all(bytes, want), "{what}: level {level} reads {bytes:?}, wanted {want}");
             }
         };
-        let first_packed = tiled.standard.len() as u32;
-        let (_changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), false);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), 0, 0);
         rig.check("an upload without room");
-        assert_eq!(waiting, first_packed > 3, "without room standard levels wait, packed ones do not");
-        assert_eq!(tiled.has_tiles(3), first_packed <= 3, "a standard level 3 must wait without room");
+        assert!(!changed && waiting, "without room: changed {changed}, waiting {waiting}");
+        assert_eq!(tiled.given_bytes(), 0, "without room no tile is given");
+        assert_eq!(tiled.first_shown(), None);
         read_as_given(rig, "without room");
         // Asked again with room: the same levels get theirs.
-        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), true);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(3), 0, u64::MAX);
         rig.check("the upload again, with room");
-        assert!(changed == (first_packed > 3 || tiled.first_shown() != Some(3)) || !waiting, "with room: changed {changed}, waiting {waiting}");
+        assert!(changed && !waiting, "with room: changed {changed}, waiting {waiting}");
         assert!(tiled.has_tiles(3) && !tiled.has_tiles(2));
         assert_eq!(tiled.first_shown(), Some(3));
         read_as_given(rig, "with room");
         // More levels held and no room again: the ones that have tiles
         // are brought up to date, the new ones wait, the view stays.
         let before = tiled.given_bytes();
-        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), false);
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), 0, 0);
         rig.check("more levels held, without room");
         assert!(!changed && waiting, "more levels without room: changed {changed}, waiting {waiting}");
         assert_eq!(tiled.given_bytes(), before);
@@ -1745,10 +1739,34 @@ void look() {
         assert_eq!(tiled.first_shown(), Some(0));
         assert_eq!(tiled.claim(1 << 0), 0, "a level with tiles is not claimed again");
         // With room everything held gets its tiles.
-        let (_, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), true);
+        let (_, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, from_level(1), 0, u64::MAX);
         rig.check("the last upload, with room");
         assert!(!waiting && tiled.whole());
         read_as_given(rig, "everything given");
+    }
+
+    fn partial_uploads_map_and_expose_only_initialized_levels(rig: &mut Rig) {
+        rig.step = "partial staging and a budget for only the coarsest tile group";
+        let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
+        let (texture, tiled) = rig.reserved(&desc);
+        let last = u32::from(LEVELS) - 1;
+        let coarse_tiles = if tiled.packed != 0 { tiled.packed } else { tiled.standard[last as usize] };
+        let coarse_bytes = u64::from(coarse_tiles) * TILE;
+        let held = tiled.every_level();
+        let (changed, waiting) = tiled.uploaded_on(&rig.queue, &rig.device, &texture, held, last, u64::MAX);
+        assert!(changed && !waiting);
+        assert_eq!(tiled.given_bytes(), coarse_bytes);
+        assert_eq!(tiled.first_shown(), Some(last), "unwritten packed mips stay hidden");
+
+        let (other, budgeted) = rig.reserved(&desc);
+        let (changed, waiting) = budgeted.uploaded_on(&rig.queue, &rig.device, &other, held, 0, coarse_bytes);
+        assert!(changed && waiting);
+        assert_eq!(budgeted.given_bytes(), coarse_bytes);
+        assert_eq!(budgeted.first_shown(), Some(budgeted.with_level(last).trailing_zeros()));
+        let (_, waiting) = budgeted.uploaded_on(&rig.queue, &rig.device, &other, held, 0, u64::MAX);
+        assert!(!waiting);
+        assert_eq!(budgeted.first_shown(), Some(0));
+        rig.check("partial and budgeted mip mappings");
     }
 
     fn a_claim_given_up_is_made_again(rig: &mut Rig) {
@@ -1784,6 +1802,7 @@ void look() {
         a_reused_tile_reads_as_written(&mut rig);
         a_level_on_several_ranges(&mut rig);
         a_full_card_keeps_new_levels_waiting(&mut rig);
+        partial_uploads_map_and_expose_only_initialized_levels(&mut rig);
         a_claim_given_up_is_made_again(&mut rig);
         if the_view_starts_at_the_first_level_with_tiles(&mut rig).is_none() {
             eprintln!("the view test's shader or objects could not be made; that part was skipped");
@@ -1900,6 +1919,7 @@ void look() {
                 level_runs: vec![Vec::new(); 2],
                 packed_runs: Vec::new(),
                 unheld_since: vec![0; 2],
+                ready: 0,
             }),
             shown: AtomicU32::new(u32::MAX),
             held: AtomicU32::new(0),
@@ -1914,10 +1934,8 @@ void look() {
         assert_eq!(tiled.card.load(Ordering::Relaxed), 0, "failed tile allocation must not poison `card`");
         assert_eq!(tiled.first_shown(), None);
         assert_eq!(tiled.claim(1 << 0), 1 << 0, "failed level must be unclaimed");
-        // Even if level 0 later becomes allocatable, an upload with `room == false`
-        // that does not hold level 0 must not treat level 0 as card-owned.
         tiled.standard[0] = 1;
-        let (changed, waiting) = tiled.uploaded_on(host.queue(), &host.device, &tex, 1 << 1, false);
+        let (changed, waiting) = tiled.uploaded_on(host.queue(), &host.device, &tex, 1 << 1, 0, 0);
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
