@@ -29,10 +29,23 @@ pub(super) fn own() -> bool {
 
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
+/// Distinct destination buffers scattered in a single compute dispatch.
+const SLOTS: usize = 8;
+/// Maximum words dispatched in one `SCATTER` invocation.
+const MOST_WORDS: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+
+/// Packs `(slot, byte_offset)` into the first word of a pair: `slot` in bits 29..31 (`0..8`),
+/// `byte_offset / 4` in bits 0..29 (up to `2 GiB` per buffer, 4-byte aligned).
+#[inline]
+fn pack_pair_dest(slot: u32, byte_offset: usize) -> u32 {
+    debug_assert!(slot < SLOTS as u32);
+    debug_assert!(byte_offset < (1 << 31) && byte_offset.is_multiple_of(4));
+    (slot << 29) | ((byte_offset >> 2) as u32)
+}
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
+    len <= SHORT && at.saturating_add(len) <= (1 << 31) && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -61,16 +74,34 @@ pub(crate) fn words_under() -> bool {
 }
 
 const SCATTER: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
-cbuffer Part : register(b0) { uint at; uint count; };
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7)"
+cbuffer Part : register(b0) { uint count; };
 ByteAddressBuffer pairs : register(t0);
-RWByteAddressBuffer card : register(u0);
+RWByteAddressBuffer c0 : register(u0);
+RWByteAddressBuffer c1 : register(u1);
+RWByteAddressBuffer c2 : register(u2);
+RWByteAddressBuffer c3 : register(u3);
+RWByteAddressBuffer c4 : register(u4);
+RWByteAddressBuffer c5 : register(u5);
+RWByteAddressBuffer c6 : register(u6);
+RWByteAddressBuffer c7 : register(u7);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= count) return;
-    uint2 p = pairs.Load2(at + id.x * 8u);
-    card.Store(p.x, p.y);
+    uint2 p = pairs.Load2(id.x * 8u);
+    uint s = p.x >> 29u;
+    uint o = (p.x & 0x1fffffffu) << 2u;
+    [branch] switch (s) {
+        case 0u: c0.Store(o, p.y); break;
+        case 1u: c1.Store(o, p.y); break;
+        case 2u: c2.Store(o, p.y); break;
+        case 3u: c3.Store(o, p.y); break;
+        case 4u: c4.Store(o, p.y); break;
+        case 5u: c5.Store(o, p.y); break;
+        case 6u: c6.Store(o, p.y); break;
+        default: c7.Store(o, p.y); break;
+    }
 }
 "#;
 
@@ -174,16 +205,91 @@ pub(super) fn give_back(memory: Memory) {
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), and its pairs (where in the memory, how many).
+/// bytes), and its pairs (where in the memory, how many, slot index `0..SLOTS`).
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
-    pairs: (u64, u32),
+    pairs: (u64, u32, u32),
+}
+
+/// One batched `SCATTER` compute dispatch covering up to [`SLOTS`] buffers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScatterBatch {
+    at: u64,
+    words: u32,
+    uavs: [usize; SLOTS],
+    count: usize,
+}
+
+/// Plans `ScatterBatch`es and per-copy `(pair_byte_offset, words, slot)` assignments.
+fn plan_scatter_batches(word_counts: &[usize], start_at: u64) -> (Vec<(u64, u32, u32)>, Vec<ScatterBatch>, u64) {
+    let mut at = start_at.next_multiple_of(16);
+    let mut pairs_meta = Vec::with_capacity(word_counts.len());
+    let mut batches: Vec<ScatterBatch> = Vec::with_capacity(word_counts.len().div_ceil(SLOTS));
+    let mut cur = ScatterBatch {
+        at,
+        words: 0,
+        uavs: [0; SLOTS],
+        count: 0,
+    };
+    let flush = |cur: &mut ScatterBatch, batches: &mut Vec<ScatterBatch>, at: &mut u64| {
+        if cur.count > 0 && cur.words > 0 {
+            batches.push(cur.clone());
+            *at = (*at).next_multiple_of(16);
+        }
+        cur.at = *at;
+        cur.words = 0;
+        cur.uavs = [0; SLOTS];
+        cur.count = 0;
+    };
+    for (idx, &words) in word_counts.iter().enumerate() {
+        if words == 0 {
+            pairs_meta.push((at, 0, 0));
+            continue;
+        }
+        if words > MOST_WORDS as usize {
+            flush(&mut cur, &mut batches, &mut at);
+            let copy_at = at;
+            let mut rem = words;
+            let mut sub_at = copy_at;
+            while rem > 0 {
+                let n = rem.min(MOST_WORDS as usize) as u32;
+                let mut uavs = [0; SLOTS];
+                uavs[0] = idx;
+                batches.push(ScatterBatch {
+                    at: sub_at,
+                    words: n,
+                    uavs,
+                    count: 1,
+                });
+                sub_at += u64::from(n) * 8;
+                rem -= n as usize;
+            }
+            at = sub_at.next_multiple_of(16);
+            cur.at = at;
+            pairs_meta.push((copy_at, words.min(u32::MAX as usize) as u32, 0));
+            continue;
+        }
+        let w32 = words as u32;
+        if cur.count == SLOTS || cur.words.saturating_add(w32) > MOST_WORDS {
+            flush(&mut cur, &mut batches, &mut at);
+        }
+        let slot = cur.count as u32;
+        cur.uavs[cur.count] = idx;
+        cur.count += 1;
+        cur.words += w32;
+        let copy_at = at;
+        at += u64::from(w32) * 8;
+        pairs_meta.push((copy_at, w32, slot));
+    }
+    flush(&mut cur, &mut batches, &mut at);
+    (pairs_meta, batches, at)
 }
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    batches: Vec<ScatterBatch>,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -197,7 +303,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // them in a word may be the card's.)
     let short = |a: usize, b: usize| short(a, b - a);
     let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
+    let mut all_runs: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(dirty.len());
+    let mut copy_words: Vec<usize> = Vec::with_capacity(dirty.len());
     let mut chunk_words: Vec<usize> = Vec::with_capacity(dirty.len() * 2);
     let mut total_runs = 0usize;
     for (_, ranges) in dirty {
@@ -225,32 +332,39 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             chunk_words.push(in_chunk);
         }
         total_runs += runs.len();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        all_runs.push(runs);
+        copy_words.push(words);
     }
-    if at == 0 {
+    let (pairs_meta, batches, total_at) = plan_scatter_batches(&copy_words, at);
+    if total_at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let copies: Vec<Copy> = all_runs
+        .into_iter()
+        .zip(pairs_meta)
+        .map(|(runs, pairs)| Copy { runs, pairs })
+        .collect();
+    let memory = memory(host, total_at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_runs);
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::with_capacity(chunk_words.len());
+    let mut work: Vec<(usize, &[(usize, usize)], usize, u32)> = Vec::with_capacity(chunk_words.len());
     let mut chunk_idx = 0usize;
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
+        let slot = copy.pairs.2;
         for chunk in ranges.chunks(RUNS_AT_A_TIME) {
             let words = chunk_words[chunk_idx];
             chunk_idx += 1;
             if words > 0 {
-                work.push((from, chunk, to));
+                work.push((from, chunk, to, slot));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, slot) = work[i];
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges {
             if !short(a, b) {
@@ -263,7 +377,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 // pair, a piece of work's behind the last one's.
                 unsafe {
                     let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
+                    to.write([pack_pair_dest(slot, offset), word]);
                     to = to.add(1);
                 }
             }
@@ -272,10 +386,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     crate::land::each_under(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(copy_words.iter().map(|&w| w as u64).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own {
+        memory,
+        copies,
+        batches,
+    })
 }
 
 impl Own {
@@ -295,14 +413,15 @@ impl Own {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let (mut first, mut last) = (Vec::new(), Vec::new());
+        let (mut first, mut last) = (Vec::with_capacity(dirty.len()), Vec::with_capacity(dirty.len()));
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
             }
+            let has_pairs = copy.pairs.1 > 0;
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            if has_pairs {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -311,7 +430,7 @@ impl Own {
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && (!copy.runs.is_empty() || has_pairs)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -322,23 +441,24 @@ impl Own {
                 list.ResourceBarrier(&first);
             }
             if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+                && !self.batches.is_empty()
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
+                let mem_va = self.memory.buffer.GetGPUVirtualAddress();
+                for batch in &self.batches {
+                    list.SetComputeRootShaderResourceView(1, mem_va + batch.at);
+                    let fallback_va = dirty[batch.uavs[0]].0.buffer.GetGPUVirtualAddress();
+                    for s in 0..SLOTS {
+                        let va = if s < batch.count {
+                            dirty[batch.uavs[s]].0.buffer.GetGPUVirtualAddress()
+                        } else {
+                            fallback_va
+                        };
+                        list.SetComputeRootUnorderedAccessView(2 + s as u32, va);
                     }
+                    list.SetComputeRoot32BitConstant(0, batch.words, 0);
+                    list.Dispatch(batch.words.div_ceil(64), 1, 1);
                 }
             }
             if !last.is_empty() {
@@ -350,5 +470,43 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_pair_dest_roundtrips_slot_and_2gib_offset() {
+        for slot in 0..SLOTS as u32 {
+            for &off in &[0usize, 4, 252, 0x10_0000, (1 << 31) - 4] {
+                let packed = pack_pair_dest(slot, off);
+                assert_eq!(packed >> 29, slot);
+                assert_eq!(((packed & 0x1fff_ffff) as usize) << 2, off);
+            }
+        }
+        assert!(short(0, 256));
+        assert!(short((1 << 31) - 256, 256));
+        assert!(!short((1 << 31) - 252, 256));
+    }
+
+    #[test]
+    fn plan_scatter_batches_packs_eight_copies_per_dispatch() {
+        let counts = [10usize, 0, 20, 30, 40, 50, 60, 70, 80, 90];
+        let (meta, batches, end_at) = plan_scatter_batches(&counts, 12);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].at, 16);
+        assert_eq!(batches[0].count, 8);
+        assert_eq!(batches[0].words, 10 + 20 + 30 + 40 + 50 + 60 + 70 + 80);
+        assert_eq!(batches[0].uavs, [0, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(meta[0], (16, 10, 0));
+        assert_eq!(meta[2], (16 + 80, 20, 1));
+        assert_eq!(meta[8], (16 + 280 * 8, 80, 7));
+        assert_eq!(batches[1].at, (16 + 360 * 8u64).next_multiple_of(16));
+        assert_eq!(batches[1].count, 1);
+        assert_eq!(batches[1].words, 90);
+        assert_eq!(batches[1].uavs[0], 9);
+        assert_eq!(end_at, (batches[1].at + 90 * 8).next_multiple_of(16));
     }
 }
