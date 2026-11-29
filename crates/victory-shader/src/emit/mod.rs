@@ -83,7 +83,9 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod barriers;
 mod bitcode;
+mod bounded;
 mod container;
 mod hash;
 #[cfg(all(test, windows))]
@@ -103,6 +105,9 @@ mod permlane_tests;
 mod rect;
 mod sampler;
 mod shader;
+pub mod speed;
+#[cfg(test)]
+mod speed_tests;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -615,6 +620,14 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_retried(container);
+    if first.is_err() && speed::any() {
+        return speed::without(|| translate_retried(container));
+    }
+    first
+}
+
+fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -1042,6 +1055,7 @@ fn emit_forms(
                 c.digest,
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
+                    | [0xeb, 0x1c, 0x06, 0x2c, 0xf6, 0xb4, 0x91, 0xb7, 0xf4, 0xaf, 0xa6, 0x5b, 0xd8, 0x1f, 0x0e, 0x48]
             );
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
@@ -1052,6 +1066,10 @@ fn emit_forms(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
+        let safe_single_wave = wide_option.is_none()
+            && !wide_on
+            && !driver_loop
+            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // Where an approximate form below translates the program, the paired form
         // ([`paired`]) is tried first: it runs each console wave as one host wave and gives
         // what the console's 64 lanes compute, at no barrier but the entry's; the approximate
@@ -1097,7 +1115,7 @@ fn emit_forms(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
+                if wide_on || driver_loop || safe_single_wave {
                     // (portB) cool_fox turns this barrier form on by itself for two archived
                     // kernels and the driver's active-lane loops; with
                     // `VICTORY_WAVE_PAIRS_FIRST=1` the paired form (exact, no barriers inside
@@ -1119,7 +1137,14 @@ fn emit_forms(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop);
+                        let mode = if wide_on {
+                            WidenMode::All
+                        } else if driver_loop {
+                            WidenMode::DriverLoop
+                        } else {
+                            WidenMode::SafeSingleWave
+                        };
+                        let again = widen(c, native, base, why, mode);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again;
@@ -1207,7 +1232,7 @@ fn emit_forms(
         if !wide_on && !driver_loop && wide_last {
             let bases = [forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)];
             if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, false);
+                let again = widen(c, native, base, why, WidenMode::All);
                 report("wave-wide branches (last resort)", &again);
                 if done(&again) {
                     return again;
@@ -1224,7 +1249,7 @@ fn emit_forms(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All);
             match again {
                 Ok((_, wave)) if !too_wide(wave) => again,
                 _ => emit_program(c, native, p, st, io, res),
@@ -1318,6 +1343,132 @@ fn split_choices(
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WidenMode {
+    All,
+    SafeSingleWave,
+    DriverLoop,
+}
+
+fn safe_single_wave_widen(
+    p: &ir::Program,
+    st: &structure::Structured,
+    rpo: &[usize],
+    needs: &[usize],
+    more: &[usize],
+    why: bool,
+) -> bool {
+    let n = p.blocks.len();
+    for &b in more {
+        if matches!(
+            p.blocks[b].exit,
+            ir::Exit::Branch { taken, not_taken } if rpo[taken] <= rpo[b] || rpo[not_taken] <= rpo[b]
+        ) {
+            if why {
+                eprintln!("WAVE64-WIDE stopped: back-edge branch B{b} in safe single-wave mode");
+            }
+            return false;
+        }
+    }
+    let mut succ = vec![Vec::new(); n];
+    let mut pred = vec![Vec::new(); n];
+    let mut back_edges = Vec::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if rpo[b] == usize::MAX {
+            continue;
+        }
+        match blk.exit {
+            ir::Exit::Jump(t) => {
+                succ[b].push(t);
+                pred[t].push(b);
+                if rpo[t] <= rpo[b] {
+                    back_edges.push((b, t));
+                }
+            }
+            ir::Exit::Branch { taken, not_taken } => {
+                succ[b].push(taken);
+                succ[b].push(not_taken);
+                pred[taken].push(b);
+                pred[not_taken].push(b);
+                if rpo[taken] <= rpo[b] {
+                    back_edges.push((b, taken));
+                }
+                if rpo[not_taken] <= rpo[b] {
+                    back_edges.push((b, not_taken));
+                }
+            }
+            ir::Exit::End | ir::Exit::Indirect => {}
+        }
+    }
+    if back_edges.is_empty() {
+        return true;
+    }
+    let is_strictly_uniform = |u: usize| -> bool {
+        match st.exits[u] {
+            structure::LaneExit::Jump(_) => true,
+            structure::LaneExit::Branch { when, .. } => {
+                st.wave_any[u].is_none()
+                    && st
+                        .bools
+                        .support(when)
+                        .iter()
+                        .all(|a| matches!(a, structure::Atom::Uniform(_)))
+            }
+            structure::LaneExit::End | structure::LaneExit::Indirect => false,
+        }
+    };
+    let mut in_loop = vec![false; n];
+    let mut stack = Vec::new();
+    for &(latch, header) in &back_edges {
+        in_loop.fill(false);
+        in_loop[header] = true;
+        stack.clear();
+        if !in_loop[latch] {
+            in_loop[latch] = true;
+            stack.push(latch);
+        }
+        while let Some(v) = stack.pop() {
+            for &pr in &pred[v] {
+                if !in_loop[pr] {
+                    in_loop[pr] = true;
+                    stack.push(pr);
+                }
+            }
+        }
+        if !needs.iter().chain(more.iter()).any(|&b| in_loop[b]) {
+            continue;
+        }
+        for u in 0..n {
+            if !in_loop[u] {
+                continue;
+            }
+            if u != header && pred[u].iter().any(|&pr| !in_loop[pr]) {
+                if why {
+                    eprintln!("WAVE64-WIDE stopped: irreducible loop H=B{header} entry at B{u}");
+                }
+                return false;
+            }
+            if matches!(st.exits[u], structure::LaneExit::End | structure::LaneExit::Indirect) {
+                if why {
+                    eprintln!("WAVE64-WIDE stopped: end/indirect inside loop H=B{header} at B{u}");
+                }
+                return false;
+            }
+            let exits_or_back = succ[u].iter().any(|&t| !in_loop[t] || rpo[t] <= rpo[u]);
+            if exits_or_back && !is_strictly_uniform(u) {
+                if why {
+                    let nm = p.blocks[u].insts.last().map_or("?", |i| i.name());
+                    eprintln!(
+                        "WAVE64-WIDE stopped: non-uniform loop control at B{u}({nm}) in loop H=B{header}..B{latch}"
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -1330,7 +1481,7 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
-    active_loop_only: bool,
+    mode: WidenMode,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -1348,6 +1499,14 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    let rpo = (mode == WidenMode::SafeSingleWave).then(|| {
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut idx = vec![usize::MAX; p.blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            idx[b] = i;
+        }
+        idx
+    });
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
@@ -1393,7 +1552,12 @@ fn widen(
             }
             return r;
         }
-        if active_loop_only {
+        if let Some(rpo) = &rpo
+            && !safe_single_wave_widen(p, &st, rpo, &needs, &more, why)
+        {
+            return r;
+        }
+        if mode == WidenMode::DriverLoop {
             // Only a single backward branch on the SCC just set by
             // s_andn2_wrexec_b64. This instruction restricts EXEC to the
             // unfinished lanes. The guest repeats the loop if *either*

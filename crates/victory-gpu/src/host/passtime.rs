@@ -33,8 +33,8 @@ const CHUNKS: usize = 32;
 /// Frame ring capacity and completion lag before reporting.
 const RING: usize = 256;
 const LAG: u64 = 8;
-/// Submission bracket pairs in ring.
-const SUBMISSIONS: usize = 512;
+/// Submission bracket pairs in ring (`> 1024` max `VICTORY_LATE_WAIT` flights).
+const SUBMISSIONS: usize = 2048;
 /// Top shader/pipeline entries logged per line.
 const TOP: usize = 30;
 
@@ -828,11 +828,28 @@ fn submission_slow() -> Option<(ID3D12CommandList, ID3D12CommandList)> {
         })
         .as_mut()?;
     let pair = brackets.next;
-    brackets.next = (pair + 1) % SUBMISSIONS;
     if brackets.frames[pair] != 0 {
-        with_tally(|tally| tally.unread += 1);
+        // Check whether GPU already wrote both timestamps since last sweep; if
+        // still in flight (`from == 0 || to == 0`), never re-submit the same
+        // closed ID3D12CommandList concurrently (D3D12 simultaneous-execution
+        // device removal).
+        // SAFETY: `2 * SUBMISSIONS` u64 slots in shared readback buffer.
+        let (from, to) = unsafe {
+            (
+                brackets.at(pair).read_volatile(),
+                brackets.at(SUBMISSIONS + pair).read_volatile(),
+            )
+        };
+        if from == 0 || to == 0 {
+            with_tally(|tally| tally.full += 1);
+            return None;
+        }
+        let frame = brackets.frames[pair];
+        with_tally(|tally| tally.submission(frame, from, to));
+        brackets.frames[pair] = 0;
     }
-    // SAFETY: ring slot reused 512 submissions later.
+    brackets.next = (pair + 1) % SUBMISSIONS;
+    // SAFETY: bracket command list at `pair` is guaranteed idle on GPU.
     unsafe {
         brackets.at(pair).write_volatile(0);
         brackets.at(SUBMISSIONS + pair).write_volatile(0);

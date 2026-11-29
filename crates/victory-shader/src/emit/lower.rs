@@ -493,6 +493,10 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// With [`super::speed::HOIST`]: each IR block's immediate dominator
+    /// (empty otherwise): handles and stride words of a descriptor are made
+    /// at the end of the block that loaded it ([`Self::hoist_block`]).
+    idom: Vec<usize>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -520,6 +524,9 @@ struct Lower<'a> {
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
     fence_only: HashSet<usize>,
+    /// With [`super::speed::NARROW_BARRIER`]: the UAV fence each compute
+    /// `s_barrier` needs (`barriers::uav_fences`), by site; empty otherwise.
+    barrier_uav: HashMap<Site, u32>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -1836,6 +1843,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             strides: HashMap::new(),
+            idom: Vec::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -1871,6 +1879,7 @@ impl<'a> Lower<'a> {
             sums64: HashMap::new(),
             no_barrier,
             fence_only,
+            barrier_uav: HashMap::new(),
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2636,9 +2645,22 @@ impl<'a> Lower<'a> {
             }
         }
         self.find_coherent();
+        if super::speed::on(super::speed::NARROW_BARRIER)
+            && self.x.native.stage == HwStage::Cs
+            && self.writes_uavs
+        {
+            self.barrier_uav = self.narrow_barriers();
+        }
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
+        }
+        if super::speed::on(super::speed::HOIST) {
+            let mut index = vec![usize::MAX; p.blocks.len()];
+            for (n, &b) in order.iter().enumerate() {
+                index[b] = n;
+            }
+            self.idom = crate::ir::idoms(&p.blocks, &order, &index);
         }
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
@@ -2647,12 +2669,22 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        // Loop headers count iterations (`LOOP_LIMIT`), except for loops that
+        // provably stop sooner (`VICTORY_BOUNDED_LOOPS`).
+        let bounded = super::speed::on(super::speed::BOUNDED_LOOPS)
+            .then(|| super::bounded::Loops::new(p));
         for &b in &order {
             let header = p.blocks[b]
                 .preds
                 .iter()
                 .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+            if header
+                && let Some(loops) = &bounded
+                && super::bounded::bounded(p, self.x.st, loops, b, self.loop_limit_here())
+            {
+                super::speed::count(super::speed::BOUNDED_LOOPS);
+                continue;
+            }
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -3336,6 +3368,24 @@ impl<'a> Lower<'a> {
         };
         let a = self.scalar.get(load).filter(|a| a.dynamic.is_none())?;
         Some((a.param, a.offset + 4 * u32::from(*first)))
+    }
+
+    /// The UAV fence of each `s_barrier` (`super::barriers::uav_fences`): a
+    /// fence for the group serves where no view is coherent and the program
+    /// is not the structure builder's; a barrier publishes the writes it
+    /// fences where it waits for the group on the host.
+    fn narrow_barriers(&self) -> HashMap<Site, u32> {
+        let group_scope = self.coherent.is_empty() && !crate::spill::is_spilled(self.x.native);
+        let setting = super::group_sync();
+        let syncs = |b: usize| {
+            !self.no_barrier.contains(&b)
+                && match setting {
+                    0 => false,
+                    1 => !self.fence_only.contains(&b),
+                    _ => true,
+                }
+        };
+        super::barriers::uav_fences(self.x.p, group_scope, syncs)
     }
 
     /// See [`Lower::coherent`].
@@ -6150,6 +6200,14 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
+                if mode & super::barriers::UAV_GLOBAL != 0
+                    && let Some(&uav) = self.barrier_uav.get(&(b, i))
+                {
+                    if uav != super::barriers::UAV_GLOBAL {
+                        super::speed::count(super::speed::NARROW_BARRIER);
+                    }
+                    mode = (mode & !super::barriers::UAV_GLOBAL) | uav;
+                }
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -8456,18 +8514,19 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
+                let at = self.hoist_block(*load);
+                let key = (at, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                let h = self.in_block(at, *load, |l| {
+                    let index = l.heap_index(*load, *first, sampler)?;
+                    let (index, bounded) = l.raw_twin(src, index, sampler, props);
+                    // A waterfall loop's load at the first lane's offset reads
+                    // each lane's own entry (see `resource::Waterfall`).
+                    let per_lane = l.x.res.waterfall.loads.contains(load);
+                    Ok(l.s.heap_handle_at(l.cur, index, sampler, per_lane, props, bounded))
+                })?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -8801,36 +8860,89 @@ impl<'a> Lower<'a> {
             Some(RootType::Table) if allow_table => super::shader::SLOT_TABLE_STRIDES,
             _ => return Ok(None),
         };
-        let key = (self.cur, *load, *first);
+        let at = self.hoist_block(*load);
+        let key = (at, *load, *first);
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
         }
-        let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
-        // Inside the table whatever the index (lanes that do not run
-        // compute one too): a root view has no bounds of its own.
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
-        self.s.m.tag(slot, Tag::Clamp);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(srv_slot);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
+        let v = self.in_block(at, *load, |l| {
+            let c = l.cur;
+            let slot = l.heap_index(*load, *first, false)?;
+            // Inside the table whatever the index (lanes that do not run
+            // compute one too): a root view has no bounds of its own.
+            let last = l.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+            let i32t = l.s.t.i32;
+            let slot = l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            l.s.m.tag(slot, Tag::Clamp);
+            let two = l.s.m.i32(2);
+            let byte = l.s.m.bin(c, Bin::Shl, slot, two);
+            let h = l.s.root_srv_handle(srv_slot);
+            let iu = l.s.m.undef(l.s.t.i32);
+            let mask = l.s.m.i8(1);
+            let align = l.s.m.i32(4);
+            let r = l.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                l.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            );
+            let f = l.s.m.extract(c, r, 0);
+            Ok(l.as_int(f))
+        })?;
         self.strides.insert(key, v);
         Ok(Some(v))
+    }
+
+    /// The DXIL block to make a handle or stride word of the descriptor the
+    /// scalar load at `load` read in: with [`super::speed::HOIST`], the end of
+    /// the IR block of the load when that block strictly dominates the one
+    /// being lowered (made once there, every block below shares it: each
+    /// iteration of a loop, each arm of a branch); else the current block.
+    /// Not a waterfall loop's load (each pass reads another lane's entry).
+    fn hoist_block(&self, load: Site) -> usize {
+        if self.idom.is_empty()
+            || load.0 == self.cur_ir
+            || self.x.res.waterfall.loads.contains(&load)
+            || !self.dominates(load.0, self.cur_ir)
+        {
+            return self.cur;
+        }
+        let at = self.tail[load.0].unwrap_or(self.cur);
+        if at != self.cur {
+            super::speed::count(super::speed::HOIST);
+        }
+        at
+    }
+
+    /// Whether IR block `a` dominates IR block `b` ([`Self::idom`]).
+    fn dominates(&self, a: usize, mut b: usize) -> bool {
+        let known = |x: usize| self.idom.get(x).is_some_and(|&d| d != usize::MAX);
+        if !known(a) || !known(b) {
+            return false;
+        }
+        while b != a {
+            let up = self.idom[b];
+            if up == b {
+                return false;
+            }
+            b = up;
+        }
+        true
+    }
+
+    /// `f` lowering into DXIL block `at` (a block of the IR block of the
+    /// descriptor load `load`, [`Self::hoist_block`]), then back here.
+    fn in_block<T>(&mut self, at: usize, load: Site, f: impl FnOnce(&mut Self) -> Result<T, Why>) -> Result<T, Why> {
+        if at == self.cur {
+            return f(self);
+        }
+        let (cur, ir) = (self.cur, self.cur_ir);
+        (self.cur, self.cur_ir) = (at, load.0);
+        let out = f(self);
+        (self.cur, self.cur_ir) = (cur, ir);
+        out
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -13825,15 +13937,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            // (portB: soldsawn's ray-walk cap, a speed change, `VICTORY_TRACE_LOOP_LIMIT=1`)
-            LOOP_LIMIT if self.traces && super::base_switch("VICTORY_TRACE_LOOP_LIMIT") => TRACE_LOOP_LIMIT,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.s.m.i32(self.loop_limit_here());
         self.counters
             .get_mut(&to)
             .expect("header")
@@ -13842,6 +13946,19 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    /// The iteration limit of this program's loops: per stage unless the
+    /// switch names one ([`Self::count_iteration`]).
+    fn loop_limit_here(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            // (portB: soldsawn's ray-walk cap, a speed change, `VICTORY_TRACE_LOOP_LIMIT=1`)
+            LOOP_LIMIT if self.traces && super::base_switch("VICTORY_TRACE_LOOP_LIMIT") => TRACE_LOOP_LIMIT,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

@@ -2006,12 +2006,25 @@ impl Module {
                             if passes & LOADS != 0
                                 && let Some(key) = self.key(i)
                             {
-                                if let Some(&first) = read_mem.get(&key) {
-                                    repl[i as usize] = Some(first);
-                                    changed = true;
-                                    continue;
+                                if crate::emit::speed::on(crate::emit::speed::HOIST)
+                                    && self.is_host_table_load(f, &args)
+                                {
+                                    if let Some(&first) = known.get(&key) {
+                                        repl[i as usize] = Some(first);
+                                        crate::emit::speed::count(crate::emit::speed::HOIST);
+                                        changed = true;
+                                        continue;
+                                    }
+                                    known.insert(key.clone(), V::Inst(i));
+                                    added.push(key);
+                                } else {
+                                    if let Some(&first) = read_mem.get(&key) {
+                                        repl[i as usize] = Some(first);
+                                        changed = true;
+                                        continue;
+                                    }
+                                    read_mem.insert(key, V::Inst(i));
                                 }
-                                read_mem.insert(key, V::Inst(i));
                             }
                             barriers.reset();
                         }
@@ -2261,11 +2274,72 @@ impl Module {
         )
     }
 
+    /// Whether `h` is an annotated read-only buffer view (raw, typed or
+    /// structured SRV), and whether it is one of the host's immutable root
+    /// tables ([`SLOT_REMAP`](crate::emit::SLOT_REMAP),
+    /// [`SLOT_STRIDES`](crate::emit::SLOT_STRIDES),
+    /// [`SLOT_TABLE_STRIDES`](crate::emit::SLOT_TABLE_STRIDES)) whose contents
+    /// never change during shader execution and whose indices are clamped
+    /// in-bounds by lowering.
+    fn read_only_view(&self, h: V) -> (bool, bool) {
+        let V::Inst(a) = h else { return (false, false) };
+        let Op::Call(f, args) = &self.insts[a as usize].op else {
+            return (false, false);
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" || args.len() < 3 {
+            return (false, false);
+        }
+        let int = |c: u32| match self.consts[c as usize].1 {
+            Const::Int(k) => Some(k),
+            _ => None,
+        };
+        let V::Const(props) = args[2] else {
+            return (false, false);
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return (false, false);
+        };
+        let Some(kind) = fields.first().and_then(|&c| int(c)) else {
+            return (false, false);
+        };
+        if kind & 0x1000 != 0 || !matches!(kind & 0xFF, 10..=12) {
+            return (false, false);
+        }
+        let table = kind & 0xFF == 11
+            && matches!(args[1], V::Inst(c) if matches!(&self.insts[c as usize].op,
+                Op::Call(cf, cargs) if self.funcs[*cf as usize].name == "dx.op.createHandleFromBinding"
+                    && matches!(cargs.get(1), Some(V::Const(bc)) if matches!(&self.consts[*bc as usize].1,
+                        Const::Aggregate(b) if b.len() >= 4 && {
+                            let (lo, hi, space, class) = (int(b[0]), int(b[1]), int(b[2]), int(b[3]));
+                            space == Some(i64::from(crate::emit::ROOT_CBV_SPACE))
+                                && class == Some(0)
+                                && lo == hi
+                                && (lo == Some(i64::from(crate::emit::SLOT_REMAP))
+                                    || lo == Some(i64::from(crate::emit::SLOT_STRIDES))
+                                    || lo == Some(i64::from(crate::emit::SLOT_TABLE_STRIDES)))
+                        }))));
+        (true, table)
+    }
+
+    fn is_host_table_load(&self, f: u32, args: &[V]) -> bool {
+        args.len() >= 2
+            && self.funcs[f as usize]
+                .name
+                .starts_with("dx.op.rawBufferLoad.")
+            && self.read_only_view(args[1]).1
+    }
+
     /// Whether instruction `i` inside a loop is pure, non-trapping, and safe to
     /// hoist to the loop preheader (`guaranteed`: `i` executes on every entry
     /// to the loop with the exact same active lanes as the preheader, before
     /// any `dx.op.discard` or unknown side-effecting call).
-    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool) -> bool {
+    fn can_hoist(
+        &self,
+        effects: &[Effect],
+        i: u32,
+        guaranteed: bool,
+        loop_writes_mem: bool,
+    ) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
                 self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
@@ -2284,7 +2358,20 @@ impl Module {
                     && (guaranteed
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
-            Op::Call(f, _) => {
+            Op::Call(f, args) => {
+                if effects[*f as usize] == Effect::Reads {
+                    if !crate::emit::speed::on(crate::emit::speed::HOIST) || args.len() < 2 {
+                        return false;
+                    }
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if !(name.starts_with("dx.op.rawBufferLoad.")
+                        || name.starts_with("dx.op.bufferLoad."))
+                    {
+                        return false;
+                    }
+                    let (read_only, host_table) = self.read_only_view(args[1]);
+                    return host_table || (read_only && guaranteed && !loop_writes_mem);
+                }
                 if effects[*f as usize] != Effect::Pure {
                     return false;
                 }
@@ -2498,6 +2585,19 @@ impl Module {
                 .copied()
                 .filter(|&b| loops[idx].in_loop[b])
                 .collect();
+            let loop_writes_mem = loop_blocks.iter().any(|&b| {
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .any(|&inst_id| match self.insts[inst_id as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                        Op::Call(f, _) => {
+                            effects[f as usize] == Effect::Writes
+                                && write_kind(&self.funcs[f as usize]) != WriteKind::OutputOnly
+                        }
+                        _ => false,
+                    })
+            });
 
             loop {
                 let mut round_changed = false;
@@ -2513,7 +2613,7 @@ impl Module {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
-                        if self.can_hoist(&effects, i, guaranteed)
+                        if self.can_hoist(&effects, i, guaranteed, loop_writes_mem)
                             && self.operands_invariant(
                                 i,
                                 &loops[idx].in_loop,
@@ -2536,6 +2636,12 @@ impl Module {
                                     ph
                                 }
                             };
+                            if matches!(
+                                self.insts[i as usize].op,
+                                Op::Call(f, _) if effects[f as usize] == Effect::Reads
+                            ) {
+                                crate::emit::speed::count(crate::emit::speed::HOIST);
+                            }
                             self.blocks[ph].body.push(i);
                             def_block[i as usize] = ph;
                             round_changed = true;
@@ -6822,5 +6928,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn slot_remap_loads_deduplicate_across_uav_stores_and_hoist_out_of_loops() {
+        let mut k = Module::default();
+        let (i32t, i8t, i1t, f32t, void) = (k.int(32), k.int(8), k.int(1), k.float(), k.void());
+        let bind_ty = k.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = k.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let handle_ty = k.named_struct("dx.types.Handle", vec![i8t]);
+        let res_ret = k.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let create_ty = k.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        let ann_ty = k.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        let load_ty = k.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        let store_ty =
+            k.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let create_fn =
+            k.function("dx.op.createHandleFromBinding", create_ty, Some(Attr::ReadNone), false);
+        let ann_fn = k.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_fn = k.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+        let store_fn = k.function("dx.op.rawBufferStore.i32", store_ty, None, false);
+
+        let entry = k.new_block();
+        let head = k.new_block();
+        let exit = k.new_block();
+
+        let (zero, k4, k11, k16, k139, k140, k216, k217, k4107) = (
+            k.i32(0),
+            k.i32(4),
+            k.i32(11),
+            k.i32(16),
+            k.i32(139),
+            k.i32(140),
+            k.i32(216),
+            k.i32(217),
+            k.i32(11 | 0x1000),
+        );
+        let (b0, b1, no) = (k.i8(0), k.i8(1), k.bool(false));
+        let slot_r = k.i32(u32::from(crate::emit::SLOT_REMAP));
+        let space = k.i32(crate::emit::ROOT_CBV_SPACE);
+        let bind = k.aggregate(bind_ty, &[slot_r, slot_r, space, b0]);
+        let raw_h = k.call(entry, create_fn, vec![k217, bind, slot_r, no]);
+        let props = k.aggregate(props_ty, &[k11, zero]);
+        let remap_h = k.call(entry, ann_fn, vec![k216, raw_h, props]);
+
+        let uav_bind = k.aggregate(bind_ty, &[zero, zero, space, b1]);
+        let uav_raw = k.call(entry, create_fn, vec![k217, uav_bind, zero, no]);
+        let uav_props = k.aggregate(props_ty, &[k4107, zero]);
+        let uav_h = k.call(entry, ann_fn, vec![k216, uav_raw, uav_props]);
+        let byte = k.i32(64);
+        k.terminate(entry, Term::Br(head));
+
+        let idx = k.phi(head, i32t);
+        let iu = k.undef(i32t);
+        let r1 = k.call(head, load_fn, vec![k139, remap_h, byte, iu, b1, k4]);
+        let f1 = k.extract(head, r1, 0);
+        let v1 = k.cast(head, Cast::Bitcast, f1, i32t);
+        k.call(head, store_fn, vec![k140, uav_h, idx, iu, v1, zero, zero, zero, b1, k4]);
+        let r2 = k.call(head, load_fn, vec![k139, remap_h, byte, iu, b1, k4]);
+        let f2 = k.extract(head, r2, 0);
+        let v2 = k.cast(head, Cast::Bitcast, f2, i32t);
+        let next = k.bin(head, Bin::Add, idx, k4);
+        k.call(head, store_fn, vec![k140, uav_h, next, iu, v2, zero, zero, zero, b1, k4]);
+        let more = k.cmp(head, pred::IULT, next, k16);
+        k.terminate(head, Term::CondBr(more, head, exit));
+        k.set_phi(idx, vec![(zero, entry), (next, head)]);
+        k.terminate(exit, Term::Ret);
+
+        crate::emit::speed::with(crate::emit::speed::HOIST, || k.optimise(ALL));
+        let V::Inst(r1_id) = r1 else { unreachable!() };
+        let V::Inst(r2_id) = r2 else { unreachable!() };
+        assert!(
+            !k.blocks[head].body.contains(&r1_id) && !k.blocks[head].body.contains(&r2_id),
+            "both SLOT_REMAP loads must leave the loop body"
+        );
+        assert!(
+            k.blocks[entry].body.contains(&r1_id),
+            "deduplicated SLOT_REMAP load must hoist to loop preheader"
+        );
     }
 }

@@ -102,6 +102,21 @@ pub struct Phi {
     pub args: Vec<Value>,
 }
 
+/// The console's `s_waitcnt*` waits seen just before an instruction
+/// ([`Inst::wait`]): the waits themselves are dropped from the IR, but which
+/// counters the code waited for before an `s_barrier` tells a barrier for the
+/// group's shared memory from one for memory (`VICTORY_NARROW_BARRIER`).
+pub mod wait {
+    /// A `vmcnt` wait (vector memory loads and atomics with return).
+    pub const VM: u8 = 1;
+    /// A `vscnt` wait (vector memory stores).
+    pub const VS: u8 = 2;
+    /// An `lgkmcnt` wait (LDS, scalar memory, GDS, messages).
+    pub const LGKM: u8 = 4;
+    /// An `expcnt` wait.
+    pub const EXP: u8 = 8;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inst {
     pub machine: Instruction,
@@ -110,6 +125,10 @@ pub struct Inst {
     pub reads: Vec<(Reg, Value)>,
     /// Every register dword written, with the value it receives.
     pub writes: Vec<(Reg, Value)>,
+    /// The [`wait`] flags of the `s_waitcnt*` instructions between the
+    /// previous kept instruction of the block (or, for a block's first, of
+    /// the blocks that fall or jump into it) and this one.
+    pub wait: u8,
 }
 
 impl Inst {
@@ -182,6 +201,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     let next_offsets: Vec<Option<usize>> = (0..list.len())
         .map(|i| list.get(i + 1).map(|n| n.offset))
         .collect();
+    let mut pending_wait = vec![0u8; blocks.len()];
     for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
         let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
@@ -220,6 +240,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
+        pending_wait[b] |= wait_flags(name, &fields);
         if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
@@ -233,7 +254,26 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 fields,
                 reads: unset(reads),
                 writes: unset(writes),
+                wait: std::mem::take(&mut pending_wait[b]),
             });
+        }
+    }
+    // Waits at the end of a block belong to the first instruction of each
+    // block it leads to (through blocks with none).
+    for (b, &w) in pending_wait.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut stack = blocks[b].exit.successors();
+        while let Some(s) = stack.pop() {
+            if !seen.insert(s) {
+                continue;
+            }
+            match blocks[s].insts.first_mut() {
+                Some(first) => first.wait |= w,
+                None => stack.extend(blocks[s].exit.successors()),
+            }
         }
     }
     link(&mut blocks);
@@ -246,6 +286,31 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     split_irreducible(&mut blocks)?;
 
     Ok(rename(blocks, wave64, vgprs))
+}
+
+/// The [`wait`] flags of a `s_waitcnt*` instruction (0 for any other, and for
+/// a counter left at its largest value, which waits for nothing).
+fn wait_flags(name: &str, fields: &Fields) -> u8 {
+    let sopk = |imm: Option<u16>, all: u16, flag: u8| match imm {
+        Some(imm) if imm & all != all => flag,
+        _ => 0,
+    };
+    match (name, fields) {
+        ("s_waitcnt", Fields::Sopp { imm }) => {
+            let vm = (imm & 0xF) | ((imm >> 14) << 4);
+            let exp = (imm >> 4) & 7;
+            let lgkm = (imm >> 8) & 0x3F;
+            (if vm != 0x3F { wait::VM } else { 0 })
+                | (if exp != 7 { wait::EXP } else { 0 })
+                | (if lgkm != 0x3F { wait::LGKM } else { 0 })
+        }
+        ("s_waitcnt_vscnt", Fields::Sop { imm, .. }) => sopk(*imm, 0x3F, wait::VS),
+        ("s_waitcnt_vmcnt", Fields::Sop { imm, .. }) => sopk(*imm, 0x3F, wait::VM),
+        ("s_waitcnt_lgkmcnt", Fields::Sop { imm, .. }) => sopk(*imm, 0x3F, wait::LGKM),
+        ("s_waitcnt_expcnt", Fields::Sop { imm, .. }) => sopk(*imm, 7, wait::EXP),
+        ("s_wait_idle", _) => wait::VM | wait::VS | wait::LGKM | wait::EXP,
+        _ => 0,
+    }
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
