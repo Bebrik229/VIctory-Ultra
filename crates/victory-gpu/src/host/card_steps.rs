@@ -602,10 +602,11 @@ struct RecordedStep {
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList], clone_fills: bool) -> (Vec<Does>, Vec<RecordedStep>) {
-    let mut does = Vec::new();
+    let cap: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+    let mut does = Vec::with_capacity(cap);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(cap);
     for list in runs {
         let list_address = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
@@ -959,15 +960,19 @@ impl Host {
         };
         // A copy can append a writer while we plan its successors. The
         // common fill-only submission has a fixed snapshot instead.
-        let writer_index = (chosen.len() > 1
-            && writers.len() > 1
-            && chosen.iter().all(|&(i, _)| matches!(does[i], Does::Fill { .. })))
+        let fill_only = chosen.iter().all(|&(i, _)| matches!(does[i], Does::Fill { .. }));
+        let writer_index = (chosen.len() > 1 && writers.len() > 1 && fill_only)
             .then(|| WriterIndex::new(&writers));
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
         let mut places: HashMap<(usize, usize, usize, u32), u64> =
             HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
+        // Coalesced 256-byte-aligned source intervals `(ptr, shadow, start, end, at_base)`
+        // for `fill_only` submissions so thousands of consecutive CBV ring-buffer slices
+        // become a handful of `CopyBufferRegion` commands while preserving 256B CBV alignment.
+        let mut aligned: Vec<(usize, Arc<Shadow>, usize, usize)> =
+            if fill_only { Vec::with_capacity(chosen.len()) } else { Vec::new() };
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> =
@@ -996,20 +1001,28 @@ impl Host {
                     from
                 }
             };
-            let place = (Arc::as_ptr(&from) as usize, src, len, level);
-            let at = match places.get(&place) {
-                Some(&at) => at,
-                None => {
-                    if end + len as u64 > BETWEEN {
-                        return Err("too much at once");
+            let at = if fill_only && level == 0 && src.is_multiple_of(256) {
+                if !mapped(src, src + len, &mut room) {
+                    return Err("not all of what it reads is mapped");
+                }
+                aligned.push((Arc::as_ptr(&from) as usize, from.clone(), src, src + len));
+                u64::MAX
+            } else {
+                let place = (Arc::as_ptr(&from) as usize, src, len, level);
+                match places.get(&place) {
+                    Some(&at) => at,
+                    None => {
+                        if end + len as u64 > BETWEEN {
+                            return Err("too much at once");
+                        }
+                        if !mapped(src, src + len, &mut room) {
+                            return Err("not all of what it reads is mapped");
+                        }
+                        let at = end;
+                        end = (end + len as u64).next_multiple_of(256);
+                        places.insert(place, at);
+                        at
                     }
-                    if !mapped(src, src + len, &mut room) {
-                        return Err("not all of what it reads is mapped");
-                    }
-                    let at = end;
-                    end = (end + len as u64).next_multiple_of(256);
-                    places.insert(place, at);
-                    at
                 }
             };
             let to = match does[i] {
@@ -1046,6 +1059,47 @@ impl Host {
                 to,
             });
         }
+        let mut coalesced_reads: Vec<(Arc<Shadow>, usize, usize, u64)> = Vec::new();
+        if !aligned.is_empty() {
+            aligned.sort_unstable_by_key(|r| (r.0, r.2, r.3));
+            let mut merged: Vec<(usize, Arc<Shadow>, usize, usize, u64)> = Vec::with_capacity(64);
+            for (ptr, shadow, s, e) in aligned {
+                let (_, copy_start, copy_len) = (ptr, shadow.span().0 as usize, shadow.span().1 as usize);
+                let copy_end = copy_start + copy_len;
+                if let Some(last) = merged.last_mut()
+                    && last.0 == ptr
+                    && e <= copy_end
+                    && (s <= last.3
+                        || (s <= last.3.next_multiple_of(256) + 512 && mapped(last.3, s, &mut room)))
+                {
+                    last.3 = last.3.max(e);
+                    continue;
+                }
+                merged.push((ptr, shadow, s, e, 0));
+            }
+            for item in &mut merged {
+                let bytes = (item.3 - item.2) as u64;
+                if end + bytes > BETWEEN {
+                    return Err("too much at once");
+                }
+                item.4 = end;
+                end = (end + bytes).next_multiple_of(256);
+            }
+            for op in &mut ops {
+                if op.at == u64::MAX {
+                    let ptr = Arc::as_ptr(&op.from.0) as usize;
+                    let src = op.from.1;
+                    let idx = merged.partition_point(|m| (m.0, m.2) <= (ptr, src)).saturating_sub(1);
+                    let m = &merged[idx];
+                    debug_assert!(m.0 == ptr && src >= m.2 && src + op.len <= m.3);
+                    op.at = m.4 + (src - m.2) as u64;
+                }
+            }
+            coalesced_reads = merged
+                .into_iter()
+                .map(|(_, sh, s, e, at)| (sh, s, e, at))
+                .collect();
+        }
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -1079,8 +1133,13 @@ impl Host {
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
         for level in 0..=levels {
-            let mut reads = Vec::with_capacity(ops.len());
+            let mut reads = Vec::with_capacity(coalesced_reads.len() + places.len());
             let mut writes = Vec::with_capacity(ops.len());
+            if level == 0 {
+                for (sh, s, e, at_base) in &coalesced_reads {
+                    reads.push((&sh.buffer, sh.offset(*s as u64), *at_base, (*e - *s) as u64));
+                }
+            }
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
                 let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);

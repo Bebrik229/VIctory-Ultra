@@ -21,13 +21,16 @@ pub(crate) fn on() -> bool {
 
 const REST_MS: u64 = 32;
 const LARGEST: u64 = 8 << 20;
+const LARGEST_UAV: u64 = 2 << 20;
 const MOST: u64 = 256 << 20;
+const MOST_UAV: u64 = 96 << 20;
 const IDLE_MS: u64 = 10_000;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Shared = 0,
     Upload = 1,
+    Uav = 2,
 }
 
 struct Kept {
@@ -45,8 +48,8 @@ struct Pool {
     bytes: u64,
 }
 
-static POOLS: [Mutex<Pool>; 2] = [const { Mutex::new(Pool { kept: Vec::new(), bytes: 0 }) }; 2];
-static COUNTS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+static POOLS: [Mutex<Pool>; 3] = [const { Mutex::new(Pool { kept: Vec::new(), bytes: 0 }) }; 3];
+static COUNTS: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
 
 pub(crate) fn class(size: u64) -> Option<u64> {
     (size <= LARGEST).then(|| size.max(1 << 16).next_power_of_two())
@@ -66,6 +69,52 @@ pub(crate) fn recycled(
     let (buffer, data) = make(cls)?;
     keep(kind, cls, &buffer, data);
     Some((buffer, data))
+}
+
+/// Recycles small device-local `D3D12_HEAP_TYPE_DEFAULT` UAV buffers (such as
+/// `card_make_before` piece-hash buffers) so `victory-submit` avoids synchronous
+/// WDDM `CreateCommittedResource` + `NtGdiDdDDIWaitForSynchronizationObjectFromCpu` stalls.
+pub(crate) fn recycled_uav(
+    size: u64,
+    mut make: impl FnMut(u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    let Some(cls) = class(size).filter(|&c| c <= LARGEST_UAV && on()) else {
+        return make(size);
+    };
+    static WARMED: std::sync::Once = std::sync::Once::new();
+    if cls == (1 << 16) {
+        WARMED.call_once(|| {
+            let now = super::now_ms().saturating_sub(REST_MS + 1);
+            let mut pre = Vec::with_capacity(16);
+            for _ in 0..16 {
+                if let Some(buf) = make(1 << 16) {
+                    pre.push(buf);
+                } else {
+                    break;
+                }
+            }
+            if !pre.is_empty() {
+                let mut pool = POOLS[Kind::Uav as usize].lock().unwrap_or_else(|e| e.into_inner());
+                for buf in pre {
+                    if pool.bytes + (1 << 16) <= MOST_UAV {
+                        pool.bytes += 1 << 16;
+                        pool.kept.push(Kept {
+                            buffer: buf,
+                            data: 0,
+                            class: 1 << 16,
+                            unheld_since: now,
+                        });
+                    }
+                }
+            }
+        });
+    }
+    if let Some((buf, _)) = take(Kind::Uav, cls) {
+        return Some(buf);
+    }
+    let buffer = make(cls)?;
+    keep(Kind::Uav, cls, &buffer, std::ptr::null_mut());
+    Some(buffer)
 }
 
 fn take(kind: Kind, cls: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -111,8 +160,9 @@ fn take(kind: Kind, cls: u64) -> Option<(ID3D12Resource, *mut u8)> {
 }
 
 fn keep(kind: Kind, cls: u64, buffer: &ID3D12Resource, data: *mut u8) {
+    let most = if matches!(kind, Kind::Uav) { MOST_UAV } else { MOST };
     let mut pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
-    if pool.bytes + cls > MOST {
+    if pool.bytes + cls > most {
         COUNTS[kind as usize][2].fetch_add(1, Relaxed);
         return;
     }
@@ -130,7 +180,7 @@ fn say(kind: Kind) {
     let c = &COUNTS[kind as usize];
     let pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
     tracing::info!(
-        kind = ["shared", "upload"][kind as usize],
+        kind = ["shared", "upload", "uav"][kind as usize],
         again = c[0].load(Relaxed),
         made = c[1].load(Relaxed),
         not_kept = c[2].load(Relaxed),
