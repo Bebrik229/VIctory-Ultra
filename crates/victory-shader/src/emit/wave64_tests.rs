@@ -1280,17 +1280,23 @@ fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate
     let fold_was = crate::fold::TEST_FOLDED.replace(Some(false));
     let pairs = super::paired(&c, &native, &p, &io, &res);
     let chosen = super::emit(&c, &native, &p, &st, &io, &res);
-    // (as before: the paired form only where no other form takes the program)
+    // Without `paired`, 64-thread single-wave compute now falls back to `SafeSingleWave`
+    // (still exact on hardware), while `with_local_waves` gives the per-half approximate form.
     let off = super::TEST_PAIRS.replace(Some(false));
-    let approximate = super::emit(&c, &native, &p, &st, &io, &res);
+    let safe_wide = super::emit(&c, &native, &p, &st, &io, &res);
+    let approximate = lower::with_local_waves(|| super::emit_program(&c, &native, &p, &st, &io, &res));
     super::TEST_PAIRS.set(off);
     crate::fold::TEST_FOLDED.set(fold_was);
     lower::TEST_HOST_WAVE.set(was);
     let (pairs, wave) = pairs.expect("the paired form");
     assert_eq!(wave, Some(32));
-    let (chosen, approximate) = (chosen.expect("emit"), approximate.expect("an approximate form"));
+    let (chosen, safe_wide, (approximate, _)) = (
+        chosen.expect("emit"),
+        safe_wide.expect("SafeSingleWave fallback"),
+        approximate.expect("the approximate form"),
+    );
     assert!(chosen.dxil == pairs.dxil, "emit's choice is not the paired form");
-    assert!(approximate.dxil != pairs.dxil, "without the paired form, emit gives it anyway");
+    assert!(safe_wide.dxil != pairs.dxil, "without the paired form, emit gives it anyway");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = chosen.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
@@ -1306,6 +1312,8 @@ fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate
         let Some(got) = run_paired(&chosen, [s0, 0, 0, 0], 256) else { return };
         same_as_console(&got, &want(s0));
     }
+    let Some(wide_got) = run_paired(&safe_wide, [10, 0, 0, 0], 256) else { return };
+    same_as_console(&wide_got, &want(10));
     // each half on its own: with s0 = 10 the upper half took no branch and kept 0x77
     let Some(halves) = run_paired(&approximate, [10, 0, 0, 0], 256) else { return };
     assert_eq!((want(10)[0], want(10)[4 * 40]), (0x1F, 0x1F));
@@ -1504,4 +1512,38 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         }
     }
     eprintln!("ran on the hardware device: partial counts 45, 1, 33, 0 exact in 32-lane waves");
+}
+
+#[test]
+fn fast_wave_base_handles_2d_predicated_and_1d_zero_lds_groups() {
+    // 2D `[16, 8, 1]` (128 threads = 2 console waves, 4 host waves of 32) with `v_mbcnt`
+    // crossing 32-lane halves so `exchange` + `init_wave_base_predicated` both run.
+    // `TIDIG_COMP_CNT = 1` (bits 11..12 of rsrc2) delivers `v0 = tid.x`, `v1 = tid.y`.
+    let mut w = vec![
+        vop2(0x1A, 2, k(4), 1),  // v_lshlrev_b32 v2, 4, v1 (16 * tid.y)
+        vop2(0x25, 0, v(2), 0),  // v_add_nc_u32 v0, v2, v0 (flat = tid.x + 16 * tid.y)
+    ];
+    w.extend(vop3(0x365, 3, EXEC, k(0)));     // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+    w.extend(vop3(0x366, 3, EXEC + 1, v(3))); // v_mbcnt_hi_u32_b32 v3, exec_hi, v3 (console lane 0..63)
+    w.extend(stores([0, 3, 0, 3]));
+    let mut nat_2d = native_with(&w, true, 128, 0);
+    nat_2d.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1 | 1 << 11,
+        threads: [16, 8, 1],
+    });
+    let p = ir::build(&nat_2d.code, true, nat_2d.vgprs).expect("ir::build");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for fast in [false, true] {
+        let prev = super::shader::FAST_WAVE_BASE_HERE.replace(Some(fast));
+        let sh = lowered(&nat_2d, &p, &HashSet::new()).unwrap_or_else(|e| panic!("lower (fast={fast}): {e}"));
+        super::shader::FAST_WAVE_BASE_HERE.set(prev);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut sh.dxil.clone()).unwrap_or_else(|e| panic!("DXIL (fast={fast}): {e}"));
+        }
+        let Some(got) = run_paired(&sh, [0; 4], 512) else { continue };
+        for t in 0..128u32 {
+            assert_eq!(got[(4 * t) as usize], t, "fast={fast} thread {t} flat id");
+            assert_eq!(got[(4 * t + 1) as usize], t & 63, "fast={fast} thread {t} console lane");
+        }
+    }
 }

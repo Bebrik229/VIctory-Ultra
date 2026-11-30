@@ -206,6 +206,8 @@ pub fn view_heap_limit() -> u32 {
 thread_local! {
     /// For a test's thread alone.
     pub(crate) static SLOT_REMAP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`fast_wave_base`].
+    pub(crate) static FAST_WAVE_BASE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether translated shaders remap virtual view-heap indices through the host's
@@ -217,6 +219,19 @@ pub fn slot_remap() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_REMAP").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_FAST_WAVE_BASE`, on unless `0`) Derives `wave_base` in registers without LDS or
+/// barriers when host waves hold consecutive thread indices (1D compute groups and paired
+/// `[32 * waves, 1, 1]` groups), predicates remaining 2D/3D `wave_base` updates on `flat == 0`
+/// and `lane == 0`, and skips redundant `VIEW_LIMIT` clamps after `SLOT_REMAP`.
+pub fn fast_wave_base() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FAST_WAVE_BASE_HERE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_WAVE_BASE").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -566,7 +581,8 @@ impl Shader {
         // Virtual-to-physical descriptor remap via Root SRV t<SLOT_REMAP>
         // (`VICTORY_SLOT_REMAP=1`): virtual indices up to `SLOT_REMAP_COUNT`
         // map to physical indices inside the host's GPU heap.
-        let index = if !sampler && !bounded && slot_remap() {
+        let remapped = !sampler && !bounded && slot_remap();
+        let index = if remapped {
             let i32t = self.t.i32;
             let vmax = self.m.i32(SLOT_REMAP_COUNT - 1);
             let v_idx = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, vmax]);
@@ -591,8 +607,13 @@ impl Shader {
             index
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        // (the raw twins of buffer views lie past it: such an index comes bounded; entries in
+        // `SLOT_REMAP` are already bounded by `null <= VIEW_LIMIT`)
+        let limit = if bounded || (remapped && fast_wave_base()) {
+            0
+        } else {
+            VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+        };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);

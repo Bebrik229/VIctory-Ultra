@@ -556,6 +556,8 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// Non-paired console wave64 compute program lowered to 32-lane host waves.
+    split_wave64: bool,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1550,8 +1552,11 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // non-paired console wave64 compute program in host waves of 32
+        let mut split_wave64 = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let fast_wb = super::shader::fast_wave_base();
         let paired = PAIRED.get() && x.native.wave64 && host_max_wave() == 32;
         if let StageIo::Cs(cs) = x.native.io
             && paired
@@ -1562,7 +1567,7 @@ impl<'a> Lower<'a> {
             s.threads = Some([32 * waves, 1, 1]);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
-            if waves > 1 {
+            if waves > 1 && !fast_wb {
                 // `wave_base`'s counter: a dword past the program's LDS, or the program's
                 // first where it takes all a host group has (32 KiB)
                 let slot = if s.lds_dwords < 8192 { s.lds_dwords } else { 0 };
@@ -1696,9 +1701,19 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                split_wave64 = true;
+                let needs_lds_wave_base = if fast_wb {
+                    group > 32
+                        && (cs.threads[1] > 1 || cs.threads[2] > 1)
+                        && (console_lanes || exchange.is_some())
+                } else {
+                    true
+                };
+                if needs_lds_wave_base {
+                    // console threads go to host waves in the order the waves take them (`wave_base`)
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -1880,6 +1895,7 @@ impl<'a> Lower<'a> {
             every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             clane: None,
             pair: None,
+            split_wave64,
             halves,
             partial_active: None,
             wave_base: None,
@@ -2619,6 +2635,9 @@ impl<'a> Lower<'a> {
         if uint_lights_on() {
             self.uint_srvs_auto = self.places_read_as_uint();
         }
+        if super::shader::fast_wave_base() && self.halves.is_some() {
+            self.init_wave_base_predicated();
+        }
         // (Fox T) The paired form (one host thread runs two console lanes) has no
         // per-lane form of the partial group: such a program is lowered as before.
         let counted = counted && (self.twin.is_none() || !self.x.native.wave64 || host_max_wave() >= 64);
@@ -2641,7 +2660,7 @@ impl<'a> Lower<'a> {
             let all = self.s.m.cmp(original, pred::EQ, limit, zero);
             let inside = self.s.m.cmp(original, pred::IULT, x, limit);
             let runs = self.s.m.bin(original, Bin::Or, all, inside);
-            if self.halves.is_some() || self.exchange.is_some() {
+            if self.halves.is_some() || self.exchange.is_some() || self.split_lds {
                 // A console wave in two host waves exchanges through group
                 // barriers, which every thread must reach: the threads stay.
                 self.partial_active = Some(runs);
@@ -4671,6 +4690,48 @@ impl<'a> Lower<'a> {
     /// from an LDS counter instead: every thread zeroes it, the group meets, each wave's first
     /// lane adds 32 (64) and the wave takes what it found. Branch-free, in the entry block,
     /// which every thread runs.
+    /// Predicated `wave_base` prologue for 2D/3D compute groups in 32-lane host waves:
+    /// thread `flat == 0` zeroes `lds[slot]`, the group meets, lane `0` of each wave
+    /// atomically adds `step` (`32` or `64`), and `waveReadLaneFirst` broadcasts `base`
+    /// across the wave without a 32-way shared-memory bank conflict.
+    fn init_wave_base_predicated(&mut self) {
+        let Some(slot) = self.halves else { return };
+        if self.wave_base.is_some() {
+            return;
+        }
+        let (start, i32t) = (self.s.entry, self.s.t.i32);
+        let lds = self.s.lds();
+        let k = self.s.m.i32(slot);
+        let zero = self.s.m.i32(0);
+        let flat = self.s.op(start, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let flat_eq_0 = self.s.m.cmp(start, pred::EQ, flat, zero);
+        let (init_blk, sync_blk) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(start, Term::CondBr(flat_eq_0, init_blk, sync_blk));
+        let ptr_init = self.s.m.element(init_blk, lds, k);
+        self.s.m.store(init_blk, ptr_init, zero);
+        self.s.m.terminate(init_blk, Term::Br(sync_blk));
+        self.group_sync(sync_blk);
+        let lane = self.s.op(sync_blk, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first = self.s.m.cmp(sync_blk, pred::EQ, lane, zero);
+        let (atomic_blk, after_blk) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(sync_blk, Term::CondBr(first, atomic_blk, after_blk));
+        let step = self.s.m.i32(if self.twin.is_some() { 64 } else { 32 });
+        let ptr_add = self.s.m.element(atomic_blk, lds, k);
+        let old = self.s.m.atomic(atomic_blk, Rmw::Add, ptr_add, step);
+        self.s.m.terminate(atomic_blk, Term::Br(after_blk));
+        let phi_old = self.s.m.phi(after_blk, i32t);
+        self.s.m.set_phi(phi_old, vec![(old, atomic_blk), (zero, sync_blk)]);
+        let base = self.s.op(after_blk, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[phi_old]);
+        self.s.flags |= flags::WAVE_OPS;
+        if matches!(self.x.native.io, StageIo::Cs(cs) if slot < cs.lds_bytes() / 4) {
+            self.group_sync(after_blk);
+        }
+        let entry_blk = self.s.m.new_block();
+        self.s.m.terminate(after_blk, Term::Br(entry_blk));
+        self.s.entry = entry_blk;
+        self.wave_base = Some(base);
+    }
+
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
@@ -4712,6 +4773,18 @@ impl<'a> Lower<'a> {
             let t = self.s.m.bin(e, Bin::Add, lane, half);
             return match self.wave_base() {
                 Some(base) => self.s.m.bin(e, Bin::Add, base, t),
+                None if self.s.threads.is_some_and(|th| th[0] > 32) => {
+                    // Paired groups are `[32 * waves, 1, 1]` (1D): host warp `w` holds
+                    // `flattenedThreadIdInGroup` in `32*w .. 32*w+31`, so console base is `64*w`.
+                    let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                    let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+                    let mask = self.s.m.i32(!31);
+                    let w32 = self.s.m.bin(e, Bin::And, first, mask);
+                    let one = self.s.m.i32(1);
+                    let base = self.s.m.bin(e, Bin::Shl, w32, one);
+                    self.s.flags |= flags::WAVE_OPS;
+                    self.s.m.bin(e, Bin::Add, base, t)
+                }
                 None => t,
             };
         }
@@ -4728,9 +4801,9 @@ impl<'a> Lower<'a> {
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes (in the paired form, the lane being
-    /// lowered). Without `exchange`, `halves`, or the paired form: the host lane.
+    /// lowered). Without `split_wave64`, `exchange`, `halves`, or the paired form: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() && self.halves.is_none() && self.twin.is_none() {
+        if !self.split_wave64 && self.exchange.is_none() && self.halves.is_none() && self.twin.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -4849,7 +4922,7 @@ impl<'a> Lower<'a> {
             && std::env::var_os("VICTORY_SCC_LOCAL_ANY").is_some_and(|v| v == "1");
         if !self.console_lanes
             || self.local && !local_any
-            || self.exchange.is_none() && self.halves.is_some()
+            || self.exchange.is_none() && (self.split_wave64 || self.halves.is_some())
         {
             return Err(LANE_MASK);
         }
@@ -4900,7 +4973,12 @@ impl<'a> Lower<'a> {
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
             return Ok(self.s.op(c, name, Attr::NoUnwind, self.s.t.i1, code, &[pair]));
         }
-        if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
+        if self.exchange.is_none()
+            && !self.split_wave64
+            && self.halves.is_none()
+            && self.console_lanes
+            && self.mask_data == MaskData::Console
+        {
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
@@ -4952,7 +5030,7 @@ impl<'a> Lower<'a> {
     /// This lane's bit of the mask `lo`, `hi` (wave64).
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
         self.s.flags |= flags::WAVE_OPS;
-        let lane = if self.exchange.is_some() || self.halves.is_some() || self.twin.is_some() {
+        let lane = if self.split_wave64 || self.exchange.is_some() || self.halves.is_some() || self.twin.is_some() {
             self.console_lane()
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])

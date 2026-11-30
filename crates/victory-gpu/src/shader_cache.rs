@@ -113,6 +113,13 @@ fn build() -> [u8; 32] {
                 b"VICTORY_NAN_SCRUB=0\0"
             },
         );
+        bytes.extend_from_slice(
+            if victory_shader::emit::fast_wave_base() {
+                b"VICTORY_FAST_WAVE_BASE=1\0"
+            } else {
+                b"VICTORY_FAST_WAVE_BASE=0\0"
+            },
+        );
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes.push(victory_shader::emit::speed::passes());

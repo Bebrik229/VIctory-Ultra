@@ -7287,7 +7287,6 @@ impl Host {
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static RES_REFRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
-        let sweep_every = if upcheck::on() || crate::residency::pressured() { 1500 } else { 15_000 };
         if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
@@ -7300,7 +7299,13 @@ impl Host {
                 crate::residency::refresh();
                 RES_REFRESH.store(now, Ordering::Relaxed);
             }
-            let sweep_every = if crate::residency::pressured() { 1500 } else { sweep_every };
+            let sweep_every = if upcheck::on() || crate::residency::pressured() {
+                1500
+            } else if crate::shadow::active_card_windows() {
+                120_000
+            } else {
+                15_000
+            };
             if late_free_present() && now > SWEPT.load(Ordering::Relaxed) + sweep_every {
                 // With the present sent ahead nothing else brings a moment
                 // with nothing in the air: one is made for the sweep.
