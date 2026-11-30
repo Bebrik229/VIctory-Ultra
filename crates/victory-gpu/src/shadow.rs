@@ -4405,6 +4405,11 @@ impl Shadow {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
     }
 
+    /// Valid offset limit in `self.buffer` corresponding to `self.start + self.len`.
+    pub(crate) fn len(&self) -> u64 {
+        self.len + self.place.as_ref().map_or(0, |place| place.1)
+    }
+
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what

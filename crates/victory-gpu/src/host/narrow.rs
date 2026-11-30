@@ -62,6 +62,12 @@ impl State {
         self.has(PENDING)
     }
 
+    /// Whether a graphics draw may have executed without a subsequent wait
+    /// ordering its shader writes (`DRAWN | PENDING_DRAWN`).
+    pub(crate) fn drawn_since_wait(self) -> bool {
+        self.has(DRAWN | PENDING_DRAWN)
+    }
+
     /// Holds a title wait; returns `(next_state, joined_existing_pending)`.
     pub(crate) fn wait(self) -> (Self, bool) {
         let drawn = if self.has(DRAWN) { PENDING_DRAWN } else { 0 };
@@ -418,6 +424,17 @@ mod tests {
         assert_eq!(b, scope(true, FETCH));
         assert_eq!(s.before(Use::Dispatch { wide: false, fetch: true }).1, None);
         assert_eq!(s.before(Use::Draw { fetch: true }).1, scope(true, GRAPHICS));
+
+        // `drawn_since_wait` tracks un-waited graphics draws and clears after a flushed wait or full barrier.
+        assert!(State::START.drawn_since_wait());
+        let (held, _) = State::START.wait();
+        assert!(held.drawn_since_wait());
+        let (after_dispatch, _) = held.before(Use::Dispatch { wide: false, fetch: false });
+        assert!(!after_dispatch.drawn_since_wait());
+        let (after_draw, _) = after_dispatch.before(Use::Draw { fetch: false });
+        assert!(after_draw.drawn_since_wait());
+        let (after_full, _) = after_draw.full(false);
+        assert!(!after_full.drawn_since_wait());
     }
 
     #[test]

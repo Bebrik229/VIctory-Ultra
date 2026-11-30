@@ -529,15 +529,41 @@ fn mesh_direct() -> bool {
 
 /// Whether single-record uncounted indirect compute dispatches bypass the
 /// indirect clamp pass and execute directly via `ExecuteIndirect`
-/// (`VICTORY_AB` override first, else `VICTORY_DIRECT_DISPATCH_INDIRECT == "1"`).
+/// (`VICTORY_AB` override first, else default ON unless `VICTORY_DIRECT_DISPATCH_INDIRECT == "0"`).
 fn direct_dispatch_indirect() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_DIRECT_DISPATCH_INDIRECT") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_DIRECT_DISPATCH_INDIRECT").is_some_and(|v| v == "1")
+        std::env::var_os("VICTORY_DIRECT_DISPATCH_INDIRECT").is_none_or(|v| v != "0")
     })
+}
+
+/// Whether single-record uncounted indirect `DRAW` / `INDEXED` draws bypass the
+/// indirect clamp/batch/window scratch pass and execute directly via
+/// `ExecuteIndirect` (`VICTORY_AB` override first, else `VICTORY_DIRECT_DRAW_INDIRECT == "1"`).
+fn direct_draw_indirect() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_DIRECT_DRAW_INDIRECT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_DIRECT_DRAW_INDIRECT").is_some_and(|v| v == "1")
+    })
+}
+
+fn direct_draw_indirect_args_ok(kind: u32, stride: u32, offset: u64, buf_len: u64) -> bool {
+    let min_stride = match kind {
+        0 => 16,
+        1 => 20,
+        _ => return false,
+    };
+    stride >= min_stride
+        && offset.is_multiple_of(4)
+        && offset
+            .checked_add(u64::from(stride))
+            .is_some_and(|end| end <= buf_len)
 }
 
 fn is_wide_tile_dispatch_hash(hash: &str) -> bool {
@@ -6687,6 +6713,47 @@ impl State {
                 return true;
             }
         }
+        if (kind == DRAW || kind == INDEXED)
+            && max == 1
+            && count.is_none()
+            && direct_draw_indirect()
+            && crate::host::narrow::kept()
+        {
+            let offset = args.offset(arguments);
+            if direct_draw_indirect_args_ok(kind, stride, offset, args.len()) {
+                args.refresh(list, arguments, len);
+                list.list.before_draw(true);
+                self.march(list, p);
+                if !self.prepare(list, kind == INDEXED) {
+                    why("prepare failed");
+                    return false;
+                }
+                list.list.before_draw(true);
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| {
+                    self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), false)
+                });
+                #[cfg(feature = "diagnostics")]
+                list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+                let timed = draw_span(list, Some(p));
+                // SAFETY: open list with graphics root signature, PSO, vertex/index
+                // buffers, and narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
+                unsafe {
+                    list.list.ExecuteIndirect(
+                        &signature,
+                        1,
+                        &args.buffer,
+                        offset,
+                        None::<&ID3D12Resource>,
+                        0,
+                    );
+                }
+                crate::host::passtime::end(list.list.raw(), timed, 1);
+                self.drew(list, Some(p));
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before
         // their execution, after a wait for every earlier shader write.
@@ -7712,5 +7779,32 @@ void main() { output.Store(0, a); output.Store(4, b); }
         assert!(super::is_wide_tile_dispatch_hash("2dc364df5d3278b8"));
         assert!(super::is_wide_tile_dispatch_hash("940c2635dc1312f4"));
         assert!(!super::is_wide_tile_dispatch_hash("0602c2384acbb3b2"));
+    }
+
+    #[test]
+    fn direct_draw_indirect_validates_alignment_stride_and_bounds() {
+        const DRAW: u32 = 0;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+
+        // Valid DRAW (stride >= 16) and INDEXED (stride >= 20) at aligned in-bounds offsets.
+        assert!(super::direct_draw_indirect_args_ok(DRAW, 16, 0, 16));
+        assert!(super::direct_draw_indirect_args_ok(DRAW, 24, 64, 88));
+        assert!(super::direct_draw_indirect_args_ok(INDEXED, 20, 0, 20));
+        assert!(super::direct_draw_indirect_args_ok(INDEXED, 32, 128, 160));
+
+        // Unaligned offsets rejected.
+        assert!(!super::direct_draw_indirect_args_ok(DRAW, 16, 2, 64));
+        assert!(!super::direct_draw_indirect_args_ok(INDEXED, 20, 1, 64));
+
+        // Undersized strides rejected.
+        assert!(!super::direct_draw_indirect_args_ok(DRAW, 12, 0, 64));
+        assert!(!super::direct_draw_indirect_args_ok(INDEXED, 16, 0, 64));
+
+        // Out-of-bounds, overflowing, and non-draw kinds rejected.
+        assert!(!super::direct_draw_indirect_args_ok(DRAW, 16, 52, 64));
+        assert!(!super::direct_draw_indirect_args_ok(INDEXED, 20, 48, 64));
+        assert!(!super::direct_draw_indirect_args_ok(DRAW, 16, u64::MAX - 3, u64::MAX));
+        assert!(!super::direct_draw_indirect_args_ok(DISPATCH, 16, 0, 64));
     }
 }

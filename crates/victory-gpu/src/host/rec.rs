@@ -91,6 +91,12 @@ impl Rec {
         narrow::State(self.narrow.load(Relaxed))
     }
 
+    /// Whether any graphics draw may be un-waited on this list (`narrow` `DRAWN` bit).
+    #[inline]
+    pub(crate) fn drawn_since_wait(&self) -> bool {
+        !narrow::kept() || self.narrowed().drawn_since_wait()
+    }
+
     /// Holds a title wait until the list's next action command (`VICTORY_NARROW_WAITS`).
     pub(crate) fn title_wait(&self) {
         let (state, joined) = self.narrowed().wait();

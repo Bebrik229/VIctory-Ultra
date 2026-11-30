@@ -2912,6 +2912,26 @@ mod enhanced_barrier {
         (D3D12_BARRIER_SYNC(sync as i32), D3D12_BARRIER_ACCESS(access as i32))
     }
 
+    /// Maps `(sync_before, access_before)` and, when `!drawn` (no graphics draw
+    /// has run since the last wait — only compute shaders ran), narrows
+    /// `D3D12_BARRIER_SYNC_ALL_SHADING` / `NON_PIXEL_SHADING` in `SyncBefore`
+    /// to `D3D12_BARRIER_SYNC_COMPUTE_SHADING` when compatible with `AccessBefore`.
+    pub(super) fn map_buffer_sync_before(
+        raw_sync: u32,
+        raw_access: u32,
+        drawn: bool,
+    ) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+        let (mut sync, access) = map_buffer_sync_access(raw_sync, raw_access);
+        const GRAPHICS_SHADING_WIDE: u32 = SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING;
+        if !drawn && (sync.0 as u32 & GRAPHICS_SHADING_WIDE) != 0 {
+            let narrowed = (sync.0 as u32 & !GRAPHICS_SHADING_WIDE) | SYNC_COMPUTE_SHADING;
+            if is_buf_access_compatible(narrowed, access.0 as u32) {
+                sync = D3D12_BARRIER_SYNC(narrowed as i32);
+            }
+        }
+        (sync, access)
+    }
+
     pub(super) fn merge_sync_access(
         (s1, a1): (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
         (s2, a2): (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
@@ -3367,6 +3387,7 @@ fn try_emit_targeted_buffer_barriers(
         count_buf_barrier_fallback_global(1);
         return false;
     };
+    let drawn = list.list.drawn_since_wait();
     let mut resolved: [Option<ResolvedBufBarrier>; 64] = [const { None }; 64];
     let mut resolved_len = 0usize;
     let mut overlap: [Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 8] =
@@ -3388,7 +3409,8 @@ fn try_emit_targeted_buffer_barriers(
         if hit_count == 0 {
             continue;
         }
-        let before = enhanced_barrier::map_buffer_sync_access(item.sync_before, item.access_before);
+        let before =
+            enhanced_barrier::map_buffer_sync_before(item.sync_before, item.access_before, drawn);
         let after = enhanced_barrier::map_buffer_sync_access(item.sync_after, item.access_after);
         for slot in &mut overlap[..hit_count] {
             let Some(res) = slot.take() else {
@@ -4729,6 +4751,69 @@ mod native_barrier_tests {
             scan_with(1, g_nine.as_ptr().cast(), false, true),
             GroupSync::Global
         ));
+    }
+
+    #[test]
+    fn targeted_buffer_sync_before_narrows_all_shading_to_compute_when_not_drawn() {
+        use super::enhanced_barrier::map_buffer_sync_before;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_VERTEX_BUFFER, D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+        };
+
+        let all_shading = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+        let non_pixel = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+        let copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+
+        // `!drawn`: ALL_SHADING (0x1000) and NON_PIXEL_SHADING (0x2000) narrow to COMPUTE_SHADING (0x80).
+        assert_eq!(
+            map_buffer_sync_before(all_shading, ACCESS_UAV, false),
+            (
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            )
+        );
+        assert_eq!(
+            map_buffer_sync_before(non_pixel, ACCESS_UAV, false),
+            (
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            )
+        );
+        assert_eq!(
+            map_buffer_sync_before(all_shading | copy, ACCESS_UAV | ACCESS_COPY_DEST, false),
+            (
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST
+            )
+        );
+
+        // `drawn`: ALL_SHADING and NON_PIXEL_SHADING stay intact.
+        assert_eq!(
+            map_buffer_sync_before(all_shading, ACCESS_UAV, true),
+            (
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            )
+        );
+        assert_eq!(
+            map_buffer_sync_before(non_pixel, ACCESS_UAV, true),
+            (
+                D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            )
+        );
+
+        // Incompatible graphics-only access (VERTEX_BUFFER) keeps ALL_SHADING even when `!drawn`.
+        assert_eq!(
+            map_buffer_sync_before(all_shading, ACCESS_VB, false),
+            (
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+            )
+        );
     }
 }
 
