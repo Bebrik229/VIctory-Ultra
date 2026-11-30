@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -507,8 +507,35 @@ struct Card {
     /// (Coder W, `VICTORY_CARD_LISTS=1`; foxhound 441446d) The copy itself, set when it is noted
     /// among [`CARDED`]: put on [`TOUCHED`] when `has_dirty` goes from clear to set.
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// Persistent slot (`1..8192`) in [`crate::host::card_batch::BindlessHeap`], or `0`.
+    bindless_slot: AtomicU16,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+}
+
+impl Card {
+    fn new(staging: ID3D12Resource, size: u64) -> Self {
+        Self {
+            staging,
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            has_dirty: AtomicBool::new(false),
+            sent: Mutex::default(),
+            has_sent: AtomicBool::new(false),
+            me: std::sync::OnceLock::new(),
+            bindless_slot: AtomicU16::new(0),
+            size,
+        }
+    }
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        let slot = *self.bindless_slot.get_mut();
+        if slot != 0 {
+            crate::host::card_batch::free_host_slot(slot);
+        }
+    }
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -5932,10 +5959,59 @@ impl Shadow {
             return false;
         }
         *before = make(card.size);
-        if before.is_some() {
+        if let Some(ref b) = *before {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            if let Some(slot) = crate::host::card_batch::register_host_slot(&self.buffer, b) {
+                card.bindless_slot.store(slot, Ordering::Release);
+            }
         }
         before.is_some()
+    }
+
+    /// Returns this carded copy's bindless descriptor slot (`1..8192`), lazily
+    /// registering `(self.buffer, before)` if `before` was created before the
+    /// bindless heap or after temporary slot exhaustion.
+    pub(crate) fn card_bindless_slot_with(&self, before: &ID3D12Resource) -> Option<u16> {
+        let card = self.card.as_ref()?;
+        let fast = card.bindless_slot.load(Ordering::Acquire);
+        if fast != 0 {
+            return Some(fast);
+        }
+        let _guard = card.before.lock().unwrap_or_else(|e| e.into_inner());
+        let again = card.bindless_slot.load(Ordering::Relaxed);
+        if again != 0 {
+            return Some(again);
+        }
+        let slot = crate::host::card_batch::register_host_slot(&self.buffer, before)?;
+        card.bindless_slot.store(slot, Ordering::Release);
+        Some(slot)
+    }
+
+    /// Fast lock-free check for [`crate::host::card_batch::record_compare`]:
+    /// `None` if no `Card` or no `before` twin; `Some((slot_opt, hash_size))` otherwise.
+    pub(crate) fn card_bindless_ready(&self) -> Option<(Option<u16>, u64)> {
+        let card = self.card.as_ref()?;
+        let size = self.card_hash_size();
+        let fast = card.bindless_slot.load(Ordering::Acquire);
+        if fast != 0 {
+            return Some((Some(fast), size));
+        }
+        let guard = card.before.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.as_ref()?;
+        let again = card.bindless_slot.load(Ordering::Relaxed);
+        if again != 0 {
+            return Some((Some(again), size));
+        }
+        let slot = crate::host::card_batch::register_host_slot(&self.buffer, before);
+        if let Some(s) = slot {
+            card.bindless_slot.store(s, Ordering::Release);
+        }
+        Some((slot, size))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn card_bindless_slot(&self) -> Option<u16> {
+        self.card_bindless_ready()?.0
     }
 
     /// The declared range `[address, end)` as the compare on the card
@@ -6160,20 +6236,27 @@ impl Shadow {
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
-            shadow.card = Some(Card {
-                staging: none(),
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                has_dirty: AtomicBool::new(false),
-                sent: Mutex::default(),
-                has_sent: AtomicBool::new(false),
-                me: std::sync::OnceLock::new(),
-                size: len.next_multiple_of(PIECE as u64),
-            });
+            shadow.card = Some(Card::new(none(), len.next_multiple_of(PIECE as u64)));
         }
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_card_for_bindless_test(host: &crate::host::Host, size: u64) -> Option<Arc<Shadow>> {
+        let size = size.next_multiple_of(PIECE as u64);
+        let (staging, data) = host.shared_buffer(size)?;
+        let buffer = host.uav_buffer(size)?;
+        // SAFETY: live D3D12 buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        if size < 1 << 20 {
+            CARD_SMALL_BYTES.fetch_add(size, Ordering::Relaxed);
+        }
+        let mut shadow = Shadow::new(buffer, data, gpu, 0x7f00_0000, size);
+        shadow.card = Some(Card::new(staging, size));
+        Some(Arc::new(shadow))
     }
 
     /// Includes a synthetic card copy in submission-time updates for a test.
@@ -6356,7 +6439,6 @@ impl Shadow {
 #[cfg(test)]
 mod land_tests {
     use super::{Card, PIECE, Shadow};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     /// A copy in the card's memory of title memory at `title` (its card side
@@ -6366,16 +6448,7 @@ mod land_tests {
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
-        shadow.card = Some(Card {
-            staging: buffer,
-            before: Mutex::default(),
-            dirty: Mutex::default(),
-            has_dirty: AtomicBool::new(false),
-            sent: Mutex::default(),
-            has_sent: AtomicBool::new(false),
-            me: std::sync::OnceLock::new(),
-            size: len as u64,
-        });
+        shadow.card = Some(Card::new(buffer, len as u64));
         Some(shadow)
     }
 
@@ -7020,17 +7093,7 @@ fn copied_buffer(start: u64, len: u64, size: u64, buffer: ID3D12Resource, data: 
                 len,
                 "a buffer's host copy is in the card's memory"
             );
-            let card = Card {
-                staging: buffer,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                has_dirty: AtomicBool::new(false),
-                sent: Mutex::default(),
-                has_sent: AtomicBool::new(false),
-                me: std::sync::OnceLock::new(),
-                size,
-            };
-            (on_card, Some(card))
+            (on_card, Some(Card::new(buffer, size)))
         }
         None => (buffer, None),
     };
@@ -7252,16 +7315,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = Some(Card {
-        staging,
-        before: Mutex::default(),
-        dirty: Mutex::default(),
-        has_dirty: AtomicBool::new(false),
-        sent: Mutex::default(),
-        has_sent: AtomicBool::new(false),
-        me: std::sync::OnceLock::new(),
-        size: len,
-    });
+    shadow.card = Some(Card::new(staging, len));
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
@@ -7343,17 +7397,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let (buffer, card) = match window_card_for(len) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            let card = Card {
-                staging: buffer,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                has_dirty: AtomicBool::new(false),
-                sent: Mutex::default(),
-                has_sent: AtomicBool::new(false),
-                me: std::sync::OnceLock::new(),
-                size: len,
-            };
-            (on_card, Some(card))
+            (on_card, Some(Card::new(buffer, len)))
         }
         None => (buffer, None),
     };

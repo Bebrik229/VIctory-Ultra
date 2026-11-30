@@ -3272,6 +3272,9 @@ impl CardPlan {
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     ranges: Vec<CardRange>,
+    /// Deferred `work.sync` prelude when `VICTORY_FOLD_SYNC_EXEC` folds it into
+    /// the submission's own `ExecuteCommandLists` slice.
+    sync: Option<ID3D12CommandList>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
     /// The copies whose card side was brought up to date, alive until the
@@ -5736,13 +5739,14 @@ impl Host {
         let batch_code = compile_shader(CARD_COMPARE_BATCH, windows::core::s!("card compare batch"))?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission. Four times that for `[piece, out_at_bytes]` batch jobs.
+        // in one submission. Eight times that for 16-byte bindless / 8-byte batch jobs.
         const RESULTS: u64 = 1 << 20;
-        const JOBS: u64 = RESULTS * 4;
+        const JOBS: u64 = RESULTS * 8;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         let (jobs, jobs_data) = self.upload_buffer(JOBS).ok_or_else(windows::core::Error::empty)?;
         name(&jobs, || "card compare batch jobs".into());
+        card_batch::init_host_bindless(&self.device);
         // SAFETY: the blobs' own bytes; each root signature is inside its
         // shader.
         unsafe {
@@ -5801,9 +5805,16 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before<'a>(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+    ) -> (Option<CardPlan>, Option<std::sync::MutexGuard<'a, u64>>) {
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        let Some(take) = self.card_take(declared, picked, order.as_deref_mut()) else {
+            return (None, None);
+        };
         self.card_record(take, order, flown)
     }
 
@@ -5867,13 +5878,12 @@ impl Host {
         })
     }
 
-    fn card_record(
+    fn card_record<'a>(
         &self,
         take: send_split::CardTake,
-        order: Option<std::sync::MutexGuard<'_, u64>>,
+        mut order: Option<std::sync::MutexGuard<'a, u64>>,
         flown: bool,
-    ) -> Option<CardPlan> {
-        use std::sync::Arc;
+    ) -> (Option<CardPlan>, Option<std::sync::MutexGuard<'a, u64>>) {
         let send_split::CardTake {
             declared,
             looked,
@@ -5883,9 +5893,12 @@ impl Host {
             own,
         } = take;
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
+        let Some(work) = work.as_mut() else {
+            return (None, None);
+        };
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
+        let mut sync_list = None;
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5909,9 +5922,10 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
-                    if let Some(own) = &own {
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
-                    }
+                    let mut sync_states = match &own {
+                        Some(own) => own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow))),
+                        None => Vec::with_capacity(dirty.len()),
+                    };
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
@@ -5926,15 +5940,32 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() {
                             let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
-                                transitioned.push(raw);
-                                sent.push(transition(
-                                    &shadow.buffer,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                ));
+                            let mut st = looks
+                                .as_ref()
+                                .is_some_and(|l| l.hold(shadow))
+                                .then_some(D3D12_RESOURCE_STATE_COPY_DEST);
+                            if !ranges.is_empty() {
+                                st = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                            }
+                            if before.is_some() && !ranges.is_empty() {
+                                if !transitioned.contains(&raw) {
+                                    transitioned.push(raw);
+                                    sent.push(transition(
+                                        &shadow.buffer,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    ));
+                                }
+                                st = Some(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                            }
+                            if let Some(st) = st {
+                                if let Some(entry) = sync_states.iter_mut().find(|(r, _, _)| *r == raw) {
+                                    entry.2 = st;
+                                } else {
+                                    sync_states.push((raw, shadow.buffer.clone(), st));
+                                }
                             }
                         }
                     }
@@ -5943,143 +5974,21 @@ impl Host {
                     }
                     passtime::end(list, sending, dirty.iter().map(|(_, r)| r.len() as u32).sum());
                     let hashing = passtime::begin(list, passtime::Key::Ours(passtime::Kind::CardHash));
-                    let hashed_passes = std::cell::Cell::new(0u32);
-                    let mut bound_batch: Option<bool> = None;
-                    let mut primed_slots = false;
-                    let batch_enabled = card_batch::on();
-                    let differs_gpu = work.differs.0.GetGPUVirtualAddress();
-                    let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
-                    let jobs_cap = (work.jobs.2 / 8) as u32;
-                    let mut batch_slots = [card_batch::SlotBind::default(); card_batch::SLOTS];
-                    let mut slot_count = 0usize;
-                    let mut pending_first_job = 0u32;
-                    let mut pending_jobs = 0u32;
-                    let flush_rehash = |list: &ID3D12GraphicsCommandList,
-                                        bound_batch: &mut Option<bool>,
-                                        primed_slots: &mut bool,
-                                        slots: &[card_batch::SlotBind],
-                                        first_job: u32,
-                                        count: u32| {
-                        if count == 0 || slots.is_empty() {
-                            return;
-                        }
-                        if *bound_batch != Some(true) {
-                            list.SetComputeRootSignature(&work.batch_root);
-                            list.SetPipelineState(&work.batch_pso);
-                            list.SetComputeRootShaderResourceView(9, jobs_gpu);
-                            list.SetComputeRootUnorderedAccessView(18, differs_gpu);
-                            *bound_batch = Some(true);
-                            *primed_slots = false;
-                        }
-                        let dispatches = card_batch::pass(list, slots, primed_slots, first_job, count);
-                        CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
-                        hashed_passes.set(hashed_passes.get() + dispatches as u32);
-                    };
-                    for (shadow, ranges) in &dirty {
-                        let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        let buf_gpu = shadow.buffer.GetGPUVirtualAddress();
-                        let before_gpu = before.GetGPUVirtualAddress();
-                        let joins = rehash_runs() || own.is_some();
-                        let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
-                        let runs: Vec<crate::shadow::CardSpan> = if is_whole {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else if joins {
-                            shadow.card_piece_runs(ranges)
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        if runs.is_empty() {
-                            continue;
-                        }
-                        let total_pieces_u64: u64 = runs.iter().map(|r| u64::from(r.pieces)).sum();
-                        if total_pieces_u64 == 0 {
-                            continue;
-                        }
-                        CARD_PASSES[1].fetch_add(total_pieces_u64, Ordering::Relaxed);
-                        let fits_piece = runs
-                            .iter()
-                            .all(|r| u64::from(r.first) + u64::from(r.pieces) <= u64::from(card_batch::PIECE_LIMIT));
-                        let batch_pieces = (batch_enabled && fits_piece)
-                            .then(|| u32::try_from(total_pieces_u64).ok())
-                            .flatten()
-                            .filter(|&t| t <= jobs_cap - work.jobs_taken);
-                        if let Some(total_pieces) = batch_pieces {
-                            if slot_count == card_batch::SLOTS {
-                                flush_rehash(
-                                    list,
-                                    &mut bound_batch,
-                                    &mut primed_slots,
-                                    &batch_slots[..slot_count],
-                                    pending_first_job,
-                                    pending_jobs,
-                                );
-                                slot_count = 0;
-                                pending_jobs = 0;
-                            }
-                            if slot_count == 0 {
-                                pending_first_job = work.jobs_taken;
-                            }
-                            let slot_idx = slot_count;
-                            batch_slots[slot_idx] = card_batch::SlotBind {
-                                buf_gpu,
-                                before_gpu,
-                                skew: runs[0].skew,
-                                size: size as u32,
-                            };
-                            slot_count += 1;
-                            let mut out = (work.jobs.1 as *mut [u32; 2]).add(work.jobs_taken as usize);
-                            for run in &runs {
-                                for p in 0..run.pieces {
-                                    out.write([card_batch::pack_job(slot_idx, 0, run.first + p), 0]);
-                                    out = out.add(1);
-                                }
-                            }
-                            work.jobs_taken += total_pieces;
-                            pending_jobs += total_pieces;
-                        } else {
-                            if slot_count > 0 {
-                                flush_rehash(
-                                    list,
-                                    &mut bound_batch,
-                                    &mut primed_slots,
-                                    &batch_slots[..slot_count],
-                                    pending_first_job,
-                                    pending_jobs,
-                                );
-                                slot_count = 0;
-                                pending_jobs = 0;
-                            }
-                            if bound_batch != Some(false) {
-                                list.SetComputeRootSignature(&work.root);
-                                list.SetPipelineState(&work.pso);
-                                list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                                bound_batch = Some(false);
-                            }
-                            list.SetComputeRootShaderResourceView(1, buf_gpu);
-                            list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                            hashed_passes.set(hashed_passes.get() + runs.len() as u32);
-                            for run in runs {
-                                card_pass(list, &run, size as u32, 0, 0);
-                            }
-                        }
+                    let hashed_passes = card_batch::record_rehash(list, work, &dirty, &whole, own.is_some(), &mut sync_states);
+                    passtime::end(list, hashing, hashed_passes);
+                    let fold = card_batch::fold_sync_exec();
+                    if fold {
+                        card_batch::finish_folded_sync(list, &sync_states, hashed_passes);
                     }
-                    if slot_count > 0 {
-                        flush_rehash(
-                            list,
-                            &mut bound_batch,
-                            &mut primed_slots,
-                            &batch_slots[..slot_count],
-                            pending_first_job,
-                            pending_jobs,
-                        );
-                    }
-                    passtime::end(list, hashing, hashed_passes.get());
                     passtime::close(list);
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let cmd: ID3D12CommandList = list.cast()?;
+                    if fold {
+                        sync_list = Some(cmd);
+                    } else {
+                        self.queue.ExecuteCommandLists(&[Some(cmd)]);
+                        order = None;
+                    }
                     Ok(())
                 })()
             };
@@ -6087,10 +5996,12 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
+        } else {
+            order = None;
         }
-        drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
+            sync: sync_list,
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
@@ -6197,176 +6108,7 @@ impl Host {
                             },
                         }]);
                     }
-                    let differs_gpu = work.differs.0.GetGPUVirtualAddress();
-                    if card_batch::on() {
-                        #[derive(Clone, Copy, PartialEq, Eq)]
-                        struct SlotKey {
-                            buf_gpu: u64,
-                            before_gpu: u64,
-                            skew: u32,
-                            size: u32,
-                        }
-                        let mut groups: Vec<(SlotKey, u64, bool, Vec<(usize, u32)>)> = Vec::new();
-                        for (idx, r) in compare_runs.iter().enumerate() {
-                            if r.span.pieces == 0 {
-                                continue;
-                            }
-                            let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                                continue;
-                            };
-                            let mode = if flown && !r.picked { 2 } else { 1 };
-                            let fits = u64::from(r.span.first) + u64::from(r.span.pieces) <= u64::from(card_batch::PIECE_LIMIT);
-                            let key = SlotKey {
-                                buf_gpu: r.shadow.buffer.GetGPUVirtualAddress(),
-                                before_gpu: before.GetGPUVirtualAddress(),
-                                skew: r.span.skew,
-                                size: size as u32,
-                            };
-                            if let Some((_, pieces, all_fit, items)) = groups.iter_mut().find(|(k, _, _, _)| *k == key) {
-                                *pieces += u64::from(r.span.pieces);
-                                *all_fit &= fits;
-                                items.push((idx, mode));
-                            } else {
-                                groups.push((key, u64::from(r.span.pieces), fits, vec![(idx, mode)]));
-                            }
-                        }
-                        let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
-                        let jobs_cap = (work.jobs.2 / 8) as u32;
-                        let mut bound_batch: Option<bool> = None;
-                        let mut primed_slots = false;
-                        let mut last_bound = (0u64, 0u64);
-                        let mut batch_slots = [card_batch::SlotBind::default(); card_batch::SLOTS];
-                        let mut slot_count = 0usize;
-                        let mut pending_first_job = 0u32;
-                        let mut pending_jobs = 0u32;
-                        let flush_compare = |list: &ID3D12GraphicsCommandList,
-                                             bound_batch: &mut Option<bool>,
-                                             primed_slots: &mut bool,
-                                             last_bound: &mut (u64, u64),
-                                             slots: &[card_batch::SlotBind],
-                                             first_job: u32,
-                                             count: u32| {
-                            if count == 0 || slots.is_empty() {
-                                return;
-                            }
-                            if *bound_batch != Some(true) {
-                                list.SetComputeRootSignature(&work.batch_root);
-                                list.SetPipelineState(&work.batch_pso);
-                                list.SetComputeRootShaderResourceView(9, jobs_gpu);
-                                list.SetComputeRootUnorderedAccessView(18, differs_gpu);
-                                *bound_batch = Some(true);
-                                *primed_slots = false;
-                                *last_bound = (0, 0);
-                            }
-                            let dispatches = card_batch::pass(list, slots, primed_slots, first_job, count);
-                            CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
-                        };
-                        for (key, total_pieces_u64, all_fit, items) in groups {
-                            let batch_pieces = all_fit
-                                .then(|| u32::try_from(total_pieces_u64).ok())
-                                .flatten()
-                                .filter(|&t| t <= jobs_cap - work.jobs_taken);
-                            if let Some(total_pieces) = batch_pieces {
-                                if slot_count == card_batch::SLOTS {
-                                    flush_compare(
-                                        list,
-                                        &mut bound_batch,
-                                        &mut primed_slots,
-                                        &mut last_bound,
-                                        &batch_slots[..slot_count],
-                                        pending_first_job,
-                                        pending_jobs,
-                                    );
-                                    slot_count = 0;
-                                    pending_jobs = 0;
-                                }
-                                if slot_count == 0 {
-                                    pending_first_job = work.jobs_taken;
-                                }
-                                let slot_idx = slot_count;
-                                batch_slots[slot_idx] = card_batch::SlotBind {
-                                    buf_gpu: key.buf_gpu,
-                                    before_gpu: key.before_gpu,
-                                    skew: key.skew,
-                                    size: key.size,
-                                };
-                                slot_count += 1;
-                                let mut out = (work.jobs.1 as *mut [u32; 2]).add(work.jobs_taken as usize);
-                                for (idx, mode) in items {
-                                    let r = &compare_runs[idx];
-                                    for p in 0..r.span.pieces {
-                                        out.write([card_batch::pack_job(slot_idx, mode, r.span.first + p), (r.at + p) * 4]);
-                                        out = out.add(1);
-                                    }
-                                }
-                                work.jobs_taken += total_pieces;
-                                pending_jobs += total_pieces;
-                            } else {
-                                if slot_count > 0 {
-                                    flush_compare(
-                                        list,
-                                        &mut bound_batch,
-                                        &mut primed_slots,
-                                        &mut last_bound,
-                                        &batch_slots[..slot_count],
-                                        pending_first_job,
-                                        pending_jobs,
-                                    );
-                                    slot_count = 0;
-                                    pending_jobs = 0;
-                                }
-                                if bound_batch != Some(false) {
-                                    list.SetComputeRootSignature(&work.root);
-                                    list.SetPipelineState(&work.pso);
-                                    list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                                    bound_batch = Some(false);
-                                    last_bound = (0, 0);
-                                }
-                                if last_bound != (key.buf_gpu, key.before_gpu) {
-                                    list.SetComputeRootShaderResourceView(1, key.buf_gpu);
-                                    list.SetComputeRootUnorderedAccessView(2, key.before_gpu);
-                                    last_bound = (key.buf_gpu, key.before_gpu);
-                                }
-                                for (idx, mode) in items {
-                                    let r = &compare_runs[idx];
-                                    card_pass(list, &r.span, key.size, r.at, mode);
-                                    CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        if slot_count > 0 {
-                            flush_compare(
-                                list,
-                                &mut bound_batch,
-                                &mut primed_slots,
-                                &mut last_bound,
-                                &batch_slots[..slot_count],
-                                pending_first_job,
-                                pending_jobs,
-                            );
-                        }
-                    } else {
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
-                        list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                        let mut last_bound = (0u64, 0u64);
-                        for r in &compare_runs {
-                            let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                                continue;
-                            };
-                            let buf_gpu = r.shadow.buffer.GetGPUVirtualAddress();
-                            let before_gpu = before.GetGPUVirtualAddress();
-                            if last_bound != (buf_gpu, before_gpu) {
-                                list.SetComputeRootShaderResourceView(1, buf_gpu);
-                                list.SetComputeRootUnorderedAccessView(2, before_gpu);
-                                last_bound = (buf_gpu, before_gpu);
-                            }
-                            // (What is only looked at keeps its hashes: what
-                            // changed there is the next declared range's to land.)
-                            card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
-                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                    card_batch::record_compare(list, work, &compare_runs, flown);
                     passtime::end(list, comparing, compare_runs.len() as u32);
                     passtime::close(list);
                     list.Close()?;
@@ -6380,7 +6122,7 @@ impl Host {
             plan.lists.push((true, check));
         }
         work.out += 1;
-        Some(plan)
+        (Some(plan), order)
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
@@ -6615,8 +6357,15 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let src = check.as_ref().map_or(&pieces, |c| &c.copies);
+                if card_batch::fold_sync_exec() {
+                    for s in card_batch::coalesce_dma_spans(src.iter().map(|(sh, lo, hi, at)| (sh.clone(), *lo, *hi, *at))) {
+                        list.CopyBufferRegion(&buffer, s.dst_at, &s.shadow.buffer, s.start as u64, (s.end - s.start) as u64);
+                    }
+                } else {
+                    for (shadow, lo, hi, at) in src {
+                        list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    }
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -6949,8 +6698,16 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                    if card_batch::fold_sync_exec() {
+                        for s in card_batch::coalesce_dma_spans(
+                            pieces.iter().map(|&(i, lo, hi, at)| (plan.ranges[i].shadow.clone(), lo, hi, at)),
+                        ) {
+                            list.CopyBufferRegion(fetched, s.dst_at, &s.shadow.buffer, s.start as u64, (s.end - s.start) as u64);
+                        }
+                    } else {
+                        for &(i, lo, hi, at) in &pieces {
+                            list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        }
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -7682,12 +7439,14 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let (card, take) = if publish {
+        let (card, mut card_order, take) = if publish {
             let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            (None, self.card_take(&declared, &picked, Some(&mut *order)))
+            (None, None, self.card_take(&declared, &picked, Some(&mut *order)))
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            let (card, card_order) = self.card_before(&declared, &picked, flown);
+            (card, card_order, None)
         };
+        let card_sync = card.as_ref().and_then(|c| c.sync.clone());
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -7776,12 +7535,17 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
+            if let Some(sync) = card_sync {
+                lists.insert(0, Some(sync));
+                firsts.iter_mut().for_each(|first| *first += 1);
+            }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
+                    drop(card_order.take());
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -7821,20 +7585,36 @@ impl Host {
         let table_sync = crate::descriptor::flush_card_tables(&self.device, &self.fence, *submitted + 1);
         #[cfg(feature = "diagnostics")]
         if timing()
+            && let Some(sync) = card_sync.clone()
+        {
+            // SAFETY: closed prelude list; runs ahead of timed groups under `card_order`.
+            unsafe { self.queue.ExecuteCommandLists(&[Some(sync)]) };
+            drop(card_order.take());
+        }
+        #[cfg(feature = "diagnostics")]
+        if timing()
             && let Some(ts) = table_sync.clone()
         {
             // SAFETY: closed prelude list; first group signals `*submitted + 1` and waits.
             unsafe { self.queue.ExecuteCommandLists(&[Some(ts)]) };
         }
         #[cfg(feature = "diagnostics")]
-        if !timing()
-            && let Some(ts) = table_sync
-        {
-            lists.insert(0, Some(ts));
+        if !timing() {
+            if let Some(ts) = table_sync {
+                lists.insert(0, Some(ts));
+            }
+            if let Some(sync) = card_sync {
+                lists.insert(0, Some(sync));
+            }
         }
         #[cfg(not(feature = "diagnostics"))]
-        if let Some(ts) = table_sync {
-            lists.insert(0, Some(ts));
+        {
+            if let Some(ts) = table_sync {
+                lists.insert(0, Some(ts));
+            }
+            if let Some(sync) = card_sync {
+                lists.insert(0, Some(sync));
+            }
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -7862,6 +7642,7 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
+                drop(card_order.take());
                 self.card_sent();
                 let waited = self
                     .queue

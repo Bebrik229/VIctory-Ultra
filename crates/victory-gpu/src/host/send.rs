@@ -515,11 +515,13 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
-    ) {
+    ) -> Vec<(*mut std::ffi::c_void, ID3D12Resource, D3D12_RESOURCE_STATES)> {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::with_capacity(dirty.len()), Vec::with_capacity(dirty.len()));
+        let mut states: Vec<(*mut std::ffi::c_void, ID3D12Resource, D3D12_RESOURCE_STATES)> =
+            Vec::with_capacity(dirty.len());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
@@ -539,6 +541,15 @@ impl Own {
                 && (!copy.runs.is_empty() || has_pairs)
             {
                 last.push(transition(&shadow.buffer, was, read));
+                state = Some(read);
+            }
+            if let Some(st) = state {
+                let raw = shadow.buffer.as_raw();
+                if let Some(entry) = states.iter_mut().find(|(r, _, _)| *r == raw) {
+                    entry.2 = st;
+                } else {
+                    states.push((raw, shadow.buffer.clone(), st));
+                }
             }
         }
         // SAFETY: the caller's; live objects.
@@ -571,6 +582,7 @@ impl Own {
                 list.ResourceBarrier(&last);
             }
         }
+        states
     }
 
     /// The memory, to be kept until the submission has run.

@@ -179,7 +179,8 @@ impl Host {
         let card = h
             .take
             .take()
-            .and_then(|take| self.card_record(take, None, h.flown));
+            .and_then(|take| self.card_record(take, None, h.flown).0);
+        let sync = card.as_ref().and_then(|c| c.sync.clone());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
@@ -230,16 +231,23 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
+        let sync_folded = sync.is_some();
+        if let Some(sync) = sync {
+            h.lists.insert(0, Some(sync));
+            h.firsts.iter_mut().for_each(|first| *first += 1);
+        }
         let cuts: Vec<usize> = h
             .parts
             .iter()
             .filter_map(|&n| h.firsts.get(n).copied())
             .collect();
+        let mut sync_order = sync_folded.then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: closed lists; fence value assigned monotonically under `submitted`.
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                drop(sync_order.take());
                 from = to;
             }
             self.queue.Signal(&self.fence, h.fence)
