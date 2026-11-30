@@ -66,7 +66,13 @@ NVIDIA Direct3D 12 drivers enforce a hard `1,000,000` shader-visible CBV/SRV/UAV
   - `RMB` = LT, `LMB` = RT, `X1` = B, `X2` = R3, plus 24-entry `FALLBACK_BUTTONS` keyboard mapping (`WASD` move, `Space`/`Left Shift` = A, `R`/`Backspace` = B, `X` = X, `G`/`Y` = Y, `Q`/`E` = LB/RB, `F`/`Left Ctrl` = LS, `H` = RS, `V`/`Tab` = View, `Esc` = Menu, `1`–`4` / Arrows = D-Pad).
 - **Anti-Stutter Tuning:** `VICTORY_PIPELINE_WAIT_MS=25`, `VICTORY_PIPELINE_WORKERS=4`, `VICTORY_PLACED_ORDER=1`.
 - **F3 stats panel in every build (`VICTORY_PANEL=1` shows it from the start):** frame rate and frame time, draws, how busy the GPU and the submitting thread are, copies, RAM and VRAM; the recording time is counted in `diagnostics` builds only.
-- **F1 settings menu + DLSS & Multi-Frame Generation (from `trustno1-coder/VIctory-NVIDIA`):** **`F1`** opens it (**Up/Down** pick, **Left/Right** change, **Enter** runs the line picked, **Esc** closes). Includes **DLSS** (`OFF`, `QUALITY`, `BALANCED`, `PERFORMANCE`, `ULTRA PERF`, `DLAA`), **DLSS Model** (`DEFAULT`, `K`, `J`, `M`, `L`), **Frame Generation** (`OFF`, `2X`, `3X`, `4X`, `5X`, `6X` — switches **LIVE** in-game without restarting when started with DLSS/Streamline active!), **Frame Gen Type** (`AUTO`, `DLSS`, `FSR 3`), and **MFG Unlocker**. Every change is saved at once to `%LOCALAPPDATA%\victory\victory-hybrid-settings.txt` (or `VICTORY_MENU_FILE`); **SAVE AND RESTART NOW** restarts the launcher (or `victory.exe` directly). While open, keyboard, stand-in pad and mouse look are held back from the game. `VICTORY_FPS_LINE=1` shows `FPS: xx.x  FG: xx.x` at the top.
+- **F1 settings menu + decoupled Native / DLSS / FSR 3.1 + Multi-Frame Generation:** **`F1`** opens it (**Up/Down** pick, **Left/Right** change, **Enter** runs the line picked, **Esc** closes). Upscaling and Frame Generation are completely independent:
+  - **Upscaler:** `NATIVE (OFF)` (true 1:1 GPU passthrough when Frame Generation is on, or stock renderer when FG is off), `DLSS` (Streamline 2.14.16 + NGX 310.9.16), or `FSR 3.1` (signed PC `amd_fidelityfx_upscaler_dx12.dll` FSR 3.1.6).
+  - **Upscale Mode:** `QUALITY`, `BALANCED`, `PERFORMANCE`, `ULTRA PERF`, `NATIVE AA (DLAA)`.
+  - **DLSS Model:** `DEFAULT`, `K` (DLSS 4.5), `J`, `M` (perf), `L` (ultra).
+  - **Frame Generation:** `OFF`, `2X`, `3X`, `4X`, `5X`, `6X (MOST)` — switches **LIVE** in-game without restarting whenever Streamline is initialized (including `Native + FG`, `DLSS + FG`, and `FSR 3.1 + FG`).
+  - **Frame Gen Type:** `AUTO`, `DLSS (RTX 40/50)`, `FSR 3`.
+  - Every change is saved at once to `%LOCALAPPDATA%\victory\victory-hybrid-settings.txt` (or `VICTORY_MENU_FILE`); **SAVE AND RESTART NOW** restarts the launcher (or `victory.exe` directly). While open, keyboard, stand-in pad and mouse look are held back from the game. `VICTORY_FPS_LINE=1` shows `FPS: xx.x  FG: xx.x` at the top.
 - **Water light switch (`VICTORY_WATER_LIGHT=1`):** the water's two tiled light programs (`CS_TransmissionVolumetrics_Tiled` `5dc3b25986622949`, `_Tiled_LocalLights` `6f225b641c5b0708`) are left out on 32-lane (NVIDIA) hosts, where their wave-wide form leaves whole tiles of open water dark and costs about 15 ms a frame (measured in `trustno1-coder/VIctory-NVIDIA` on an RTX 5070); `VICTORY_WATER_LIGHT=1` runs them where they translate.
 
 ### 5. Integrated Multi-Core Renderer Ports 1, 6, 7 & DirectStorage OOM Fix
@@ -156,17 +162,23 @@ powershell -ExecutionPolicy Bypass -File .\scripts\get-agility-sdk.ps1
 # Enable NVIDIA Smooth Motion 2x copy (victory_sm.exe) and optional hair shaders (-Hair)
 .\scripts\run-nvidia-fast.ps1 -TitleExe "D:\Games\GTA6\game_scarlett_master.exe" -SmoothMotion -Hair
 
-# Series X 2560x1440 + DLSS Quality + 4x Multi-Frame Generation (RTX 50)
-.\scripts\run-nvidia-fast.ps1 -Console series-x -Output 2560x1440 -Dlss quality -FrameGen 4
+# 1. Native 2560x1440 (no upscaler) + 4x RTX 50 Multi-Frame Generation
+.\scripts\run-nvidia-fast.ps1 -Console series-x -Output 2560x1440 -Upscaler native -FrameGen 4 -FgType dlss
 
-# Series X 2560x1440 + DLSS Quality (FrameGen ready to toggle LIVE in F1 menu)
-.\scripts\run-nvidia-fast.ps1 -Console series-x -Output 2560x1440 -Dlss quality
+# 2. DLSS Quality + 4x Multi-Frame Generation (RTX 50)
+.\scripts\run-nvidia-fast.ps1 -Console series-x -Output 2560x1440 -Upscaler dlss -UpscaleMode quality -FrameGen 4 -FgType dlss
+
+# 3. AMD FSR 3.1 Quality + 4x NVIDIA DLSS Multi-Frame Generation (or -FgType fsr -FrameGen 2)
+.\scripts\run-nvidia-fast.ps1 -Console series-x -Output 2560x1440 -Upscaler fsr -UpscaleMode quality -FrameGen 4 -FgType dlss
+
+# 4. Pure Native (no upscaler, no Frame Generation)
+.\scripts\run-nvidia-fast.ps1 -Console series-x -Output 2560x1440 -Upscaler native -FrameGen 0
 
 # Dry run (translation/init check without executing title entry)
 .\scripts\run-nvidia-fast.ps1 -DryRun
 ```
 
-> All launcher parameters (`-RepoRoot`, `-TitleExe`, `-CacheDir`, `-Console`, `-Output`, `-Scale`, `-Dlss`, `-DlssPreset`, `-FrameGen`, `-FgType`, `-StreamlineDir`, `-Quality`, `-Hair`, `-SmoothMotion`, `-DryRun`) are optional; `VICTORY_GAME_DIR`, `VICTORY_CACHE_DIR`, and `VICTORY_DATA_DIR` environment variables or `victory.toml` are also supported (`-Hair` sets `VICTORY_HAIR=1`, off by default for best GPU speed and clean geometry).
+> All launcher parameters (`-RepoRoot`, `-TitleExe`, `-CacheDir`, `-Console`, `-Output`, `-Scale`, `-Upscaler`, `-UpscaleMode`, `-Dlss`, `-Fsr`, `-DlssPreset`, `-FrameGen`, `-FgType`, `-StreamlineDir`, `-FidelityFxDir`, `-Quality`, `-Hair`, `-SmoothMotion`, `-DryRun`) are optional; `VICTORY_GAME_DIR`, `VICTORY_CACHE_DIR`, and `VICTORY_DATA_DIR` environment variables or `victory.toml` are also supported (`-Hair` sets `VICTORY_HAIR=1`, off by default for best GPU speed and clean geometry).
 
 ### 3. Pre-warm Shaders (Optional)
 

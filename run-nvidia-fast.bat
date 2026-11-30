@@ -12,20 +12,24 @@ set "GAME_EXE="
 set "CONSOLE=series-x"
 set "OUTPUT=2560x1440"
 set "SCALE=1"
-set "DLSS=quality"
+set "UPSCALER=native"
+set "UPSCALE_MODE=quality"
 set "DLSS_PRESET="
 set "FRAMEGEN=4"
-set "FG_TYPE=auto"
+set "FG_TYPE=dlss"
 set "STREAMLINE_DIR="
+set "FIDELITYFX_DIR="
 set "DLSS_DIR="
-rem --- NVIDIA Streamline DLSS Super Resolution + Multi-Frame Generation (F1 menu in-game):
-rem   RTX 50 Series X 1440p DLSS Quality + 4X Multi-Frame Generation:
-rem     set "CONSOLE=series-x" & set "OUTPUT=2560x1440" & set "DLSS=quality" & set "FRAMEGEN=4"
-rem   RTX 40 Series X 1440p DLSS Quality + 2X Frame Generation:
-rem     set "CONSOLE=series-x" & set "OUTPUT=2560x1440" & set "DLSS=quality" & set "FRAMEGEN=2"
-rem   Series S 1080p DLSS Quality + 2X/4X Frame Generation:
-rem     set "CONSOLE=series-s" & set "OUTPUT=1920x1080" & set "DLSS=quality" & set "FRAMEGEN=2"
-rem   Press F1 in-game to change DLSS mode, DLSS model (Default/K/J/M/L), FrameGen (OFF/2X..6X LIVE), and FgType (AUTO/DLSS/FSR 3).
+rem --- Separate Upscaler (native / dlss / fsr) & Frame Gen (0 / 2..6, dlss / fsr) for RTX 5070:
+rem   1) True Native 1440p + 4X RTX 5070 Multi-Frame Generation (no DLSS/FSR upscaling):
+rem     set "UPSCALER=native" & set "FRAMEGEN=4" & set "FG_TYPE=dlss"
+rem   2) DLSS Quality + 4X Multi-Frame Generation:
+rem     set "UPSCALER=dlss" & set "UPSCALE_MODE=quality" & set "FRAMEGEN=4" & set "FG_TYPE=dlss"
+rem   3) AMD FSR 3.1 Quality + 4X DLSS MFG (or FG_TYPE=fsr for FSR 3 FrameGen):
+rem     set "UPSCALER=fsr" & set "UPSCALE_MODE=quality" & set "FRAMEGEN=4" & set "FG_TYPE=dlss"
+rem   4) Pure Native (no upscaler, no FrameGen):
+rem     set "UPSCALER=native" & set "FRAMEGEN=0"
+rem   Press F1 in-game to switch UPSCALER, UPSCALE MODE, DLSS MODEL, FRAME GENERATION (LIVE), and FRAME GEN TYPE separately.
 set "SMOOTH_MOTION=0"
 set "QUALITY=0"
 set "HAIR=0"
@@ -119,19 +123,18 @@ set "PS_SWITCHES="
 set "MENU_SETTINGS=%LOCALAPPDATA%\victory\victory-hybrid-settings.txt"
 if defined VICTORY_MENU_FILE set "MENU_SETTINGS=%VICTORY_MENU_FILE%"
 if not exist "%MENU_SETTINGS%" (
-    set "PS_SWITCHES=-Console ""%CONSOLE%"" -Output ""%OUTPUT%"" -Scale %SCALE%"
-    if /I not "%DLSS%"=="off" if not "%DLSS%"=="" set "PS_SWITCHES=%PS_SWITCHES% -Dlss %DLSS%"
+    set "PS_SWITCHES=-Console ""%CONSOLE%"" -Output ""%OUTPUT%"" -Scale %SCALE% -Upscaler %UPSCALER% -UpscaleMode %UPSCALE_MODE%"
     if not "%DLSS_PRESET%"=="" set "PS_SWITCHES=%PS_SWITCHES% -DlssPreset %DLSS_PRESET%"
     if not "%FRAMEGEN%"=="" if not "%FRAMEGEN%"=="0" set "PS_SWITCHES=%PS_SWITCHES% -FrameGen %FRAMEGEN%"
     if not "%FG_TYPE%"=="" set "PS_SWITCHES=%PS_SWITCHES% -FgType %FG_TYPE%"
 ) else if "%FORCE_BAT_SETTINGS%"=="1" (
-    set "PS_SWITCHES=-Console ""%CONSOLE%"" -Output ""%OUTPUT%"" -Scale %SCALE%"
-    if /I not "%DLSS%"=="off" if not "%DLSS%"=="" set "PS_SWITCHES=%PS_SWITCHES% -Dlss %DLSS%"
+    set "PS_SWITCHES=-Console ""%CONSOLE%"" -Output ""%OUTPUT%"" -Scale %SCALE% -Upscaler %UPSCALER% -UpscaleMode %UPSCALE_MODE%"
     if not "%DLSS_PRESET%"=="" set "PS_SWITCHES=%PS_SWITCHES% -DlssPreset %DLSS_PRESET%"
     if not "%FRAMEGEN%"=="" if not "%FRAMEGEN%"=="0" set "PS_SWITCHES=%PS_SWITCHES% -FrameGen %FRAMEGEN%"
     if not "%FG_TYPE%"=="" set "PS_SWITCHES=%PS_SWITCHES% -FgType %FG_TYPE%"
 )
 if defined STREAMLINE_DIR set "PS_SWITCHES=%PS_SWITCHES% -StreamlineDir ""%STREAMLINE_DIR%"""
+if defined FIDELITYFX_DIR set "PS_SWITCHES=%PS_SWITCHES% -FidelityFxDir ""%FIDELITYFX_DIR%"""
 if defined DLSS_DIR set "PS_SWITCHES=%PS_SWITCHES% -DlssDir ""%DLSS_DIR%"""
 if /I "%SMOOTH_MOTION%"=="1" set "PS_SWITCHES=%PS_SWITCHES% -SmoothMotion"
 if /I "%QUALITY%"=="1" set "PS_SWITCHES=%PS_SWITCHES% -Quality"

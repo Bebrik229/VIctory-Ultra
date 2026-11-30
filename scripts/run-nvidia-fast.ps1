@@ -14,8 +14,14 @@ param(
     [ValidateSet('1280x720', '1664x936', '1920x1080', '2560x1440', '3840x2160')]
     [string]$Output = '1920x1080',
     [double]$Scale = 1.0,
+    [ValidateSet('native', 'off', 'dlss', 'fsr')]
+    [string]$Upscaler = 'native',
+    [ValidateSet('quality', 'balanced', 'performance', 'ultraperformance', 'ultra-performance', 'dlaa')]
+    [string]$UpscaleMode = 'quality',
     [ValidateSet('off', 'quality', 'balanced', 'performance', 'ultraperformance', 'ultra-performance', 'dlaa')]
     [string]$Dlss = 'off',
+    [ValidateSet('off', 'quality', 'balanced', 'performance', 'ultraperformance', 'ultra-performance', 'dlaa')]
+    [string]$Fsr = 'off',
     [ValidateSet('', 'default', 'j', 'k', 'l', 'm')]
     [string]$DlssPreset = '',
     [ValidateRange(0, 6)]
@@ -23,6 +29,7 @@ param(
     [ValidateSet('auto', 'dlss', 'fsr')]
     [string]$FgType = 'auto',
     [string]$StreamlineDir = '',
+    [string]$FidelityFxDir = '',
     [string]$DlssDir = '',
     [switch]$Quality,
     [switch]$Hair,
@@ -317,7 +324,9 @@ if ($Quality) {
 # The F1 menu's settings, saved in game: applied over the defaults above at every start
 # (an empty value removes the variable). Explicit CLI parameters override saved menu values.
 $SettingsFile = if ($env:VICTORY_MENU_FILE) { $env:VICTORY_MENU_FILE } else { Join-Path $env:LOCALAPPDATA 'victory\victory-hybrid-settings.txt' }
-$menuDlss = ''
+$menuUpscaler = ''
+$menuUpscaleMode = ''
+$menuLegacyDlss = ''
 $menuFrameGen = ''
 $menuFgType = ''
 $menuDlssPreset = ''
@@ -338,8 +347,12 @@ if (Test-Path $SettingsFile) {
             if (-not $PSBoundParameters.ContainsKey('Scale') -and $v) {
                 $env:VICTORY_RENDER_SCALE = $v
             }
+        } elseif ($k -eq 'VICTORY_MENU_UPSCALER') {
+            $menuUpscaler = $v
+        } elseif ($k -eq 'VICTORY_MENU_UPSCALE_MODE') {
+            $menuUpscaleMode = $v
         } elseif ($k -eq 'VICTORY_MENU_DLSS') {
-            $menuDlss = $v
+            $menuLegacyDlss = $v
         } elseif ($k -eq 'VICTORY_MENU_FRAMEGEN') {
             $menuFrameGen = $v
         } elseif ($k -eq 'VICTORY_MENU_FG_TYPE') {
@@ -359,14 +372,40 @@ if (Test-Path $SettingsFile) {
     }
 }
 
-$activeDlss = if ($PSBoundParameters.ContainsKey('Dlss')) {
-    $Dlss.ToLowerInvariant()
-} elseif ($menuDlss) {
-    $menuDlss.ToLowerInvariant()
-} else {
-    $Dlss.ToLowerInvariant()
+# Resolve Upscaler ('native' | 'dlss' | 'fsr') and UpscaleMode ('quality'..'dlaa') independently of FrameGen.
+$activeUpscaler = 'native'
+$activeMode = $UpscaleMode.ToLowerInvariant()
+if ($PSBoundParameters.ContainsKey('Upscaler')) {
+    $u = $Upscaler.ToLowerInvariant()
+    $activeUpscaler = if ($u -eq 'off') { 'native' } else { $u }
+    if ($PSBoundParameters.ContainsKey('UpscaleMode')) {
+        $activeMode = $UpscaleMode.ToLowerInvariant()
+    } elseif ($menuUpscaleMode) {
+        $activeMode = $menuUpscaleMode.ToLowerInvariant()
+    }
+} elseif ($PSBoundParameters.ContainsKey('Dlss')) {
+    $d = $Dlss.ToLowerInvariant()
+    if ($d -ne 'off') {
+        $activeUpscaler = 'dlss'
+        $activeMode = $d
+    }
+} elseif ($PSBoundParameters.ContainsKey('Fsr')) {
+    $f = $Fsr.ToLowerInvariant()
+    if ($f -ne 'off') {
+        $activeUpscaler = 'fsr'
+        $activeMode = $f
+    }
+} elseif ($menuUpscaler -in @('native', 'dlss', 'fsr')) {
+    $activeUpscaler = $menuUpscaler
+    if ($menuUpscaleMode) { $activeMode = $menuUpscaleMode.ToLowerInvariant() }
+} elseif ($menuLegacyDlss) {
+    $d = $menuLegacyDlss.ToLowerInvariant()
+    if ($d -ne 'off') {
+        $activeUpscaler = 'dlss'
+        $activeMode = $d
+    }
 }
-if ($activeDlss -eq 'ultra-performance') { $activeDlss = 'ultraperformance' }
+if ($activeMode -eq 'ultra-performance') { $activeMode = 'ultraperformance' }
 
 $activeFg = if ($PSBoundParameters.ContainsKey('FrameGen')) {
     $FrameGen
@@ -392,10 +431,10 @@ if ($PSBoundParameters.ContainsKey('DlssPreset')) {
     }
 }
 
-# NVIDIA Streamline DLSS Super Resolution + Multi-Frame Generation (2X-6X) / FSR 3 FG setup.
-$dlssSummary = 'off'
+# Decoupled Upscaler (Native / DLSS / FSR 3.1) + Frame Generation (DLSS MFG 2X-6X / FSR 3 FG) setup.
+$upscaleSummary = 'native'
 $fgSummary = 'off'
-if ($activeDlss -ne 'off' -or $activeFg -ge 2) {
+if ($activeUpscaler -in @('dlss', 'fsr') -or $activeFg -ge 2) {
     $slCandidates = @()
     if ($StreamlineDir) { $slCandidates += $StreamlineDir }
     if ($DlssDir) { $slCandidates += $DlssDir }
@@ -410,7 +449,7 @@ if ($activeDlss -ne 'off' -or $activeFg -ge 2) {
     $resolvedSlDir = $slCandidates |
         Where-Object { $_ -and (Test-Path (Join-Path $_ 'sl.interposer.dll')) } |
         Select-Object -First 1
-    if (-not $resolvedSlDir -and -not $DryRun -and $activeFgType -ne 'fsr') {
+    if (-not $resolvedSlDir -and -not $DryRun -and ($activeUpscaler -eq 'dlss' -or $activeFgType -ne 'fsr')) {
         $getSlScript = Join-Path $LocalRepoRoot 'scripts\get-nvidia-sdks.ps1'
         if (Test-Path $getSlScript) {
             Write-Host "[run-nvidia-fast] Fetching NVIDIA Streamline SDK..." -ForegroundColor Yellow
@@ -423,13 +462,50 @@ if ($activeDlss -ne 'off' -or $activeFg -ge 2) {
     if ($resolvedSlDir) {
         $env:VICTORY_STREAMLINE_DIR = $resolvedSlDir
     }
-    Remove-Item Env:VICTORY_UPSCALER, Env:VICTORY_RENDER_SCALE, Env:VICTORY_FFX_SCALE, Env:VICTORY_FSR, Env:VICTORY_FSR_4K, Env:VICTORY_DLSS_4K -ErrorAction SilentlyContinue
+
+    $ffxCandidates = @()
+    if ($FidelityFxDir) { $ffxCandidates += $FidelityFxDir }
+    if ($env:VICTORY_FIDELITYFX_DIR) { $ffxCandidates += $env:VICTORY_FIDELITYFX_DIR }
+    $ffxCandidates += (Join-Path $LocalRepoRoot 'amd-sdk\FidelityFX\bin')
+    $ffxCandidates += (Join-Path (Split-Path $ExePath) 'fidelityfx')
+    $ffxCandidates += 'E:\victory-perf\amd-sdk\FidelityFX\bin'
+    $ffxCandidates += 'D:\gta6-re\VIctory-NVIDIA-Hybrid\amd-sdk\FidelityFX\bin'
+    $resolvedFfxDir = $ffxCandidates |
+        Where-Object { $_ -and ((Test-Path (Join-Path $_ 'amd_fidelityfx_upscaler_dx12.dll')) -or (Test-Path (Join-Path $_ 'amd_fidelityfx_loader_dx12.dll'))) } |
+        Select-Object -First 1
+    if (-not $resolvedFfxDir -and -not $DryRun -and ($activeUpscaler -eq 'fsr' -or $activeFgType -eq 'fsr')) {
+        $getFsrScript = Join-Path $LocalRepoRoot 'scripts\get-amd-fsr.ps1'
+        if (Test-Path $getFsrScript) {
+            Write-Host "[run-nvidia-fast] Fetching AMD FidelityFX DX12 SDK..." -ForegroundColor Yellow
+            try { & $getFsrScript } catch { Write-Host "[run-nvidia-fast] FidelityFX fetch warning: $_" -ForegroundColor Yellow }
+            $resolvedFfxDir = $ffxCandidates |
+                Where-Object { $_ -and ((Test-Path (Join-Path $_ 'amd_fidelityfx_upscaler_dx12.dll')) -or (Test-Path (Join-Path $_ 'amd_fidelityfx_loader_dx12.dll'))) } |
+                Select-Object -First 1
+        }
+    }
+    if ($resolvedFfxDir) {
+        $env:VICTORY_FIDELITYFX_DIR = $resolvedFfxDir
+    }
+
+    Remove-Item Env:VICTORY_UPSCALER, Env:VICTORY_RENDER_SCALE, Env:VICTORY_FFX_SCALE, Env:VICTORY_FSR, Env:VICTORY_FSR_4K, Env:VICTORY_DLSS_4K, Env:VICTORY_DLSS, Env:VICTORY_DLSS_MODE, Env:VICTORY_HOST_FSR, Env:VICTORY_UPSCALE_MODE, Env:VICTORY_NATIVE_FG -ErrorAction SilentlyContinue
     if (-not $env:VICTORY_OUTPUT) {
         $env:VICTORY_OUTPUT = $Output
     }
-    $effectiveDlssMode = if ($activeDlss -ne 'off') { $activeDlss } else { 'dlaa' }
-    $env:VICTORY_DLSS = '1'
-    $env:VICTORY_DLSS_MODE = $effectiveDlssMode
+    if ($activeUpscaler -eq 'dlss') {
+        $env:VICTORY_DLSS = '1'
+        $env:VICTORY_DLSS_MODE = $activeMode
+        $slLabel = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { 'auto' }
+        $upscaleSummary = "DLSS $activeMode (preset=$($env:VICTORY_DLSS_PRESET), sl=$slLabel)"
+    } elseif ($activeUpscaler -eq 'fsr') {
+        $env:VICTORY_HOST_FSR = '1'
+        $env:VICTORY_UPSCALE_MODE = $activeMode
+        $ffxLabel = if ($env:VICTORY_FIDELITYFX_DIR) { $env:VICTORY_FIDELITYFX_DIR } else { 'auto' }
+        $upscaleSummary = "FSR 3.1 $activeMode (ffx=$ffxLabel)"
+    } else {
+        $env:VICTORY_NATIVE_FG = '1'
+        $upscaleSummary = 'Native 1.0 (no DLSS/FSR upscaling)'
+    }
+
     if ($activeFgType -ne 'fsr') {
         $env:VICTORY_FRAMEGEN = '1'
         $env:VICTORY_FRAMEGEN_X = "$activeFg"
@@ -445,22 +521,22 @@ if ($activeDlss -ne 'off' -or $activeFg -ge 2) {
     if (-not $PSBoundParameters.ContainsKey('TextureRoom') -and -not $env:VICTORY_TEXTURE_ROOM_PERCENT) {
         $env:VICTORY_TEXTURE_ROOM_PERCENT = if ($activeFg -ge 2) { '80' } else { '86' }
     }
-    $slLabel = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { 'auto' }
-    $dlssSummary = "$effectiveDlssMode (preset=$($env:VICTORY_DLSS_PRESET), sl=$slLabel)"
     $fgSummary = if ($activeFg -ge 2) { "${activeFg}x ($activeFgType)" } else { "ready-live ($activeFgType)" }
 } else {
-    Remove-Item Env:VICTORY_DLSS, Env:VICTORY_DLSS_MODE, Env:VICTORY_DLSS_4K, Env:VICTORY_FRAMEGEN, Env:VICTORY_FRAMEGEN_X, Env:VICTORY_FSR_FRAMEGEN -ErrorAction SilentlyContinue
+    Remove-Item Env:VICTORY_DLSS, Env:VICTORY_DLSS_MODE, Env:VICTORY_DLSS_4K, Env:VICTORY_HOST_FSR, Env:VICTORY_UPSCALE_MODE, Env:VICTORY_NATIVE_FG, Env:VICTORY_FRAMEGEN, Env:VICTORY_FRAMEGEN_X, Env:VICTORY_FSR_FRAMEGEN -ErrorAction SilentlyContinue
 }
 
 # What the F1 menu shows and saves to, and how it starts this launcher again.
-$env:VICTORY_MENU_DLSS = $activeDlss
+Remove-Item Env:VICTORY_MENU_DLSS -ErrorAction SilentlyContinue
+$env:VICTORY_MENU_UPSCALER = $activeUpscaler
+$env:VICTORY_MENU_UPSCALE_MODE = $activeMode
 $env:VICTORY_MENU_FRAMEGEN = "$activeFg"
 $env:VICTORY_MENU_FG_TYPE = $activeFgType
 $env:VICTORY_MENU_CONSOLE = $Console
 $env:VICTORY_MENU_FILE = $SettingsFile
 $env:VICTORY_MENU_PLAY = $PSCommandPath
 $menuArgs = @()
-foreach ($name in @('TitleExe', 'RepoRoot', 'CacheDir', 'StreamlineDir', 'DlssDir')) {
+foreach ($name in @('TitleExe', 'RepoRoot', 'CacheDir', 'StreamlineDir', 'FidelityFxDir', 'DlssDir')) {
     if ($PSBoundParameters.ContainsKey($name)) {
         $value = (Get-Variable -Name $name -ValueOnly) -replace "'", "''"
         $menuArgs += @("-$name", "'$value'")
@@ -481,8 +557,8 @@ if ($SmoothMotion) {
 }
 
 $outputSummary = if ($env:VICTORY_OUTPUT) { $env:VICTORY_OUTPUT } else { $Output }
-$scaleSummary = if ($env:VICTORY_RENDER_SCALE) { $env:VICTORY_RENDER_SCALE } elseif ($activeDlss -ne 'off' -or $activeFg -ge 2) { "dlss-$effectiveDlssMode" } else { ([string]$Scale).Replace(',', '.') }
-Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $outputSummary | Scale: $scaleSummary | DLSS: $dlssSummary | FrameGen: $fgSummary | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
+$scaleSummary = if ($env:VICTORY_RENDER_SCALE) { $env:VICTORY_RENDER_SCALE } elseif ($activeUpscaler -in @('dlss', 'fsr')) { "$activeUpscaler-$activeMode" } else { '1.0 (native)' }
+Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $outputSummary | Scale: $scaleSummary | Upscaler: $upscaleSummary | FrameGen: $fgSummary | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
 
 $argList = @('run')
 if (-not $DryRun) { $argList += '--execute' }

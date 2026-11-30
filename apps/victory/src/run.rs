@@ -191,8 +191,33 @@ pub fn run(
     let mut sl_asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     sl_asked.series_s = matches!(console, Console::SeriesS);
     let sl_available = victory_hle::streamline::init(&sl_asked);
+    let mut host_fsr_ready = false;
+    if sl_asked.host_fsr && execute {
+        match fidelityfx::use_host_dir(&sl_asked.fidelityfx_dir) {
+            Ok(version) => {
+                println!(
+                    "upscaling      AMD FSR {version} (PC DX12 from {})",
+                    sl_asked.fidelityfx_dir.display()
+                );
+                host_fsr_ready = true;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    folder = %sl_asked.fidelityfx_dir.display(),
+                    "FSR upscaler requested (VICTORY_HOST_FSR=1), but PC FidelityFX DLL did not start; falling back to native passthrough"
+                );
+                sl_asked.native_passthrough = true;
+            }
+        }
+    }
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let sl_upscaler = (sl_available.dlss || sl_available.framegen || sl_available.fsr_framegen || fsr_path)
+    let sl_upscaler = (sl_available.dlss
+        || sl_available.framegen
+        || sl_available.fsr_framegen
+        || sl_asked.native_passthrough
+        || host_fsr_ready
+        || fsr_path)
         .then_some(sl_asked.mode);
     for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
         println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
@@ -466,7 +491,9 @@ pub fn run(
         }
     };
     let observer = NativeFramegenImports(&with_dlls);
-    let title_imports: &dyn victory_loader::ImportResolver = if victory_hle::streamline::serving() {
+    let title_imports: &dyn victory_loader::ImportResolver = if fidelityfx::serving() {
+        &with_dlls
+    } else if victory_hle::streamline::serving() {
         &interposed
     } else if native_framegen {
         &observer

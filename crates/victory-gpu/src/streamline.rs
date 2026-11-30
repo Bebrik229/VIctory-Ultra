@@ -84,10 +84,15 @@ pub struct Asked {
     /// (`VICTORY_FIDELITYFX_DIR`).
     pub fsr_framegen: bool,
     pub fidelityfx_dir: PathBuf,
+    /// `VICTORY_NATIVE_FG=1`: true native 1.0 passthrough (`CopyResource`) on
+    /// the host list without DLSS or FSR upscaling, while noting depth and
+    /// motion vectors for DLSS Multi-Frame Generation or FSR 3 Frame Gen.
+    pub native_passthrough: bool,
+    /// `VICTORY_HOST_FSR=1`: PC `amd_fidelityfx_upscaler_dx12.dll` (`FSR 3.1`)
+    /// serves upscaling on the host GPU alongside DLSS MFG or FSR 3 Frame Gen.
+    pub host_fsr: bool,
     /// The Series S profile (the caller sets it; from the environment,
-    /// `VICTORY_MENU_CONSOLE=series-s`). Without DLSS the title's own
-    /// FidelityFX upscales, made for the Series S sizes only: FSR 3 frame
-    /// generation, which needs that upscaling, runs on Series X with DLSS only.
+    /// `VICTORY_MENU_CONSOLE=series-s`).
     pub series_s: bool,
 }
 
@@ -133,23 +138,32 @@ impl Asked {
                 present_hook: false,
                 fsr_framegen: false,
                 fidelityfx_dir: fsr::dir_from_env(),
+                native_passthrough: false,
+                host_fsr: false,
                 series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
             });
         }
         let dlss_raw = var("VICTORY_DLSS");
         let dlss_named_mode = dlss_raw.as_deref().and_then(Mode::from_name);
         let dlss_on = on("VICTORY_DLSS") || dlss_named_mode.is_some();
+        let native_passthrough =
+            !dlss_on && (on("VICTORY_NATIVE_FG") || on("VICTORY_NATIVE_PASSTHROUGH"));
+        let host_fsr = !dlss_on && !native_passthrough && on("VICTORY_HOST_FSR");
         let framegen = var("VICTORY_FRAMEGEN")
             .is_some_and(|v| matches!(v.trim(), "1" | "2" | "3" | "4" | "5" | "6"));
         let fsr_framegen = fsr::asked_from_env();
-        let mode = match var("VICTORY_DLSS_MODE") {
-            Some(name) => Mode::from_name(&name).ok_or_else(|| {
-                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
-            })?,
-            None if dlss_named_mode.is_some() => dlss_named_mode.unwrap(),
-            // Frame generation alone keeps the scene at the output's size.
-            None if (framegen || fsr_framegen) && !dlss_on => Mode::Dlaa,
-            None => Mode::Quality,
+        let mode = if native_passthrough {
+            Mode::Dlaa
+        } else {
+            match var("VICTORY_DLSS_MODE").or_else(|| var("VICTORY_UPSCALE_MODE")) {
+                Some(name) => Mode::from_name(&name).ok_or_else(|| {
+                    format!("upscale mode '{name}': not one of dlaa, quality, balanced, performance, ultraperformance")
+                })?,
+                None if dlss_named_mode.is_some() => dlss_named_mode.unwrap(),
+                // Frame generation alone keeps the scene at the output's size.
+                None if (framegen || fsr_framegen) && !dlss_on && !host_fsr => Mode::Dlaa,
+                None => Mode::Quality,
+            }
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
             Some(name) => plan::preset(&name)
@@ -173,6 +187,8 @@ impl Asked {
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
+            native_passthrough,
+            host_fsr,
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
         })
     }
@@ -394,18 +410,22 @@ pub fn init(asked: &Asked) -> Available {
     } else {
         Some(NoDlss::Card)
     };
-    // FSR 3 frame generation needs DLSS for the upscaling, on either console. On Series X the
-    // title's own FidelityFX takes the Series S sizes only and the title fails without DLSS; on
-    // Series S, with its own FidelityFX upscaler running beside our frame generation, the title
-    // stopped on a check (0x80000003 at +0x2219650) seconds into the start (2026-11-27: muted
-    // runs here, issues #272, #308 and #331; with DLSS on, both consoles ran).
-    let fsr_needs_dlss = asked.fsr_framegen && !available.dlss;
+    // FSR 3 frame generation needs a host-side dispatch handler (DLSS, PC FSR 3.1, or Native
+    // passthrough) so the title's shipping console FSR4 DLL never runs alongside our swap chain.
+    let fsr_needs_dlss =
+        asked.fsr_framegen && !available.dlss && !asked.native_passthrough && !asked.host_fsr;
     if fsr_needs_dlss {
         tracing::warn!(
-            "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
+            "FSR 3 frame generation stays off: enable DLSS, PC FSR (VICTORY_HOST_FSR=1), or Native FG (VICTORY_NATIVE_FG=1) so the console upscaler DLL is bypassed"
         );
     }
     let fsr_framegen = asked.fsr_framegen && !fsr_needs_dlss && fsr::init(&asked.fidelityfx_dir);
+    if fsr_framegen && asked.hudless {
+        HUDLESS_WANTED.store(true, Release);
+    }
+    if !asked.any() && (asked.native_passthrough || asked.host_fsr || fsr_framegen) {
+        let _ = PLAN.set(Plan { asked: asked.clone(), dlss: false, framegen: false });
+    }
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
@@ -870,16 +890,18 @@ fn load(path: &Path) -> Result<Sl, String> {
     })
 }
 
-/// Whether the title's FidelityFX calls are to be served (DLSS or frame
-/// generation is on): `victory_hle` then puts its own in front of them.
+/// Whether the title's FidelityFX calls are to be served (DLSS, Native FG
+/// passthrough, or frame generation is on): `victory_hle` then puts its own
+/// in front of them (unless PC `fidelityfx.rs` `HOST` serves FSR directly).
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen || p.asked.native_passthrough) || fsr::noting()
 }
 
-/// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
-/// and Streamline loaded).
+/// Whether the host takes the title's upscale dispatches (`DLSS` or `Native FG`
+/// passthrough), so `ffxCreateContext` clamps the dummy Xbox context to the
+/// shipping sizes (`1280x720 -> 1920x1080`).
 pub fn upscaling() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss)
+    PLAN.get().is_some_and(|p| p.dlss || p.asked.native_passthrough)
 }
 
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
@@ -1096,9 +1118,10 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 pub fn upscale(up: &Upscale) -> Taken {
     let plan = PLAN.get();
     let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
+    let passthrough = !dlss && plan.is_some_and(|p| p.asked.native_passthrough);
     // (FSR 3 frame generation reads the same inputs at the present.)
     let framegen = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire) || fsr::noting();
-    if !dlss && !framegen {
+    if !dlss && !passthrough && !framegen {
         return Taken::No(if plan.is_none() {
             "Streamline is not loaded"
         } else {
@@ -1114,6 +1137,14 @@ pub fn upscale(up: &Upscale) -> Taken {
     if dlss && let Err(why) = validate(up) {
         return Taken::No(why);
     }
+    if passthrough
+        && (!crate::resource::is_resource(up.resources[COLOUR].0)
+            || !crate::resource::is_resource(up.resources[OUTPUT].0)
+            || crate::resource::host_copy(up.resources[COLOUR].0).is_none()
+            || crate::resource::host_copy(up.resources[OUTPUT].0).is_none())
+    {
+        return Taken::No("native passthrough colour or output has no host texture");
+    }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
     let up = *up;
     let asked = crate::list::external(
@@ -1122,13 +1153,96 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen {
                 note(host, &up, id);
             }
-            dlss && evaluate(host, &up, id)
+            if dlss {
+                evaluate(host, &up, id)
+            } else if passthrough {
+                passthrough_copy(host, &up)
+            } else {
+                false
+            }
         }),
     );
     if !asked {
         return Taken::No("the title's list records nowhere (no host list)");
     }
-    if dlss { Taken::Dlss } else { Taken::Noted }
+    if dlss || passthrough { Taken::Dlss } else { Taken::Noted }
+}
+
+/// Notes depth, motion vectors, and camera on `host` for Streamline DLSS-G or
+/// FSR 3 Frame Generation when an external host upscaler (`fidelityfx.rs` PC
+/// FSR 3.1) handles `ffxDispatch` directly.
+pub(crate) fn note_for_host_list(host: &crate::host::HostList, up: &Upscale) {
+    let plan = PLAN.get();
+    let framegen = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire) || fsr::noting();
+    if !framegen {
+        return;
+    }
+    let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    note(host, up, id);
+}
+
+/// True 1.0 native resolution passthrough (`CopyResource` / `CopyTextureRegion`
+/// from `COLOUR` to `OUTPUT`) without running DLSS or FSR upscaling, so Frame
+/// Generation runs on raw native pixels.
+fn passthrough_copy(host: &crate::host::HostList, up: &Upscale) -> bool {
+    const COPY_SOURCE: u32 = 0x800;
+    const COPY_DEST: u32 = 0x400;
+    let col_obj = up.resources[COLOUR].0;
+    let out_obj = up.resources[OUTPUT].0;
+    let _ = crate::external::prepare_input(host, col_obj);
+    let _ = crate::external::prepare_input(host, up.resources[DEPTH].0);
+    let _ = crate::external::prepare_input(host, up.resources[MOTION].0);
+    // Keep depth and motion in shader-read state for Frame Generation at Present.
+    let _ = crate::external::host_texture(host, up.resources[DEPTH].0, plan::input_state(up.resources[DEPTH].1));
+    let _ = crate::external::host_texture(host, up.resources[MOTION].0, plan::input_state(up.resources[MOTION].1));
+    let Some((col_tex, col_state)) = crate::external::host_texture(host, col_obj, COPY_SOURCE) else {
+        return false;
+    };
+    let Some((out_tex, out_state)) = crate::external::host_texture(host, out_obj, COPY_DEST) else {
+        return false;
+    };
+    if col_state != COPY_SOURCE || out_state != COPY_DEST || col_tex.as_raw() == out_tex.as_raw() {
+        return false;
+    }
+    // SAFETY: live D3D12 textures held by the open host command list.
+    unsafe {
+        let cd = col_tex.GetDesc();
+        let od = out_tex.GetDesc();
+        if cd.Width == od.Width && cd.Height == od.Height && cd.DepthOrArraySize == od.DepthOrArraySize && cd.MipLevels == od.MipLevels {
+            host.list.CopyResource(&out_tex, &col_tex);
+        } else {
+            let w = up.camera.render[0].min(cd.Width as u32).min(od.Width as u32);
+            let h = up.camera.render[1].min(cd.Height).min(od.Height);
+            if w == 0 || h == 0 {
+                return false;
+            }
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&out_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&col_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let region = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            host.list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
+        }
+    }
+    let _ = crate::external::host_texture(host, col_obj, plan::input_state(up.resources[COLOUR].1));
+    let _ = crate::external::host_texture(host, out_obj, plan::output_state(up.resources[OUTPUT].1));
+    crate::external::output_written(out_obj);
+    host.keep(&col_tex);
+    host.keep(&out_tex);
+    once!(
+        info,
+        render = ?up.camera.render,
+        output = ?up.camera.output,
+        "Native FG: 1:1 native colour passthrough recorded on GPU (no DLSS/FSR upscaling)"
+    );
+    crate::external::panel_upscaled("NATIVE", up.camera.render, up.camera.output);
+    false
 }
 
 /// The title's own upscaling ran for this reason.

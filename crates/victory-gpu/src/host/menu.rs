@@ -68,11 +68,12 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 /// The first value of each is what `run-nvidia-fast.ps1` starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
-    // DLSS Super Resolution & Frame Generation (Streamline / FSR 3).
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("off", "OFF"), ("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERF"), ("dlaa", "DLAA (NATIVE)")], live: false },
+    // Upscaler (Native / DLSS / FSR 3.1) & Frame Generation (DLSS MFG 2X-6X / FSR 3 FG), completely separate.
+    Item { var: "VICTORY_MENU_UPSCALER", label: "UPSCALER", values: &[("native", "NATIVE (OFF)"), ("dlss", "DLSS"), ("fsr", "FSR 3.1")], live: false },
+    Item { var: "VICTORY_MENU_UPSCALE_MODE", label: "UPSCALE MODE", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERF"), ("dlaa", "NATIVE AA (DLAA)")], live: false },
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS (RTX 40/50)"), ("fsr", "FSR 3")], live: false },
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")], live: false },
@@ -545,18 +546,44 @@ impl Menu {
                 cmd.env(item.var, v);
             }
         }
-        let dlss = val("VICTORY_MENU_DLSS");
+        let upscaler = val("VICTORY_MENU_UPSCALER");
+        let mode = match val("VICTORY_MENU_UPSCALE_MODE") {
+            "" => "quality",
+            m => m,
+        };
         let fg_n = val("VICTORY_MENU_FRAMEGEN").parse::<u32>().unwrap_or(0);
         let fg_type = val("VICTORY_MENU_FG_TYPE");
-        if (!dlss.is_empty() && dlss != "off") || fg_n >= 2 {
+        cmd.env_remove("VICTORY_MENU_DLSS");
+        if matches!(upscaler, "dlss" | "fsr") || fg_n >= 2 {
             cmd.env_remove("VICTORY_UPSCALER")
                 .env_remove("VICTORY_RENDER_SCALE")
                 .env_remove("VICTORY_FFX_SCALE")
                 .env_remove("VICTORY_FSR")
                 .env_remove("VICTORY_FSR_4K")
                 .env_remove("VICTORY_DLSS_4K");
-            let mode = if !dlss.is_empty() && dlss != "off" { dlss } else { "dlaa" };
-            cmd.env("VICTORY_DLSS", "1").env("VICTORY_DLSS_MODE", mode);
+            match upscaler {
+                "dlss" => {
+                    cmd.env("VICTORY_DLSS", "1")
+                        .env("VICTORY_DLSS_MODE", mode)
+                        .env_remove("VICTORY_HOST_FSR")
+                        .env_remove("VICTORY_UPSCALE_MODE")
+                        .env_remove("VICTORY_NATIVE_FG");
+                }
+                "fsr" => {
+                    cmd.env("VICTORY_HOST_FSR", "1")
+                        .env("VICTORY_UPSCALE_MODE", mode)
+                        .env_remove("VICTORY_DLSS")
+                        .env_remove("VICTORY_DLSS_MODE")
+                        .env_remove("VICTORY_NATIVE_FG");
+                }
+                _ => {
+                    cmd.env("VICTORY_NATIVE_FG", "1")
+                        .env_remove("VICTORY_DLSS")
+                        .env_remove("VICTORY_DLSS_MODE")
+                        .env_remove("VICTORY_HOST_FSR")
+                        .env_remove("VICTORY_UPSCALE_MODE");
+                }
+            }
             if fg_type != "fsr" {
                 cmd.env("VICTORY_FRAMEGEN", "1")
                     .env("VICTORY_FRAMEGEN_X", fg_n.to_string());
@@ -573,6 +600,9 @@ impl Menu {
         } else {
             cmd.env_remove("VICTORY_DLSS")
                 .env_remove("VICTORY_DLSS_MODE")
+                .env_remove("VICTORY_HOST_FSR")
+                .env_remove("VICTORY_UPSCALE_MODE")
+                .env_remove("VICTORY_NATIVE_FG")
                 .env_remove("VICTORY_FRAMEGEN")
                 .env_remove("VICTORY_FRAMEGEN_X")
                 .env_remove("VICTORY_FSR_FRAMEGEN");

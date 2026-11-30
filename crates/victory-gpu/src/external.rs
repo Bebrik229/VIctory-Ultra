@@ -41,6 +41,7 @@ pub fn panel_upscaled(by: &'static str, render: [u32; 2], output: [u32; 2]) {
     let kind = match by {
         "DLSS" => 1,
         "FSR" => 2,
+        "NATIVE" => 4,
         _ => 3,
     };
     PANEL_KIND.store(kind, Ordering::Relaxed);
@@ -71,6 +72,7 @@ pub(crate) fn upscaler_panel_line() -> String {
             1 => "DLSS",
             2 => "FSR",
             3 => "HOST",
+            4 => "NATIVE",
             _ => "",
         }
     };
@@ -148,6 +150,12 @@ impl Recording<'_> {
     /// Record AMD's preparation after the upscaler, on the same host list.
     pub fn prepare_framegen(&self, input: crate::framegen::Inputs<'_>) {
         let _ = crate::framegen::prepare(self.commands(), self.title_list, input);
+    }
+
+    /// Note depth, motion vectors, and camera on this host list for Streamline
+    /// DLSS Multi-Frame Generation or FSR 3 Frame Generation.
+    pub fn note_streamline_framegen(&self, up: &crate::streamline::Upscale) {
+        crate::streamline::note_for_host_list(self.host, up);
     }
 }
 

@@ -303,15 +303,29 @@ pub(crate) fn asked_from_env() -> bool {
     std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
 }
 
-/// `VICTORY_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
+/// `VICTORY_FIDELITYFX_DIR`, `amd-sdk\FidelityFX\bin`, or a `fidelityfx` folder beside our exe.
 pub(crate) fn dir_from_env() -> PathBuf {
-    match std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("fidelityfx")))
-            .unwrap_or_else(|| PathBuf::from("fidelityfx")),
+    if let Some(dir) = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        cands.push(dir.join("fidelityfx"));
+        cands.push(dir.join("amd-sdk").join("FidelityFX").join("bin"));
+        cands.push(dir.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.join("amd-sdk").join("FidelityFX").join("bin"));
+        cands.push(cwd.join("fidelityfx"));
+    }
+    cands.push(PathBuf::from(r"E:\victory-perf\amd-sdk\FidelityFX\bin"));
+    cands.push(PathBuf::from(r"D:\gta6-re\VIctory-NVIDIA-Hybrid\amd-sdk\FidelityFX\bin"));
+    cands
+        .into_iter()
+        .find(|d| d.join(LOADER).is_file() || d.join("amd_fidelityfx_upscaler_dx12.dll").is_file())
+        .unwrap_or_else(|| PathBuf::from("fidelityfx"))
 }
 
 /// Loads AMD's DLLs from `dir` (signatures checked first); whether they are in.

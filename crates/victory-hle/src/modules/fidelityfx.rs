@@ -930,6 +930,29 @@ fn record_dispatch(
                     [dispatch.resources[1].state, dispatch.resources[2].state],
                 );
             }
+            if victory_gpu::streamline::serving() {
+                let up = victory_gpu::streamline::Upscale {
+                    context: unsafe { *context } as usize,
+                    list: dispatch.list.cast::<Object>().cast_const(),
+                    resources: dispatch
+                        .resources
+                        .map(|r| (r.resource.cast::<Object>().cast_const(), r.state)),
+                    camera: victory_gpu::streamline::plan::Camera {
+                        jitter: dispatch.jitter,
+                        motion_scale: dispatch.motion_scale,
+                        render: dispatch.render_size,
+                        output: output_size,
+                        near: f32::from_bits(dispatch.settings[5]),
+                        far: f32::from_bits(dispatch.settings[6]),
+                        fov_y: f32::from_bits(dispatch.settings[7]),
+                        reset: dispatch.settings[4] & 0xff != 0,
+                        flags,
+                    },
+                    pre_exposure: f32::from_bits(dispatch.settings[3]),
+                    frame_ms: f32::from_bits(dispatch.settings[2]),
+                };
+                list.note_streamline_framegen(&up);
+            }
             victory_gpu::external::output_written(resource(6));
             victory_gpu::panel_upscaled("FSR", dispatch.render_size, output_size);
             ctx.first_dispatch.call_once(|| {
