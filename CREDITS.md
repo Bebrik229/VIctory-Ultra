@@ -18,6 +18,7 @@
 - **`Davidjc13/VIctory-7900XTX`** (`Davidjc13`) — Texture sweep / card-space wait optimizations and LDS atomic wave32 handling.
 - **`trustno1-coder/VIctory-NVIDIA`** — NVIDIA descriptor/performance speedups.
   - The F1 settings menu and its dot font (`host/menu.rs`, `host/font.rs`), and the input held back from the title while it is open (PR #32, `wike1701`)
+  - NVIDIA Streamline manual-hooking integration (`streamline.rs`, `streamline/abi.rs`, `streamline/plan.rs`, `streamline/fsr.rs`, `streamline_interpose.rs`, `native_1440p.rs`, GPL-3.0): DLSS Super Resolution, DLSS Multi-Frame Generation (`2X`–`6X`), AMD FSR 3 Frame Generation fallback, Series X HUDless color preservation, and live F1 FrameGen switching
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)** (`beloooo`) — Indirect-light ambient stand-in discovery (`VICTORY_AMBIENT`), pipeline worker threading, and `romainhedouin`'s contributions.
 - **Leonida (`mandy-main`, GPL-3.0-or-later)** — Release-ready in-run alternating-phase A/B telemetry (`VICTORY_AB`, `ab.rs`, `host/clock.rs`), and BC7 32-slot dictionary index fix (`bcpack.rs`, after `trustno1-coder/VIctory-NVIDIA` `f9de61c5`, GPL-3.0).
 - **`triippywhale`** — `fix/amd-view-heap-clamp` view heap clamping work.

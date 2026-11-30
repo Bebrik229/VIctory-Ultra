@@ -14,8 +14,15 @@ param(
     [ValidateSet('1280x720', '1664x936', '1920x1080', '2560x1440', '3840x2160')]
     [string]$Output = '1920x1080',
     [double]$Scale = 1.0,
-    [ValidateSet('off', 'quality', 'balanced', 'performance', 'ultra-performance')]
+    [ValidateSet('off', 'quality', 'balanced', 'performance', 'ultraperformance', 'ultra-performance', 'dlaa')]
     [string]$Dlss = 'off',
+    [ValidateSet('', 'default', 'j', 'k', 'l', 'm')]
+    [string]$DlssPreset = '',
+    [ValidateRange(0, 6)]
+    [int]$FrameGen = 0,
+    [ValidateSet('auto', 'dlss', 'fsr')]
+    [string]$FgType = 'auto',
+    [string]$StreamlineDir = '',
     [string]$DlssDir = '',
     [switch]$Quality,
     [switch]$Hair,
@@ -52,7 +59,13 @@ if (-not $RepoRoot) {
 }
 
 if (-not $ExePath) {
-    $ExePath = Join-Path $RepoRoot 'target\release\victory.exe'
+    $candidate = Join-Path $RepoRoot 'target\release\victory.exe'
+    $cargoTargetExe = if ($env:CARGO_TARGET_DIR) { Join-Path $env:CARGO_TARGET_DIR 'release\victory.exe' } else { $null }
+    if (-not (Test-Path $candidate) -and $cargoTargetExe -and (Test-Path $cargoTargetExe)) {
+        $ExePath = $cargoTargetExe
+    } else {
+        $ExePath = $candidate
+    }
 }
 $HashesFile = Join-Path $LocalRepoRoot 'scripts\rt_off_hashes.txt'
 if (-not (Test-Path $HashesFile)) {
@@ -302,8 +315,12 @@ if ($Quality) {
 }
 
 # The F1 menu's settings, saved in game: applied over the defaults above at every start
-# (an empty value removes the variable). VICTORY_MENU_CONSOLE is -Console.
+# (an empty value removes the variable). Explicit CLI parameters override saved menu values.
 $SettingsFile = if ($env:VICTORY_MENU_FILE) { $env:VICTORY_MENU_FILE } else { Join-Path $env:LOCALAPPDATA 'victory\victory-hybrid-settings.txt' }
+$menuDlss = ''
+$menuFrameGen = ''
+$menuFgType = ''
+$menuDlssPreset = ''
 if (Test-Path $SettingsFile) {
     $applied = @()
     foreach ($line in Get-Content $SettingsFile) {
@@ -311,7 +328,25 @@ if (Test-Path $SettingsFile) {
         $k = $Matches[1]
         $v = $Matches[2]
         if ($k -eq 'VICTORY_MENU_CONSOLE') {
-            if ($v -in @('series-s', 'series-x')) { $Console = $v }
+            if (-not $PSBoundParameters.ContainsKey('Console') -and $v -in @('series-s', 'series-x')) { $Console = $v }
+        } elseif ($k -eq 'VICTORY_OUTPUT') {
+            if (-not $PSBoundParameters.ContainsKey('Output') -and $v) {
+                $Output = $v
+                $env:VICTORY_OUTPUT = $v
+            }
+        } elseif ($k -eq 'VICTORY_RENDER_SCALE') {
+            if (-not $PSBoundParameters.ContainsKey('Scale') -and $v) {
+                $env:VICTORY_RENDER_SCALE = $v
+            }
+        } elseif ($k -eq 'VICTORY_MENU_DLSS') {
+            $menuDlss = $v
+        } elseif ($k -eq 'VICTORY_MENU_FRAMEGEN') {
+            $menuFrameGen = $v
+        } elseif ($k -eq 'VICTORY_MENU_FG_TYPE') {
+            $menuFgType = $v
+        } elseif ($k -eq 'VICTORY_DLSS_PRESET') {
+            $menuDlssPreset = $v
+            if ($v) { $env:VICTORY_DLSS_PRESET = $v } else { Remove-Item Env:VICTORY_DLSS_PRESET -ErrorAction SilentlyContinue }
         } elseif ($v) {
             Set-Item "Env:$k" $v
         } else {
@@ -323,56 +358,109 @@ if (Test-Path $SettingsFile) {
         Write-Host "[run-nvidia-fast] F1 menu settings from ${SettingsFile}: $($applied -join ' ')"
     }
 }
-# Native NVIDIA DLSS Super Resolution setup (after F1 settings so Console & preset stay consistent).
-if ($PSBoundParameters.ContainsKey('Dlss') -and $Dlss -eq 'off') {
-    Remove-Item Env:VICTORY_DLSS, Env:VICTORY_DLSS_4K -ErrorAction SilentlyContinue
-}
-$activeDlss = if ($Dlss -ne 'off') {
+
+$activeDlss = if ($PSBoundParameters.ContainsKey('Dlss')) {
     $Dlss.ToLowerInvariant()
-} elseif ($Console -eq 'series-s' -and $env:VICTORY_DLSS -and $env:VICTORY_DLSS -ne '0') {
-    $env:VICTORY_DLSS.ToLowerInvariant()
-} elseif ($Console -eq 'series-x' -and $env:VICTORY_DLSS_4K -and $env:VICTORY_DLSS_4K -ne '0') {
-    $env:VICTORY_DLSS_4K.ToLowerInvariant()
+} elseif ($menuDlss) {
+    $menuDlss.ToLowerInvariant()
 } else {
-    'off'
+    $Dlss.ToLowerInvariant()
 }
-$dlssSummary = 'off'
-if ($activeDlss -ne 'off') {
-    $dlssCandidates = @()
-    if ($DlssDir) { $dlssCandidates += $DlssDir }
-    if ($env:VICTORY_DLSS_DIR) { $dlssCandidates += $env:VICTORY_DLSS_DIR }
-    $dlssCandidates += (Split-Path -Parent $TitleExe)
-    $dlssCandidates += (Split-Path -Parent $ExePath)
-    $dlssCandidates += (Join-Path $LocalRepoRoot 'dlss')
-    $resolvedDlssDir = $dlssCandidates |
-        Where-Object { $_ -and (Test-Path (Join-Path $_ 'nvngx_dlss.dll')) } |
-        Select-Object -First 1
-    if ($DlssDir) {
-        $env:VICTORY_DLSS_DIR = $DlssDir
-    } elseif ($resolvedDlssDir) {
-        $env:VICTORY_DLSS_DIR = $resolvedDlssDir
-    }
-    if (-not $resolvedDlssDir) {
-        Write-Host "[run-nvidia-fast] Warning: nvngx_dlss.dll not found in game folder or -DlssDir; copy nvngx_dlss.dll next to the title exe or pass -DlssDir <folder>." -ForegroundColor Yellow
-    }
-    Remove-Item Env:VICTORY_UPSCALER, Env:VICTORY_RENDER_SCALE, Env:VICTORY_FFX_SCALE, Env:VICTORY_FSR, Env:VICTORY_FSR_4K, Env:VICTORY_FRAMEGEN -ErrorAction SilentlyContinue
-    if ($Console -eq 'series-s') {
-        $env:VICTORY_DLSS = $activeDlss
-        Remove-Item Env:VICTORY_DLSS_4K -ErrorAction SilentlyContinue
+if ($activeDlss -eq 'ultra-performance') { $activeDlss = 'ultraperformance' }
+
+$activeFg = if ($PSBoundParameters.ContainsKey('FrameGen')) {
+    $FrameGen
+} elseif ($menuFrameGen -match '^\d+$') {
+    [int]$menuFrameGen
+} else {
+    $FrameGen
+}
+
+$activeFgType = if ($PSBoundParameters.ContainsKey('FgType')) {
+    $FgType.ToLowerInvariant()
+} elseif ($menuFgType -in @('auto', 'dlss', 'fsr')) {
+    $menuFgType.ToLowerInvariant()
+} else {
+    $FgType.ToLowerInvariant()
+}
+
+if ($PSBoundParameters.ContainsKey('DlssPreset')) {
+    if ($DlssPreset -and $DlssPreset -ne 'default') {
+        $env:VICTORY_DLSS_PRESET = $DlssPreset.ToLowerInvariant()
     } else {
-        $env:VICTORY_DLSS_4K = $activeDlss
-        Remove-Item Env:VICTORY_DLSS, Env:VICTORY_OUTPUT -ErrorAction SilentlyContinue
+        Remove-Item Env:VICTORY_DLSS_PRESET -ErrorAction SilentlyContinue
     }
-    $dlssDirLabel = if ($env:VICTORY_DLSS_DIR) { $env:VICTORY_DLSS_DIR } else { 'unset' }
-    $dlssSummary = "$activeDlss (dir=$dlssDirLabel)"
+}
+
+# NVIDIA Streamline DLSS Super Resolution + Multi-Frame Generation (2X-6X) / FSR 3 FG setup.
+$dlssSummary = 'off'
+$fgSummary = 'off'
+if ($activeDlss -ne 'off' -or $activeFg -ge 2) {
+    $slCandidates = @()
+    if ($StreamlineDir) { $slCandidates += $StreamlineDir }
+    if ($DlssDir) { $slCandidates += $DlssDir }
+    if ($env:VICTORY_STREAMLINE_DIR) { $slCandidates += $env:VICTORY_STREAMLINE_DIR }
+    $slCandidates += (Join-Path $LocalRepoRoot 'nvidia-sdk\Streamline\bin\x64')
+    $slCandidates += (Join-Path (Split-Path $ExePath) 'nvidia-sdk\Streamline\bin\x64')
+    $slCandidates += (Join-Path (Split-Path $ExePath) 'streamline')
+    $slCandidates += 'E:\victory-perf\nvidia-sdk\Streamline\bin\x64'
+    $slCandidates += 'D:\gta6-re\VIctory-NVIDIA-Hybrid\nvidia-sdk\Streamline\bin\x64'
+    $slCandidates += 'D:\gta6-re\trustno1-VIctory-NVIDIA\nvidia-sdk\Streamline\bin\x64'
+    $slCandidates += 'C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64'
+    $resolvedSlDir = $slCandidates |
+        Where-Object { $_ -and (Test-Path (Join-Path $_ 'sl.interposer.dll')) } |
+        Select-Object -First 1
+    if (-not $resolvedSlDir -and -not $DryRun -and $activeFgType -ne 'fsr') {
+        $getSlScript = Join-Path $LocalRepoRoot 'scripts\get-nvidia-sdks.ps1'
+        if (Test-Path $getSlScript) {
+            Write-Host "[run-nvidia-fast] Fetching NVIDIA Streamline SDK..." -ForegroundColor Yellow
+            try { & $getSlScript } catch { Write-Host "[run-nvidia-fast] Streamline fetch warning: $_" -ForegroundColor Yellow }
+            $resolvedSlDir = $slCandidates |
+                Where-Object { $_ -and (Test-Path (Join-Path $_ 'sl.interposer.dll')) } |
+                Select-Object -First 1
+        }
+    }
+    if ($resolvedSlDir) {
+        $env:VICTORY_STREAMLINE_DIR = $resolvedSlDir
+    }
+    Remove-Item Env:VICTORY_UPSCALER, Env:VICTORY_RENDER_SCALE, Env:VICTORY_FFX_SCALE, Env:VICTORY_FSR, Env:VICTORY_FSR_4K, Env:VICTORY_DLSS_4K -ErrorAction SilentlyContinue
+    if (-not $env:VICTORY_OUTPUT) {
+        $env:VICTORY_OUTPUT = $Output
+    }
+    $effectiveDlssMode = if ($activeDlss -ne 'off') { $activeDlss } else { 'dlaa' }
+    $env:VICTORY_DLSS = '1'
+    $env:VICTORY_DLSS_MODE = $effectiveDlssMode
+    if ($activeFgType -ne 'fsr') {
+        $env:VICTORY_FRAMEGEN = '1'
+        $env:VICTORY_FRAMEGEN_X = "$activeFg"
+    } else {
+        Remove-Item Env:VICTORY_FRAMEGEN -ErrorAction SilentlyContinue
+        $env:VICTORY_FRAMEGEN_X = "$activeFg"
+    }
+    if ($activeFgType -ne 'dlss') {
+        $env:VICTORY_FSR_FRAMEGEN = '1'
+    } else {
+        Remove-Item Env:VICTORY_FSR_FRAMEGEN -ErrorAction SilentlyContinue
+    }
+    if (-not $PSBoundParameters.ContainsKey('TextureRoom') -and -not $env:VICTORY_TEXTURE_ROOM_PERCENT) {
+        $env:VICTORY_TEXTURE_ROOM_PERCENT = if ($activeFg -ge 2) { '80' } else { '86' }
+    }
+    $slLabel = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { 'auto' }
+    $dlssSummary = "$effectiveDlssMode (preset=$($env:VICTORY_DLSS_PRESET), sl=$slLabel)"
+    $fgSummary = if ($activeFg -ge 2) { "${activeFg}x ($activeFgType)" } else { "ready-live ($activeFgType)" }
+} else {
+    Remove-Item Env:VICTORY_DLSS, Env:VICTORY_DLSS_MODE, Env:VICTORY_DLSS_4K, Env:VICTORY_FRAMEGEN, Env:VICTORY_FRAMEGEN_X, Env:VICTORY_FSR_FRAMEGEN -ErrorAction SilentlyContinue
 }
 
 # What the F1 menu shows and saves to, and how it starts this launcher again.
+$env:VICTORY_MENU_DLSS = $activeDlss
+$env:VICTORY_MENU_FRAMEGEN = "$activeFg"
+$env:VICTORY_MENU_FG_TYPE = $activeFgType
 $env:VICTORY_MENU_CONSOLE = $Console
 $env:VICTORY_MENU_FILE = $SettingsFile
 $env:VICTORY_MENU_PLAY = $PSCommandPath
-$menuArgs = @('-Console', $Console, '-Output', $Output, '-Scale', ([string]$Scale).Replace(',', '.'))
-foreach ($name in @('TitleExe', 'RepoRoot', 'CacheDir', 'Dlss', 'DlssDir')) {
+$menuArgs = @()
+foreach ($name in @('TitleExe', 'RepoRoot', 'CacheDir', 'StreamlineDir', 'DlssDir')) {
     if ($PSBoundParameters.ContainsKey($name)) {
         $value = (Get-Variable -Name $name -ValueOnly) -replace "'", "''"
         $menuArgs += @("-$name", "'$value'")
@@ -392,9 +480,9 @@ if ($SmoothMotion) {
     $LaunchExe = $smPath
 }
 
-$outputSummary = if ($env:VICTORY_OUTPUT) { $env:VICTORY_OUTPUT } elseif ($activeDlss -ne 'off' -and $Console -eq 'series-x') { '3840x2160 (DLSS 4K)' } else { $Output }
-$scaleSummary = if ($env:VICTORY_RENDER_SCALE) { $env:VICTORY_RENDER_SCALE } elseif ($activeDlss -ne 'off') { "dlss-$activeDlss" } else { ([string]$Scale).Replace(',', '.') }
-Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $outputSummary | Scale: $scaleSummary | DLSS: $dlssSummary | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
+$outputSummary = if ($env:VICTORY_OUTPUT) { $env:VICTORY_OUTPUT } else { $Output }
+$scaleSummary = if ($env:VICTORY_RENDER_SCALE) { $env:VICTORY_RENDER_SCALE } elseif ($activeDlss -ne 'off' -or $activeFg -ge 2) { "dlss-$effectiveDlssMode" } else { ([string]$Scale).Replace(',', '.') }
+Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $outputSummary | Scale: $scaleSummary | DLSS: $dlssSummary | FrameGen: $fgSummary | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
 
 $argList = @('run')
 if (-not $DryRun) { $argList += '--execute' }

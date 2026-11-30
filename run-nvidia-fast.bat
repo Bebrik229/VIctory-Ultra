@@ -10,16 +10,22 @@ rem       game_scarlett_master.exe onto this .bat file.
 rem ============================================================================
 set "GAME_EXE="
 set "CONSOLE=series-x"
-set "OUTPUT=3840x2160"
+set "OUTPUT=2560x1440"
 set "SCALE=1"
-set "DLSS=performance"
-set "DLSS_DIR=E:\WarThunder\win64"
-rem --- Native NVIDIA DLSS Super Resolution presets (requires nvngx_dlss.dll in game dir or DLSS_DIR):
-rem   Series S 1080p DLSS Quality (720p -> 1080p, 12 GB budget):
-rem     set "CONSOLE=series-s" & set "OUTPUT=1920x1080" & set "DLSS=quality"
-rem   Series X 4K DLSS Performance (1080p -> 4K) or Ultra-Performance (720p -> 4K):
-rem     set "CONSOLE=series-x" & set "DLSS=performance"
-rem     set "CONSOLE=series-x" & set "DLSS=ultra-performance"
+set "DLSS=quality"
+set "DLSS_PRESET="
+set "FRAMEGEN=4"
+set "FG_TYPE=auto"
+set "STREAMLINE_DIR="
+set "DLSS_DIR="
+rem --- NVIDIA Streamline DLSS Super Resolution + Multi-Frame Generation (F1 menu in-game):
+rem   RTX 50 Series X 1440p DLSS Quality + 4X Multi-Frame Generation:
+rem     set "CONSOLE=series-x" & set "OUTPUT=2560x1440" & set "DLSS=quality" & set "FRAMEGEN=4"
+rem   RTX 40 Series X 1440p DLSS Quality + 2X Frame Generation:
+rem     set "CONSOLE=series-x" & set "OUTPUT=2560x1440" & set "DLSS=quality" & set "FRAMEGEN=2"
+rem   Series S 1080p DLSS Quality + 2X/4X Frame Generation:
+rem     set "CONSOLE=series-s" & set "OUTPUT=1920x1080" & set "DLSS=quality" & set "FRAMEGEN=2"
+rem   Press F1 in-game to change DLSS mode, DLSS model (Default/K/J/M/L), FrameGen (OFF/2X..6X LIVE), and FgType (AUTO/DLSS/FSR 3).
 set "SMOOTH_MOTION=0"
 set "QUALITY=0"
 set "HAIR=0"
@@ -110,16 +116,31 @@ goto collect_args
 :args_done
 
 set "PS_SWITCHES="
-if /I not "%DLSS%"=="off" if not "%DLSS%"=="" set "PS_SWITCHES=%PS_SWITCHES% -Dlss %DLSS%"
+set "MENU_SETTINGS=%LOCALAPPDATA%\victory\victory-hybrid-settings.txt"
+if defined VICTORY_MENU_FILE set "MENU_SETTINGS=%VICTORY_MENU_FILE%"
+if not exist "%MENU_SETTINGS%" (
+    set "PS_SWITCHES=-Console ""%CONSOLE%"" -Output ""%OUTPUT%"" -Scale %SCALE%"
+    if /I not "%DLSS%"=="off" if not "%DLSS%"=="" set "PS_SWITCHES=%PS_SWITCHES% -Dlss %DLSS%"
+    if not "%DLSS_PRESET%"=="" set "PS_SWITCHES=%PS_SWITCHES% -DlssPreset %DLSS_PRESET%"
+    if not "%FRAMEGEN%"=="" if not "%FRAMEGEN%"=="0" set "PS_SWITCHES=%PS_SWITCHES% -FrameGen %FRAMEGEN%"
+    if not "%FG_TYPE%"=="" set "PS_SWITCHES=%PS_SWITCHES% -FgType %FG_TYPE%"
+) else if "%FORCE_BAT_SETTINGS%"=="1" (
+    set "PS_SWITCHES=-Console ""%CONSOLE%"" -Output ""%OUTPUT%"" -Scale %SCALE%"
+    if /I not "%DLSS%"=="off" if not "%DLSS%"=="" set "PS_SWITCHES=%PS_SWITCHES% -Dlss %DLSS%"
+    if not "%DLSS_PRESET%"=="" set "PS_SWITCHES=%PS_SWITCHES% -DlssPreset %DLSS_PRESET%"
+    if not "%FRAMEGEN%"=="" if not "%FRAMEGEN%"=="0" set "PS_SWITCHES=%PS_SWITCHES% -FrameGen %FRAMEGEN%"
+    if not "%FG_TYPE%"=="" set "PS_SWITCHES=%PS_SWITCHES% -FgType %FG_TYPE%"
+)
+if defined STREAMLINE_DIR set "PS_SWITCHES=%PS_SWITCHES% -StreamlineDir ""%STREAMLINE_DIR%"""
 if defined DLSS_DIR set "PS_SWITCHES=%PS_SWITCHES% -DlssDir ""%DLSS_DIR%"""
 if /I "%SMOOTH_MOTION%"=="1" set "PS_SWITCHES=%PS_SWITCHES% -SmoothMotion"
 if /I "%QUALITY%"=="1" set "PS_SWITCHES=%PS_SWITCHES% -Quality"
 if /I "%HAIR%"=="1" set "PS_SWITCHES=%PS_SWITCHES% -Hair"
 
 if defined GAME_EXE (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%scripts\run-nvidia-fast.ps1" -TitleExe "%GAME_EXE%" -Console "%CONSOLE%" -Output "%OUTPUT%" -Scale %SCALE% %PS_SWITCHES% %EXTRA_ARGS%
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%scripts\run-nvidia-fast.ps1" -TitleExe "%GAME_EXE%" %PS_SWITCHES% %EXTRA_ARGS%
 ) else (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%scripts\run-nvidia-fast.ps1" -Console "%CONSOLE%" -Output "%OUTPUT%" -Scale %SCALE% %PS_SWITCHES% %EXTRA_ARGS%
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%scripts\run-nvidia-fast.ps1" %PS_SWITCHES% %EXTRA_ARGS%
 )
 set "RC=%ERRORLEVEL%"
 

@@ -66,7 +66,7 @@ NVIDIA Direct3D 12 drivers enforce a hard `1,000,000` shader-visible CBV/SRV/UAV
   - `RMB` = LT, `LMB` = RT, `X1` = B, `X2` = R3, plus 24-entry `FALLBACK_BUTTONS` keyboard mapping (`WASD` move, `Space`/`Left Shift` = A, `R`/`Backspace` = B, `X` = X, `G`/`Y` = Y, `Q`/`E` = LB/RB, `F`/`Left Ctrl` = LS, `H` = RS, `V`/`Tab` = View, `Esc` = Menu, `1`–`4` / Arrows = D-Pad).
 - **Anti-Stutter Tuning:** `VICTORY_PIPELINE_WAIT_MS=25`, `VICTORY_PIPELINE_WORKERS=4`, `VICTORY_PLACED_ORDER=1`.
 - **F3 stats panel in every build (`VICTORY_PANEL=1` shows it from the start):** frame rate and frame time, draws, how busy the GPU and the submitting thread are, copies, RAM and VRAM; the recording time is counted in `diagnostics` builds only.
-- **F1 settings menu (from `trustno1-coder/VIctory-NVIDIA`):** **`F1`** opens it (**Up/Down** pick, **Left/Right** change, **Enter** runs the line picked, **Esc** closes). Every change is saved at once to `%LOCALAPPDATA%\victory\victory-hybrid-settings.txt` (or `VICTORY_MENU_FILE`) and `run-nvidia-fast` applies it over its defaults at the next start; **SAVE AND RESTART NOW** starts the launcher again. While it is open, the keyboard, the stand-in pad and mouse look are held back from the game (a pad still works). `VICTORY_FPS_LINE=1` shows an FPS line at the top (also switchable in the menu).
+- **F1 settings menu + DLSS & Multi-Frame Generation (from `trustno1-coder/VIctory-NVIDIA`):** **`F1`** opens it (**Up/Down** pick, **Left/Right** change, **Enter** runs the line picked, **Esc** closes). Includes **DLSS** (`OFF`, `QUALITY`, `BALANCED`, `PERFORMANCE`, `ULTRA PERF`, `DLAA`), **DLSS Model** (`DEFAULT`, `K`, `J`, `M`, `L`), **Frame Generation** (`OFF`, `2X`, `3X`, `4X`, `5X`, `6X` — switches **LIVE** in-game without restarting when started with DLSS/Streamline active!), **Frame Gen Type** (`AUTO`, `DLSS`, `FSR 3`), and **MFG Unlocker**. Every change is saved at once to `%LOCALAPPDATA%\victory\victory-hybrid-settings.txt` (or `VICTORY_MENU_FILE`); **SAVE AND RESTART NOW** restarts the launcher (or `victory.exe` directly). While open, keyboard, stand-in pad and mouse look are held back from the game. `VICTORY_FPS_LINE=1` shows `FPS: xx.x  FG: xx.x` at the top.
 - **Water light switch (`VICTORY_WATER_LIGHT=1`):** the water's two tiled light programs (`CS_TransmissionVolumetrics_Tiled` `5dc3b25986622949`, `_Tiled_LocalLights` `6f225b641c5b0708`) are left out on 32-lane (NVIDIA) hosts, where their wave-wide form leaves whole tiles of open water dark and costs about 15 ms a frame (measured in `trustno1-coder/VIctory-NVIDIA` on an RTX 5070); `VICTORY_WATER_LIGHT=1` runs them where they translate.
 
 ### 5. Integrated Multi-Core Renderer Ports 1, 6, 7 & DirectStorage OOM Fix
@@ -156,14 +156,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\get-agility-sdk.ps1
 # Enable NVIDIA Smooth Motion 2x copy (victory_sm.exe) and optional hair shaders (-Hair)
 .\scripts\run-nvidia-fast.ps1 -TitleExe "D:\Games\GTA6\game_scarlett_master.exe" -SmoothMotion -Hair
 
-# Higher quality (RELAY=1, CARD_STEPS=0) or 2K scaled (requires -Console series-x)
-.\scripts\run-nvidia-fast.ps1 -Quality -Console series-x -Output 2560x1440 -Scale 0.67
+# Series X 2560x1440 + DLSS Quality + 4x Multi-Frame Generation (RTX 50)
+.\scripts\run-nvidia-fast.ps1 -Console series-x -Output 2560x1440 -Dlss quality -FrameGen 4
+
+# Series X 2560x1440 + DLSS Quality (FrameGen ready to toggle LIVE in F1 menu)
+.\scripts\run-nvidia-fast.ps1 -Console series-x -Output 2560x1440 -Dlss quality
 
 # Dry run (translation/init check without executing title entry)
 .\scripts\run-nvidia-fast.ps1 -DryRun
 ```
 
-> All launcher parameters (`-RepoRoot`, `-TitleExe`, `-CacheDir`, `-Console`, `-Output`, `-Scale`, `-Quality`, `-Hair`, `-SmoothMotion`, `-DryRun`) are optional; `VICTORY_GAME_DIR`, `VICTORY_CACHE_DIR`, and `VICTORY_DATA_DIR` environment variables or `victory.toml` are also supported (`-Hair` sets `VICTORY_HAIR=1`, off by default for best GPU speed and clean geometry).
+> All launcher parameters (`-RepoRoot`, `-TitleExe`, `-CacheDir`, `-Console`, `-Output`, `-Scale`, `-Dlss`, `-DlssPreset`, `-FrameGen`, `-FgType`, `-StreamlineDir`, `-Quality`, `-Hair`, `-SmoothMotion`, `-DryRun`) are optional; `VICTORY_GAME_DIR`, `VICTORY_CACHE_DIR`, and `VICTORY_DATA_DIR` environment variables or `victory.toml` are also supported (`-Hair` sets `VICTORY_HAIR=1`, off by default for best GPU speed and clean geometry).
 
 ### 3. Pre-warm Shaders (Optional)
 

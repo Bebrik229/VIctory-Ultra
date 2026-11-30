@@ -25,6 +25,7 @@ mod compose;
 #[cfg(windows)]
 mod copy_ahead;
 pub mod console;
+pub mod streamline;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]

@@ -185,9 +185,22 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let (working, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
+    let fps = 1e3 / ms.max(0.001);
+    let per = crate::streamline::shown_per_frame();
+    let mut line2 = if per > 1 {
+        format!(
+            "FG {}X {:.1} FPS {}",
+            per,
+            f64::from(per) * fps,
+            crate::external::upscaler_panel_line()
+        )
+    } else {
+        crate::external::upscaler_panel_line()
+    };
+    line2.truncate(40);
     vec![
-        format!("FPS {:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}", 1e3 / ms.max(0.001)),
-        crate::external::upscaler_panel_line(),
+        format!("FPS {:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}", fps),
+        line2,
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
         format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
         format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),

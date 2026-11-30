@@ -37,9 +37,17 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 const COLUMNS: u32 = 60;
 /// Lines of the box: a title, a help line, a blank, the settings shown, a
-/// blank, a note and the repository's link.
+/// blank, what the line picked does (`ABOUT`, else blank), a note and the
+/// repository's link.
 const ROWS: usize = 20;
-const LINES: u32 = ROWS as u32 + 6;
+const LINES: u32 = ROWS as u32 + 9;
+/// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
+const MFG: &str = "VICTORY_MFG_UNLOCKER";
+const ABOUT_MFG: [&str; 3] = [
+    "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
+    "ON: LOADED AT THE NEXT START WHEN ITS DLL IS GIVEN.",
+    "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
+];
 /// The last line of the box: where this build comes from.
 const REPO: &str = "GITHUB.COM/BEBRIK229/VICTORY-NVIDIA-HYBRID";
 const RIM: u32 = 4;
@@ -54,18 +62,28 @@ struct Item {
     live: bool,
 }
 
+const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 
 /// The first value of each is what `run-nvidia-fast.ps1` starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    // DLSS Super Resolution & Frame Generation (Streamline / FSR 3).
+    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("off", "OFF"), ("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERF"), ("dlaa", "DLAA (NATIVE)")], live: false },
+    Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
+    Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
+    Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     // The launcher's own choices.
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-s", "SERIES S"), ("series-x", "SERIES X")], live: false },
-    Item { var: "VICTORY_OUTPUT", label: "OUTPUT", values: &[("1920x1080", "1920X1080"), ("2560x1440", "2560X1440")], live: false },
+    Item { var: "VICTORY_OUTPUT", label: "OUTPUT", values: &[("1920x1080", "1920X1080"), ("2560x1440", "2560X1440"), ("3840x2160", "3840X2160")], live: false },
     Item { var: "VICTORY_RENDER_SCALE", label: "RENDER SCALE", values: &[("1", "1.0 (NATIVE)"), ("0.75", "0.75"), ("0.67", "0.67"), ("0.5", "0.5")], live: false },
     Item { var: "VICTORY_FRAME_INTERVAL_MS", label: "FRAME RATE CAP", values: &[("0", "NONE"), ("8.333", "120"), ("16.667", "60"), ("off", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     // The layer's switches.
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.6", "0.6"), ("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.0", "1.0"), ("1.5", "1.5"), ("2", "2"), ("0", "NONE")], live: false },
@@ -147,9 +165,10 @@ fn restart_command(play: &str, args: &str) -> String {
     )
 }
 
-/// Whether a change of `item` shows at once.
+/// Whether a change of `item` shows at once. Frame generation does when this
+/// run started with Streamline frame generation ready.
 fn live(item: &Item) -> bool {
-    item.live
+    item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
 }
 
 /// Whether the frame-rate line is shown at the top while the menu is closed
@@ -159,7 +178,7 @@ fn fps_line_on() -> &'static AtomicBool {
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_some_and(|v| v == "1")))
 }
 
-/// That line: the frames presented a second.
+/// That line: the frames rendered a second and, while frame generation shows more, those shown.
 fn fps_line() -> Option<String> {
     if !fps_line_on().load(Ordering::Relaxed) {
         return None;
@@ -172,7 +191,10 @@ fn fps_line() -> Option<String> {
     if fps <= 0.0 {
         return None;
     }
-    Some(format!("FPS: {fps:.1}"))
+    Some(match crate::streamline::shown_per_frame() {
+        1 => format!("FPS: {fps:.1}"),
+        per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
+    })
 }
 
 /// The index of `value` among the item's values (an unknown value: shown as
@@ -371,6 +393,12 @@ impl Menu {
             out.push(String::new());
         }
         out.push(String::new());
+        let about = if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
+            ABOUT_MFG
+        } else {
+            [""; 3]
+        };
+        out.extend(about.iter().map(|l| (*l).to_owned()));
         out.push(if self.note.is_empty() { "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned() } else { self.note.clone() });
         out.push(REPO.to_owned());
         out
@@ -405,6 +433,7 @@ impl Menu {
         match var {
             "VICTORY_FPS_LINE" => fps_line_on().store(value == "1", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             _ => {}
         }
     }
@@ -458,18 +487,101 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again in a new console, a few seconds on, and ends this run.
+    /// Starts the launcher again in a new console (or relaunches `victory.exe`
+    /// directly when started without the launcher), and ends this run.
     fn restart(&mut self) {
-        let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
+        if let Some(play) = std::env::var_os("VICTORY_MENU_PLAY").filter(|p| !p.is_empty()) {
+            let command = restart_command(&play.to_string_lossy(), &get("VICTORY_MENU_ARGS"));
+            match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
+                Ok(()) => {
+                    tracing::info!(command, "settings menu: restarting via launcher");
+                    crate::pipeline::save_pipeline_cache();
+                    // SAFETY: this process, with caches saved.
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                        TerminateProcess(GetCurrentProcess(), 0);
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "settings menu: restart failed");
+                    self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
+                }
+            }
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         };
-        let command = restart_command(&play.to_string_lossy(), &get("VICTORY_MENU_ARGS"));
-        match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
-            Ok(()) => {
-                tracing::info!(command, "settings menu: restarting");
-                // Ended at once: nothing of this run is left to save.
-                // SAFETY: this process, with nothing of its own left to save.
+        let val = |var: &str| {
+            ITEMS
+                .iter()
+                .position(|i| i.var == var)
+                .map(|idx| self.values[idx].as_str())
+                .unwrap_or("")
+        };
+        let console = match val("VICTORY_MENU_CONSOLE") {
+            "series-s" => "series-s",
+            "series-x" => "series-x",
+            _ => "",
+        };
+        let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if !console.is_empty() {
+            for i in 0..args.len() {
+                if args[i] == "--console" && i + 1 < args.len() {
+                    args[i + 1] = console.into();
+                } else if args[i].to_string_lossy().starts_with("--console=") {
+                    args[i] = format!("--console={console}").into();
+                }
+            }
+        }
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args).env("VICTORY_PREVIOUS_PID", std::process::id().to_string());
+        for (item, v) in ITEMS.iter().zip(&self.values) {
+            if v.is_empty() {
+                cmd.env_remove(item.var);
+            } else {
+                cmd.env(item.var, v);
+            }
+        }
+        let dlss = val("VICTORY_MENU_DLSS");
+        let fg_n = val("VICTORY_MENU_FRAMEGEN").parse::<u32>().unwrap_or(0);
+        let fg_type = val("VICTORY_MENU_FG_TYPE");
+        if (!dlss.is_empty() && dlss != "off") || fg_n >= 2 {
+            cmd.env_remove("VICTORY_UPSCALER")
+                .env_remove("VICTORY_RENDER_SCALE")
+                .env_remove("VICTORY_FFX_SCALE")
+                .env_remove("VICTORY_FSR")
+                .env_remove("VICTORY_FSR_4K")
+                .env_remove("VICTORY_DLSS_4K");
+            let mode = if !dlss.is_empty() && dlss != "off" { dlss } else { "dlaa" };
+            cmd.env("VICTORY_DLSS", "1").env("VICTORY_DLSS_MODE", mode);
+            if fg_type != "fsr" {
+                cmd.env("VICTORY_FRAMEGEN", "1")
+                    .env("VICTORY_FRAMEGEN_X", fg_n.to_string());
+            } else {
+                cmd.env_remove("VICTORY_FRAMEGEN")
+                    .env("VICTORY_FRAMEGEN_X", fg_n.to_string());
+            }
+            if fg_type != "dlss" {
+                cmd.env("VICTORY_FSR_FRAMEGEN", "1");
+            } else {
+                cmd.env_remove("VICTORY_FSR_FRAMEGEN");
+            }
+            cmd.env("VICTORY_TEXTURE_ROOM_PERCENT", if fg_n >= 2 { "80" } else { "86" });
+        } else {
+            cmd.env_remove("VICTORY_DLSS")
+                .env_remove("VICTORY_DLSS_MODE")
+                .env_remove("VICTORY_FRAMEGEN")
+                .env_remove("VICTORY_FRAMEGEN_X")
+                .env_remove("VICTORY_FSR_FRAMEGEN");
+        }
+        match cmd.spawn() {
+            Ok(_) => {
+                tracing::info!("settings menu: restarting executable directly");
+                crate::pipeline::save_pipeline_cache();
+                // SAFETY: terminates this process after saving caches.
                 unsafe {
                     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
                     TerminateProcess(GetCurrentProcess(), 0);
@@ -477,7 +589,7 @@ impl Menu {
                 std::process::exit(0);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "settings menu: restart failed");
+                tracing::warn!(error = %e, "settings menu: direct restart failed");
                 self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
             }
         }

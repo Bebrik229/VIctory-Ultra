@@ -169,6 +169,19 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    #[cfg(windows)]
+    /// Report DLSS / frame generation status and check upscaler creation.
+    UpscalerCheck {
+        /// Output resolution as WxH (e.g. 3840x2160 or 2560x1440).
+        #[arg(long, default_value = "3840x2160")]
+        output: String,
+        /// Create the D3D12 device and upscaler context.
+        #[arg(long)]
+        device: bool,
+        /// Also run one upscale dispatch frame.
+        #[arg(long)]
+        present: bool,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -256,6 +269,17 @@ fn main() -> Result<()> {
             replay::run(options)
         }
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::UpscalerCheck { output, device, present } => {
+            let size = output
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            for line in victory_hle::streamline::check(size, device || present, present) {
+                println!("{line}");
+            }
+            Ok(())
+        }
     }
 }
 

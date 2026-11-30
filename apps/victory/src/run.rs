@@ -8,6 +8,9 @@ use crate::{Console, Unimplemented};
 #[path = "fsr_4k.rs"]
 mod fsr_4k;
 #[cfg(windows)]
+#[path = "native_1440p.rs"]
+mod native_1440p;
+#[cfg(windows)]
 use victory_hle::modules::fidelityfx::tracing;
 
 #[cfg(any(windows, test))]
@@ -180,32 +183,80 @@ pub fn run(
     if let Some(dir) = env_dir("VICTORY_FFX_FG_DIR") {
         fidelityfx::set_framegen_dir(&dir);
     }
-    let fsr = fsr_4k::FsrPreset::requested("VICTORY_FSR_4K")?;
-    let dlss = fsr_4k::FsrPreset::requested("VICTORY_DLSS_4K")?;
-    let series_s_dlss = fsr_4k::FsrPreset::requested("VICTORY_DLSS")?;
-    let series_s_fsr = fsr_4k::FsrPreset::requested("VICTORY_FSR")?;
-    let framegen = fidelityfx::framegen_requested();
-    anyhow::ensure!(
-        !framegen || matches!(console, Console::SeriesS),
-        "VICTORY_FRAMEGEN requires Series S"
-    );
-    let series_s_preset = series_s_dlss.or(series_s_fsr);
-    if series_s_preset.is_some() {
-        anyhow::ensure!(
-            matches!(console, Console::SeriesS) && fsr.is_none() && dlss.is_none(),
-            "VICTORY_FSR and VICTORY_DLSS require Series S without a 4K profile"
-        );
-        anyhow::ensure!(
-            series_s_fsr.is_none() || series_s_dlss.is_none(),
-            "choose either VICTORY_FSR or VICTORY_DLSS"
-        );
-        anyhow::ensure!(
-            ["VICTORY_FFX_SCALE", "VICTORY_RENDER_SCALE", "VICTORY_UPSCALER"]
-                .into_iter()
-                .all(|name| std::env::var_os(name).is_none()),
-            "the Series S upscaler preset sets the scale and upscaler. Clear VICTORY_FFX_SCALE, VICTORY_RENDER_SCALE and VICTORY_UPSCALER."
+    if std::env::var_os("VICTORY_MFG_UNLOCKER").is_some_and(|v| v == "1")
+        && let Some(dll) = env_dir("VICTORY_MFG_UNLOCKER_DLL")
+    {
+        let _ = victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", &dll);
+    }
+    let mut sl_asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    sl_asked.series_s = matches!(console, Console::SeriesS);
+    let sl_available = victory_hle::streamline::init(&sl_asked);
+    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    let sl_upscaler = (sl_available.dlss || sl_available.framegen || sl_available.fsr_framegen || fsr_path)
+        .then_some(sl_asked.mode);
+    for (i, line) in victory_hle::streamline::notice_at_start().iter().enumerate() {
+        println!("{}{line}", if i == 0 { "frame gen      " } else { "               " });
+    }
+    if fsr_path && !sl_asked.any() {
+        println!(
+            "upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)",
+            sl_asked.mode.name()
         );
     }
+    if sl_asked.any() {
+        println!(
+            "upscaling      DLSS {}, frame generation {}{}",
+            if sl_available.dlss {
+                "on"
+            } else if sl_asked.dlss {
+                "asked, not available"
+            } else {
+                "off"
+            },
+            if sl_available.framegen {
+                "on"
+            } else if sl_asked.framegen {
+                "asked, not available"
+            } else {
+                "off"
+            },
+            sl_upscaler
+                .map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale()))
+                .unwrap_or_default()
+        );
+    }
+    let (fsr, dlss, series_s_dlss, _series_s_fsr, framegen, series_s_preset) =
+        if sl_upscaler.is_some() {
+            (None, None, None, None, false, None)
+        } else {
+            let fsr = fsr_4k::FsrPreset::requested("VICTORY_FSR_4K")?;
+            let dlss = fsr_4k::FsrPreset::requested("VICTORY_DLSS_4K")?;
+            let series_s_dlss = fsr_4k::FsrPreset::requested("VICTORY_DLSS")?;
+            let series_s_fsr = fsr_4k::FsrPreset::requested("VICTORY_FSR")?;
+            let framegen = fidelityfx::framegen_requested();
+            anyhow::ensure!(
+                !framegen || matches!(console, Console::SeriesS),
+                "VICTORY_FRAMEGEN requires Series S"
+            );
+            let series_s_preset = series_s_dlss.or(series_s_fsr);
+            if series_s_preset.is_some() {
+                anyhow::ensure!(
+                    matches!(console, Console::SeriesS) && fsr.is_none() && dlss.is_none(),
+                    "VICTORY_FSR and VICTORY_DLSS require Series S without a 4K profile"
+                );
+                anyhow::ensure!(
+                    series_s_fsr.is_none() || series_s_dlss.is_none(),
+                    "choose either VICTORY_FSR or VICTORY_DLSS"
+                );
+                anyhow::ensure!(
+                    ["VICTORY_FFX_SCALE", "VICTORY_RENDER_SCALE", "VICTORY_UPSCALER"]
+                        .into_iter()
+                        .all(|name| std::env::var_os(name).is_none()),
+                    "the Series S upscaler preset sets the scale and upscaler. Clear VICTORY_FFX_SCALE, VICTORY_RENDER_SCALE and VICTORY_UPSCALER."
+                );
+            }
+            (fsr, dlss, series_s_dlss, series_s_fsr, framegen, series_s_preset)
+        };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
@@ -217,21 +268,60 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    // A 4K profile renders smaller and has a host upscaler (DLSS first
-    // when asked, else FSR) fill the 3840x2160 output; without a host
-    // upscaler the stock profile runs.
     let mut profile = None;
     if let Some(preset) = dlss.or(fsr) {
         anyhow::ensure!(
             matches!(console, Console::SeriesX),
             "4K upscaling requires Series X mode"
         );
-        // Select the provider before the first lookup builds the import registry.
         if host_upscaler(&cfg, title_dir, preset, dlss.is_some())? {
             profile = Some(preset);
         }
     }
-    let image = if let Some(preset) = profile {
+    let mut skip_loader_resolution = false;
+    let image = if let Some(mode) = sl_upscaler {
+        let want_1440p = matches!(console, Console::SeriesX)
+            && (std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1")
+                || std::env::var("VICTORY_OUTPUT").as_deref() == Ok("2560x1440"));
+        if want_1440p {
+            let _ = native_1440p::prepare(&mut prepared, false)?;
+            native_1440p::prepare_upscaler(&mut prepared, mode)?;
+            let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+            println!(
+                "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
+                native_1440p::WIDTH,
+                native_1440p::HEIGHT,
+                mode.name()
+            );
+            // SAFETY: no title code has run yet.
+            unsafe {
+                std::env::set_var(
+                    "VICTORY_DISPLAY_MODE",
+                    format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT),
+                );
+                std::env::set_var("VICTORY_NATIVE_1440P", "1");
+            }
+            skip_loader_resolution = true;
+            let cache = cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?;
+            victory_loader::load(&prepared, &cache)?
+        } else {
+            native_1440p::prepare_upscaler(&mut prepared, mode)?;
+            println!(
+                "display        the title's output, scene at {} of it through its FidelityFX path ({})",
+                mode.scale(),
+                mode.name()
+            );
+            let cache = cfg.cache_subdir(&format!(
+                "images/upscaler-{}-{}",
+                match console {
+                    Console::SeriesX => "sx",
+                    Console::SeriesS => "ss",
+                },
+                mode.name()
+            ))?;
+            victory_loader::load(&prepared, &cache)?
+        }
+    } else if let Some(preset) = profile {
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
@@ -362,6 +452,7 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -375,7 +466,9 @@ pub fn run(
         }
     };
     let observer = NativeFramegenImports(&with_dlls);
-    let title_imports: &dyn victory_loader::ImportResolver = if native_framegen {
+    let title_imports: &dyn victory_loader::ImportResolver = if victory_hle::streamline::serving() {
+        &interposed
+    } else if native_framegen {
         &observer
     } else {
         &with_dlls
@@ -419,10 +512,32 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
-    if execute && profile.is_none() {
+    if execute && profile.is_none() && !skip_loader_resolution {
         let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        if sl_upscaler.is_some() {
+            let saved_rs = std::env::var_os("VICTORY_RENDER_SCALE");
+            let saved_fs = std::env::var_os("VICTORY_FFX_SCALE");
+            let saved_up = std::env::var_os("VICTORY_UPSCALER");
+            // SAFETY: single-threaded startup before title code runs.
+            unsafe {
+                std::env::remove_var("VICTORY_RENDER_SCALE");
+                std::env::remove_var("VICTORY_FFX_SCALE");
+                std::env::remove_var("VICTORY_UPSCALER");
+                victory_loader::resolution::apply_asked(image.base(), size);
+                if let Some(v) = saved_rs {
+                    std::env::set_var("VICTORY_RENDER_SCALE", v);
+                }
+                if let Some(v) = saved_fs {
+                    std::env::set_var("VICTORY_FFX_SCALE", v);
+                }
+                if let Some(v) = saved_up {
+                    std::env::set_var("VICTORY_UPSCALER", v);
+                }
+            }
+        } else {
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

@@ -982,21 +982,32 @@ fn menu_gate(open: bool, keys: Vec<KeyState>, stand_in: PadState, mouse: PadStat
 /// how many polls held something back meanwhile.
 fn menu_gate_logged(keys: Vec<KeyState>, stand_in: PadState, mouse: PadState) -> (Vec<KeyState>, PadState, PadState) {
     static WAS_OPEN: AtomicBool = AtomicBool::new(false);
+    static DRAINING: AtomicBool = AtomicBool::new(false);
     static HELD_BACK: AtomicU64 = AtomicU64::new(0);
     let open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    let key_or_pad_down = !keys.is_empty() || stand_in != PadState::default();
     if open != WAS_OPEN.swap(open, Ordering::Relaxed) {
         if open {
+            DRAINING.store(false, Ordering::Relaxed);
             HELD_BACK.store(0, Ordering::Relaxed);
             tracing::info!("settings menu open: keyboard, stand-in pad and mouse look held back from the title");
         } else {
+            DRAINING.store(key_or_pad_down, Ordering::Relaxed);
             let held_back_polls = HELD_BACK.load(Ordering::Relaxed);
             tracing::info!(held_back_polls, "settings menu closed: input to the title again");
         }
     }
-    if open && (!keys.is_empty() || stand_in != PadState::default() || mouse != PadState::default()) {
+    let draining = !open && DRAINING.load(Ordering::Relaxed) && {
+        if !key_or_pad_down {
+            DRAINING.store(false, Ordering::Relaxed);
+        }
+        key_or_pad_down
+    };
+    let gate = open || draining;
+    if gate && (key_or_pad_down || mouse != PadState::default()) {
         HELD_BACK.fetch_add(1, Ordering::Relaxed);
     }
-    menu_gate(open, keys, stand_in, mouse)
+    menu_gate(gate, keys, stand_in, mouse)
 }
 
 impl Hub {

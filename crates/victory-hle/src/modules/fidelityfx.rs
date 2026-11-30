@@ -32,6 +32,11 @@ use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
 
+#[cfg(windows)]
+pub mod streamline_interpose;
+#[cfg(windows)]
+pub use streamline_interpose::Interpose;
+
 /// The PC build's upscaler, which has the five functions itself.
 const DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 

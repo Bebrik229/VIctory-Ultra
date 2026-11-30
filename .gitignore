@@ -82,3 +82,7 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# External runtime SDKs (fetched on demand, never committed)
+/nvidia-sdk/
+/amd-sdk/
