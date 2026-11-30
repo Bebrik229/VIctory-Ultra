@@ -621,6 +621,37 @@ pub(super) fn pack_barrier_groups_textures(count: u32, tex_len: u8) -> u64 {
     u64::from(count) | ((2 + u64::from(tex_len)) << 32)
 }
 
+pub(super) fn pack_barrier_groups_targeted(count: u32, tex_len: u8, buf_len: u8) -> u64 {
+    let tag = 0x1_0000u32 | u32::from(tex_len) | (u32::from(buf_len) << 8);
+    u64::from(count) | (u64::from(tag) << 32)
+}
+
+pub(super) fn unpack_barrier_groups_targeted(tag: u32) -> Option<(usize, usize)> {
+    (tag >= 0x1_0000).then(|| ((tag & 0xff) as usize, ((tag >> 8) & 0xff) as usize))
+}
+
+pub(super) fn encode_thin_buffer_barrier(b: &super::ThinBufferBarrier) -> [u64; 5] {
+    [
+        b.raw_resource,
+        b.offset,
+        b.size,
+        u64::from(b.sync_before) | (u64::from(b.sync_after) << 32),
+        u64::from(b.access_before) | (u64::from(b.access_after) << 32),
+    ]
+}
+
+pub(super) fn decode_thin_buffer_barrier(words: &[u64]) -> super::ThinBufferBarrier {
+    super::ThinBufferBarrier {
+        raw_resource: words[0],
+        offset: words[1],
+        size: words[2],
+        sync_before: words[3] as u32,
+        sync_after: (words[3] >> 32) as u32,
+        access_before: words[4] as u32,
+        access_after: (words[4] >> 32) as u32,
+    }
+}
+
 #[cfg(test)]
 pub(super) fn unpack_barrier_groups(packed: u64) -> (u32, bool) {
     (packed as u32, (packed >> 32) == 1)
@@ -652,6 +683,23 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             words[0] = pack_barrier_groups_textures(count, len);
             words[1..1 + n].copy_from_slice(&handles[..n]);
             front(this).put(BARRIER_GROUPS, &words[..1 + n]);
+        }
+        super::ThinBarrierSync::Targeted {
+            tex_len,
+            textures,
+            buf_len,
+            buffers,
+        } => {
+            let tn = usize::from(tex_len);
+            let bn = usize::from(buf_len);
+            let mut words = [0u64; 1 + 16 + 8 * 5];
+            words[0] = pack_barrier_groups_targeted(count, tex_len, buf_len);
+            words[1..1 + tn].copy_from_slice(&textures[..tn]);
+            for (i, item) in buffers[..bn].iter().enumerate() {
+                let dst = 1 + tn + i * 5;
+                words[dst..dst + 5].copy_from_slice(&encode_thin_buffer_barrier(item));
+            }
+            front(this).put(BARRIER_GROUPS, &words[..1 + tn + bn * 5]);
         }
     }
 }
@@ -834,13 +882,32 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             BARRIER_GROUPS => {
                 let (count, tag) = unpack_barrier_groups_tag(w.first().copied().unwrap_or(0));
-                match tag {
-                    1 => super::barrier_groups_known(list, count, false),
-                    t if t >= 2 => {
-                        let tex_len = (t as usize - 2).min(w.len().saturating_sub(1));
-                        super::barrier_groups_textures(list, count, &w[1..1 + tex_len]);
+                if let Some((tex_len, buf_len)) = unpack_barrier_groups_targeted(tag) {
+                    let needed = 1 + tex_len + buf_len * 5;
+                    if tex_len <= 16 && buf_len <= 8 && w.len() >= needed {
+                        let mut bufs = [super::ThinBufferBarrier::default(); 8];
+                        for (i, slot) in bufs[..buf_len].iter_mut().enumerate() {
+                            let from = 1 + tex_len + i * 5;
+                            *slot = decode_thin_buffer_barrier(&w[from..from + 5]);
+                        }
+                        super::barrier_groups_targeted(
+                            list,
+                            count,
+                            &w[1..1 + tex_len],
+                            &bufs[..buf_len],
+                        );
+                    } else {
+                        super::barrier_groups_known(list, count, true);
                     }
-                    _ => super::barrier_groups_known(list, count, true),
+                } else {
+                    match tag {
+                        1 => super::barrier_groups_known(list, count, false),
+                        t if t >= 2 => {
+                            let tex_len = (t as usize - 2).min(w.len().saturating_sub(1));
+                            super::barrier_groups_textures(list, count, &w[1..1 + tex_len]);
+                        }
+                        _ => super::barrier_groups_known(list, count, true),
+                    }
                 }
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),

@@ -157,6 +157,16 @@ impl Rec {
         if narrow::kept() {
             self.before(narrow::Use::Dispatch {
                 wide: narrow::wide_after(),
+                fetch: false,
+            });
+        }
+    }
+
+    pub(crate) fn before_dispatch_indirect(&self) {
+        if narrow::kept() {
+            self.before(narrow::Use::Dispatch {
+                wide: narrow::wide_after(),
+                fetch: true,
             });
         }
     }

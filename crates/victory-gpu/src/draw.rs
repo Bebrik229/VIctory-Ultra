@@ -527,6 +527,27 @@ fn mesh_direct() -> bool {
         && *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_DIRECT").is_none_or(|v| v != "0"))
 }
 
+/// Whether single-record uncounted indirect compute dispatches bypass the
+/// indirect clamp pass and execute directly via `ExecuteIndirect`
+/// (`VICTORY_AB` override first, else `VICTORY_DIRECT_DISPATCH_INDIRECT == "1"`).
+fn direct_dispatch_indirect() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_DIRECT_DISPATCH_INDIRECT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_DIRECT_DISPATCH_INDIRECT").is_some_and(|v| v == "1")
+    })
+}
+
+fn is_wide_tile_dispatch_hash(hash: &str) -> bool {
+    matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4")
+}
+
+fn is_wide_tile_dispatch(p: &HostPipeline) -> bool {
+    p.stages.iter().any(|s| is_wide_tile_dispatch_hash(&s.shader.hash))
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -6620,6 +6641,52 @@ impl State {
                 return true;
             }
         }
+        if kind == DISPATCH
+            && max == 1
+            && count.is_none()
+            && direct_dispatch_indirect()
+            && crate::host::narrow::kept()
+            && !is_wide_tile_dispatch(p)
+            && !(p.stages.first().and_then(|s| s.shader.ambient)
+                == Some(crate::ambient::Role::Reflect)
+                && crate::ambient::on())
+        {
+            let offset = args.offset(arguments);
+            if offset.is_multiple_of(4) {
+                args.refresh(list, arguments, len);
+                list.list.before_dispatch_indirect();
+                self.march(list, p);
+                if !self.bind(list, p, true) {
+                    why("prepare failed");
+                    return false;
+                }
+                list.list.before_dispatch_indirect();
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| {
+                    self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), true)
+                });
+                #[cfg(feature = "diagnostics")]
+                list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+                let timed = title_span(list, p);
+                // SAFETY: open list with compute root signature, compute PSO, and
+                // narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
+                unsafe {
+                    list.list.ExecuteIndirect(
+                        &signature,
+                        1,
+                        &args.buffer,
+                        offset,
+                        None::<&ID3D12Resource>,
+                        0,
+                    );
+                }
+                crate::host::passtime::end(list.list.raw(), timed, 1);
+                self.buffers_written();
+                list.mark_uav_dirty();
+                DISPATCHED.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before
         // their execution, after a wait for every earlier shader write.
@@ -7638,5 +7705,12 @@ void main() { output.Store(0, a); output.Store(4, b); }
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
         state.tables_done();
+    }
+
+    #[test]
+    fn wide_tile_dispatch_hashes_are_excluded_from_direct_indirect() {
+        assert!(super::is_wide_tile_dispatch_hash("2dc364df5d3278b8"));
+        assert!(super::is_wide_tile_dispatch_hash("940c2635dc1312f4"));
+        assert!(!super::is_wide_tile_dispatch_hash("0602c2384acbb3b2"));
     }
 }

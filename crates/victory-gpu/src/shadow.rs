@@ -6616,8 +6616,11 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BufferTable> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+static MAX_BUFFER_LEN: AtomicU64 = AtomicU64::new(0);
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    MAX_BUFFER_LEN.fetch_max(len, Ordering::Relaxed);
     buffers().insert(
         (start, resource),
         Entry {
@@ -6793,6 +6796,84 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+}
+
+/// Distinct `Shadow.buffer` handles overlapping `[start, end)`.
+/// Returns `Some(0)` if no `Shadow` exists yet for `[start, end)`, or `None`
+/// if more than 8 distinct host buffers overlap.
+pub(crate) fn overlapping_host_buffers(
+    start: u64,
+    end: u64,
+    out: &mut [Option<ID3D12Resource>; 8],
+) -> Option<usize> {
+    use windows::core::Interface;
+    for slot in out.iter_mut() {
+        *slot = None;
+    }
+    if start >= end {
+        return Some(0);
+    }
+    let mut len = 0usize;
+    let mut push = |buf: &ID3D12Resource| -> bool {
+        let raw = buf.as_raw();
+        if out[..len]
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|r| r.as_raw() == raw))
+        {
+            return true;
+        }
+        if len >= out.len() {
+            return false;
+        }
+        out[len] = Some(buf.clone());
+        len += 1;
+        true
+    };
+    {
+        let map = buffers_read();
+        let floor = start.saturating_sub(MAX_BUFFER_LEN.load(Ordering::Relaxed));
+        for (_, entry) in map.range((floor, 0)..(end, 0)) {
+            if entry.end > start
+                && let Some(shadow) = &entry.shadow
+                && !push(&shadow.buffer)
+            {
+                for slot in out[..len].iter_mut() {
+                    *slot = None;
+                }
+                return None;
+            }
+        }
+    }
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if !loose.is_empty() {
+            let floor = start.saturating_sub(WINDOW);
+            for (&(w_start, w_len), shadow) in loose.range((floor, 0)..(end, 0)) {
+                if w_start.saturating_add(w_len) > start && !push(&shadow.buffer) {
+                    for slot in out[..len].iter_mut() {
+                        *slot = None;
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+    if OWN_MADE.load(Ordering::Relaxed) != 0
+        && let Some(exact) = &EXACT.lock().unwrap_or_else(|e| e.into_inner()).1
+    {
+        for (&(e_start, e_len), (shadow, _, _)) in exact {
+            if e_start < end
+                && e_start.saturating_add(e_len) > start
+                && !push(&shadow.buffer)
+            {
+                for slot in out[..len].iter_mut() {
+                    *slot = None;
+                }
+                return None;
+            }
+        }
+    }
+    Some(len)
 }
 
 /// Select the same registration after locking, before and after a slow allocation.
@@ -8420,5 +8501,213 @@ mod window_and_wc_tests {
         assert_eq!(&dst[..3], &[0xa5; 3]);
         assert_eq!(&dst[3..3 + len], &src[..]);
         assert!(dst[3 + len..].iter().all(|&b| b == 0xa5));
+    }
+}
+
+#[cfg(test)]
+mod overlapping_host_buffers_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicU32;
+    use windows::core::Interface;
+
+    #[repr(C)]
+    struct FakeComVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct FakeResource {
+        vtbl: *const FakeComVtbl,
+        refs: AtomicU32,
+    }
+
+    unsafe extern "system" fn fake_qi(_: *mut c_void, _: *const c_void, out: *mut *mut c_void) -> i32 {
+        if !out.is_null() {
+            // SAFETY: caller supplied valid out pointer.
+            unsafe { *out = std::ptr::null_mut() };
+        }
+        -2147467262i32 // E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn fake_add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: `this` points to a live `FakeResource`.
+        unsafe { (*this.cast::<FakeResource>()).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+
+    unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
+        // SAFETY: `this` points to a live `FakeResource`.
+        unsafe { (*this.cast::<FakeResource>()).refs.fetch_sub(1, Ordering::Relaxed) - 1 }
+    }
+
+    static FAKE_VTBL: FakeComVtbl = FakeComVtbl {
+        query_interface: fake_qi,
+        add_ref: fake_add_ref,
+        release: fake_release,
+    };
+
+    struct OwnedFakeResource(Box<FakeResource>);
+
+    impl OwnedFakeResource {
+        fn new() -> Self {
+            Self(Box::new(FakeResource {
+                vtbl: &FAKE_VTBL,
+                refs: AtomicU32::new(1),
+            }))
+        }
+
+        fn resource(&self) -> ID3D12Resource {
+            let ptr: *mut FakeResource = (&raw const *self.0).cast_mut();
+            // SAFETY: `ptr` has a valid `IUnknown` vtable header; bump refcount for the new handle.
+            unsafe {
+                fake_add_ref(ptr.cast());
+                ID3D12Resource::from_raw(ptr.cast())
+            }
+        }
+
+        fn refs(&self) -> u32 {
+            self.0.refs.load(Ordering::Relaxed)
+        }
+    }
+
+    struct Cleanup {
+        buffers: Vec<(usize, u64)>,
+        loose: Vec<(u64, u64)>,
+    }
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for &(res, start) in &self.buffers {
+                unregister(res, start);
+            }
+            if !self.loose.is_empty() {
+                let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                for key in &self.loose {
+                    map.remove(key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_host_buffers_handles_empty_dedup_loose_and_overflow() {
+        let base = 0x7d00_0000_0000u64;
+        let mut cleanup = Cleanup {
+            buffers: Vec::new(),
+            loose: Vec::new(),
+        };
+        let mut out: [Option<ID3D12Resource>; 8] = [const { None }; 8];
+
+        // Empty or inverted ranges and unregistered memory return Some(0).
+        assert_eq!(overlapping_host_buffers(base, base, &mut out), Some(0));
+        assert_eq!(overlapping_host_buffers(base + 64, base, &mut out), Some(0));
+        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(0));
+
+        // Registered buffer without a materialized Shadow yet still returns Some(0).
+        register(0x9001, base, 0x2000);
+        cleanup.buffers.push((0x9001, base));
+        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(0));
+
+        // Adjacent buffers outside [base, base + 0x2000) must not be returned.
+        let adj_before = OwnedFakeResource::new();
+        let adj_after = OwnedFakeResource::new();
+        register(0x9002, base - 0x1000, 0x1000);
+        cleanup.buffers.push((0x9002, base - 0x1000));
+        buffers().get_mut(&(base - 0x1000, 0x9002)).unwrap().shadow = Some(Arc::new(Shadow::new(
+            adj_before.resource(),
+            std::ptr::null_mut(),
+            0,
+            base - 0x1000,
+            0x1000,
+        )));
+        register(0x9003, base + 0x2000, 0x1000);
+        cleanup.buffers.push((0x9003, base + 0x2000));
+        buffers().get_mut(&(base + 0x2000, 0x9003)).unwrap().shadow = Some(Arc::new(Shadow::new(
+            adj_after.resource(),
+            std::ptr::null_mut(),
+            0,
+            base + 0x2000,
+            0x1000,
+        )));
+        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(0));
+
+        // Attach a Shadow to [base, base + 0x2000) and a second registration sharing the SAME ID3D12Resource.
+        let r0 = OwnedFakeResource::new();
+        buffers().get_mut(&(base, 0x9001)).unwrap().shadow = Some(Arc::new(Shadow::new(
+            r0.resource(),
+            std::ptr::null_mut(),
+            0,
+            base,
+            0x2000,
+        )));
+        register(0x9004, base + 0x400, 0x800);
+        cleanup.buffers.push((0x9004, base + 0x400));
+        buffers().get_mut(&(base + 0x400, 0x9004)).unwrap().shadow = Some(Arc::new(Shadow::new(
+            r0.resource(),
+            std::ptr::null_mut(),
+            0,
+            base + 0x400,
+            0x800,
+        )));
+        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(1));
+        assert_eq!(out[0].as_ref().unwrap().as_raw(), r0.resource().as_raw());
+        assert!(out[1..].iter().all(Option::is_none));
+
+        // Add a LOOSE window overlapping the tail and 6 more distinct buffers -> Some(8).
+        let loose_res = OwnedFakeResource::new();
+        let loose_key = (base + 0x1800, 0x10_0000);
+        LOOSE.write().unwrap_or_else(|e| e.into_inner()).insert(
+            loose_key,
+            Arc::new(Shadow::new(
+                loose_res.resource(),
+                std::ptr::null_mut(),
+                0,
+                loose_key.0,
+                loose_key.1,
+            )),
+        );
+        cleanup.loose.push(loose_key);
+
+        let mut extras = Vec::new();
+        for i in 0..6usize {
+            let f = OwnedFakeResource::new();
+            let res_id = 0x9100 + i;
+            let s = base + (i as u64) * 0x100;
+            register(res_id, s, 0x200);
+            cleanup.buffers.push((res_id, s));
+            buffers().get_mut(&(s, res_id)).unwrap().shadow = Some(Arc::new(Shadow::new(
+                f.resource(),
+                std::ptr::null_mut(),
+                0,
+                s,
+                0x200,
+            )));
+            extras.push(f);
+        }
+        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(8));
+
+        // Adding a 9th distinct overlapping buffer overflows the 8-entry stack cap -> None and clears `out`.
+        let ninth = OwnedFakeResource::new();
+        register(0x9200, base - 0x400, 0x800);
+        cleanup.buffers.push((0x9200, base - 0x400));
+        buffers().get_mut(&(base - 0x400, 0x9200)).unwrap().shadow = Some(Arc::new(Shadow::new(
+            ninth.resource(),
+            std::ptr::null_mut(),
+            0,
+            base - 0x400,
+            0x800,
+        )));
+        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), None);
+        assert!(out.iter().all(Option::is_none));
+
+        drop(cleanup);
+        assert_eq!(r0.refs(), 1);
+        assert_eq!(loose_res.refs(), 1);
+        assert_eq!(ninth.refs(), 1);
+        for f in &extras {
+            assert_eq!(f.refs(), 1);
+        }
     }
 }

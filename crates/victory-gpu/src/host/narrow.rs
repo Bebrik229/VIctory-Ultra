@@ -27,8 +27,9 @@ pub(crate) struct Scope {
 /// Upcoming command kind on a [`crate::host::HostList`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Use {
-    /// Title compute dispatch (`wide`: keep all shader stages after the wait).
-    Dispatch { wide: bool },
+    /// Title compute dispatch (`wide`: keep all shader stages after the wait;
+    /// `fetch`: indirect dispatch reading title-written arguments directly).
+    Dispatch { wide: bool, fetch: bool },
     /// Title draw (`fetch`: indirect mesh draw reading title-written arguments directly).
     Draw { fetch: bool },
     /// Any other command recorded onto the list.
@@ -72,22 +73,62 @@ impl State {
         let s = self.0;
         let pending = self.has(PENDING);
         match what {
-            Use::Other | Use::Dispatch { wide: true } if pending => {
+            Use::Other if pending => {
                 let drawn = self.has(PENDING_DRAWN | DRAWN) || self.has(OWED_GRAPHICS_DRAWN);
                 let mut n = s & !(PENDING | PENDING_DRAWN | DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
                 n |= OWED_FETCH | if drawn { OWED_FETCH_DRAWN } else { 0 };
                 (Self(n), Some(Scope { drawn, after: COMPUTE | GRAPHICS }))
             }
-            Use::Dispatch { wide: false } if pending => {
-                let drawn = self.has(PENDING_DRAWN | DRAWN);
-                let mut n = s & !(PENDING | PENDING_DRAWN | DRAWN);
-                n |= OWED_GRAPHICS | OWED_FETCH;
-                if drawn {
-                    n |= OWED_GRAPHICS_DRAWN | OWED_FETCH_DRAWN;
+            Use::Other => (self, None),
+            Use::Dispatch { wide, fetch } => {
+                let fetch_due = fetch && self.has(PENDING | OWED_FETCH);
+                if !pending && !fetch_due {
+                    return (self, None);
                 }
-                (Self(n), Some(Scope { drawn, after: COMPUTE }))
+                if !pending {
+                    let drawn = self.has(OWED_FETCH_DRAWN);
+                    let n = s & !(OWED_FETCH | OWED_FETCH_DRAWN);
+                    return (Self(n), Some(Scope { drawn, after: FETCH }));
+                }
+                if wide {
+                    let mut drawn = self.has(PENDING_DRAWN | DRAWN) || self.has(OWED_GRAPHICS_DRAWN);
+                    let mut after = COMPUTE | GRAPHICS;
+                    if fetch_due {
+                        drawn |= self.has(OWED_FETCH_DRAWN);
+                        after |= FETCH;
+                    }
+                    let mut n =
+                        s & !(PENDING | PENDING_DRAWN | DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+                    if fetch_due {
+                        n &= !(OWED_FETCH | OWED_FETCH_DRAWN);
+                    } else {
+                        n |= OWED_FETCH | if drawn { OWED_FETCH_DRAWN } else { 0 };
+                    }
+                    (Self(n), Some(Scope { drawn, after }))
+                } else {
+                    let pending_drawn = self.has(PENDING_DRAWN | DRAWN);
+                    let mut drawn = pending_drawn;
+                    let mut after = COMPUTE;
+                    if fetch_due {
+                        drawn |= self.has(OWED_FETCH_DRAWN);
+                        after |= FETCH;
+                    }
+                    let mut n = s & !(PENDING | PENDING_DRAWN | DRAWN);
+                    n |= OWED_GRAPHICS;
+                    if pending_drawn {
+                        n |= OWED_GRAPHICS_DRAWN;
+                    }
+                    if fetch_due {
+                        n &= !(OWED_FETCH | OWED_FETCH_DRAWN);
+                    } else {
+                        n |= OWED_FETCH;
+                        if pending_drawn {
+                            n |= OWED_FETCH_DRAWN;
+                        }
+                    }
+                    (Self(n), Some(Scope { drawn, after }))
+                }
             }
-            Use::Other | Use::Dispatch { .. } => (self, None),
             Use::Draw { fetch } => {
                 let fetch_due = fetch && self.has(PENDING | OWED_FETCH);
                 let owed = self.has(OWED_GRAPHICS);
@@ -324,13 +365,20 @@ mod tests {
 
     #[test]
     fn a_wait_is_recorded_before_the_next_command_with_the_scopes_it_needs() {
-        const DISPATCH: Use = Use::Dispatch { wide: false };
-        const WIDE: Use = Use::Dispatch { wide: true };
+        const DISPATCH: Use = Use::Dispatch { wide: false, fetch: false };
+        const WIDE: Use = Use::Dispatch { wide: true, fetch: false };
+        const DISPATCH_FETCH: Use = Use::Dispatch { wide: false, fetch: true };
+        const WIDE_FETCH: Use = Use::Dispatch { wide: true, fetch: true };
         const DRAW: Use = Use::Draw { fetch: false };
         const FETCHED: Use = Use::Draw { fetch: true };
         let cases: &[(bool, &[Use], &[Option<Scope>])] = &[
             (false, &[DISPATCH], &[scope(false, COMPUTE)]),
             (true, &[DISPATCH], &[scope(true, COMPUTE)]),
+            (false, &[DISPATCH_FETCH], &[scope(false, COMPUTE | FETCH)]),
+            (true, &[DISPATCH_FETCH], &[scope(true, COMPUTE | FETCH)]),
+            (false, &[WIDE_FETCH, DRAW], &[scope(false, ALL | FETCH), None]),
+            (false, &[DISPATCH, DISPATCH_FETCH, DRAW], &[scope(false, COMPUTE), scope(false, FETCH), scope(false, GRAPHICS)]),
+            (true, &[DISPATCH_FETCH, DISPATCH_FETCH, DRAW], &[scope(true, COMPUTE | FETCH), None, scope(true, GRAPHICS)]),
             (false, &[DISPATCH, DRAW, DRAW], &[scope(false, COMPUTE), scope(false, GRAPHICS), None]),
             (true, &[DISPATCH, DRAW], &[scope(true, COMPUTE), scope(true, GRAPHICS)]),
             (false, &[WIDE, DRAW], &[scope(false, ALL), None]),
@@ -353,7 +401,7 @@ mod tests {
 
     #[test]
     fn a_list_starts_owing_the_draws_and_the_fetch() {
-        let (s, b) = State::START.before(Use::Dispatch { wide: false });
+        let (s, b) = State::START.before(Use::Dispatch { wide: false, fetch: false });
         assert_eq!(b, None);
         let (s, b) = s.before(Use::Draw { fetch: false });
         assert_eq!(b, scope(true, GRAPHICS));
@@ -364,6 +412,12 @@ mod tests {
         assert_eq!(s.before(Use::Draw { fetch: true }).1, None);
         let (s, _) = State::START.wait();
         assert_eq!(s.before(Use::Draw { fetch: true }).1, scope(true, ALL | FETCH));
+
+        // Direct indirect dispatch at list start consumes owed FETCH without clearing owed GRAPHICS.
+        let (s, b) = State::START.before(Use::Dispatch { wide: false, fetch: true });
+        assert_eq!(b, scope(true, FETCH));
+        assert_eq!(s.before(Use::Dispatch { wide: false, fetch: true }).1, None);
+        assert_eq!(s.before(Use::Draw { fetch: true }).1, scope(true, GRAPHICS));
     }
 
     #[test]
@@ -375,11 +429,20 @@ mod tests {
         let g_fetch = global(Scope { drawn: false, after: FETCH });
         assert_eq!(g_fetch.SyncAfter, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
         assert_eq!(g_fetch.AccessAfter, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+        let g_dispatch_fetch = global(Scope { drawn: false, after: COMPUTE | FETCH });
+        assert_eq!(
+            g_dispatch_fetch.SyncAfter,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+        );
+        assert_ne!(
+            g_dispatch_fetch.AccessAfter & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            D3D12_BARRIER_ACCESS_COMMON
+        );
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
-        Dispatch(bool),
+        Dispatch(bool, bool),
         Draw(bool),
         Other,
         Wait,
@@ -392,9 +455,11 @@ mod tests {
 
     #[test]
     fn narrowed_waits_order_what_the_full_ones_did() {
-        const STEPS: [Step; 8] = [
-            Step::Dispatch(false),
-            Step::Dispatch(true),
+        const STEPS: [Step; 10] = [
+            Step::Dispatch(false, false),
+            Step::Dispatch(true, false),
+            Step::Dispatch(false, true),
+            Step::Dispatch(true, true),
             Step::Draw(false),
             Step::Draw(true),
             Step::Other,
@@ -402,7 +467,7 @@ mod tests {
             Step::Full(false),
             Step::Full(true),
         ];
-        let mut seq = [Step::Wait; 6];
+        let mut seq = [Step::Wait; 5];
         for len in 1..=seq.len() {
             let total = STEPS.len().pow(len as u32);
             for n in 0..total {
@@ -437,7 +502,7 @@ mod tests {
         for (i, &step) in seq.iter().enumerate() {
             let at = i + 2;
             let (use_, stage, stages) = match step {
-                Step::Dispatch(wide) => (Use::Dispatch { wide }, C, C),
+                Step::Dispatch(wide, fetch) => (Use::Dispatch { wide, fetch }, C, C | if fetch { F } else { 0 }),
                 Step::Draw(fetch) => (Use::Draw { fetch }, G, G | if fetch { F } else { 0 }),
                 Step::Other => (Use::Other, C, C),
                 Step::Wait => {
