@@ -68,6 +68,7 @@ const HOST_PROTECTION: u32 = 0x1ff;
 /// hardware. (`PAGE_GRAPHICS_NOACCESS`, 0x800, is intentionally excluded
 /// because titles pass `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS` on empty
 /// `MEM_RESERVE_PLACEHOLDER` reservations before replacing sub-ranges.)
+const PAGE_GRAPHICS_NOACCESS: u32 = 0x0000_0800;
 const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
 const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
 const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
@@ -77,14 +78,45 @@ const PAGE_GRAPHICS_RO_MASK: u32 =
     PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
 const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
 
-fn note_gpu_protection(at: usize, size: usize, asked: u32) {
-    if at == 0 || size == 0 {
-        return;
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuProtection {
+    /// Shaders cannot store there.
+    ReadOnly,
+    /// Shaders may, or nothing says otherwise: any old note goes.
+    Writable,
+    /// Says nothing new (an empty placeholder's `PAGE_GRAPHICS_NOACCESS`).
+    Keep,
+}
+
+fn gpu_protection(asked: u32) -> GpuProtection {
     if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
-        victory_gpu::title_memory_gpu_readonly(at, size);
-    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 {
-        victory_gpu::title_memory_gpu_writable(at, size);
+        GpuProtection::ReadOnly
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 || asked & (PAGE_GRAPHICS_NOACCESS | PAGE_GRAPHICS_RO_MASK) == 0 {
+        GpuProtection::Writable
+    } else {
+        GpuProtection::Keep
+    }
+}
+
+/// `[at, at + size)` widened to whole 4 KiB host pages.
+fn host_pages(at: usize, size: usize) -> Option<(usize, usize)> {
+    const HOST_PAGE: usize = 4096;
+    if at == 0 || size == 0 {
+        return None;
+    }
+    let start = at & !(HOST_PAGE - 1);
+    let end = at.checked_add(size)?.checked_next_multiple_of(HOST_PAGE)?;
+    Some((start, end - start))
+}
+
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    let Some((at, size)) = host_pages(at, size) else {
+        return;
+    };
+    match gpu_protection(asked) {
+        GpuProtection::ReadOnly => victory_gpu::title_memory_gpu_readonly(at, size),
+        GpuProtection::Writable => victory_gpu::title_memory_gpu_writable(at, size),
+        GpuProtection::Keep => {}
     }
 }
 /// XMem flags of memory both processors reach: all of ours.
@@ -219,8 +251,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() {
         // Fresh reservation: clear any stale GPU-read-only records in case a
         // previously split reservation was released with len == 0.
-        if constrained {
-            victory_gpu::title_memory_gpu_writable(at as usize, size);
+        if kind & MEM_RESERVE != 0
+            && let Some((page_at, page_size)) = host_pages(at as usize, size)
+        {
+            victory_gpu::title_memory_gpu_writable(page_at, page_size);
         }
         note_gpu_protection(at as usize, size, asked);
     }
@@ -2101,7 +2135,15 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    // Joined placeholders start over as GPU-writable until asked otherwise.
+    if ok != 0
+        && kind & MEM_COALESCE_PLACEHOLDERS != 0
+        && let Some((page_at, page_size)) = host_pages(address as usize, size)
+    {
+        victory_gpu::title_memory_gpu_writable(page_at, page_size);
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2130,6 +2172,19 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_protection_kinds() {
+        assert_eq!(gpu_protection(PAGE_READWRITE | 0x8000), GpuProtection::ReadOnly);
+        assert_eq!(gpu_protection(PAGE_READWRITE | 0x1000), GpuProtection::ReadOnly);
+        assert_eq!(gpu_protection(PAGE_READWRITE | 0x2000), GpuProtection::Writable);
+        assert_eq!(gpu_protection(PAGE_READWRITE | 0x1000 | 0x2000), GpuProtection::Writable);
+        assert_eq!(gpu_protection(PAGE_READWRITE), GpuProtection::Writable);
+        assert_eq!(gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), GpuProtection::Keep);
+        assert_eq!(host_pages(0x1_0123, 1), Some((0x1_0000, 0x1000)));
+        assert_eq!(host_pages(0x1_0f00, 0x200), Some((0x1_0000, 0x2000)));
+        assert_eq!(host_pages(usize::MAX - 0x10, 0x100), None);
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.

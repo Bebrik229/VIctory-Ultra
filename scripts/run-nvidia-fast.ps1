@@ -287,6 +287,7 @@ $env:VICTORY_ALLOCATOR_TRIM = if ($env:VICTORY_ALLOCATOR_TRIM) { $env:VICTORY_AL
 $env:VICTORY_COMPOSE = '1'
 $env:VICTORY_WAIT_RESIDENT = '0'
 $env:VICTORY_PORT_CONSTANTS = if ($env:VICTORY_PORT_CONSTANTS) { $env:VICTORY_PORT_CONSTANTS } else { '0' } # RTX 5070 A/B: PORT_CONSTANTS=1 drops 18.1 -> 8.8 fps
+$env:VICTORY_GPU_RO_SKIP = if ($env:VICTORY_GPU_RO_SKIP) { $env:VICTORY_GPU_RO_SKIP } else { '1' } # Clips 38 MB GPU-read-only constant ring out of shader UAV writes when PORT_CONSTANTS=0
 $env:VICTORY_PORT_CBV = '0' # NVIDIA 1M view-heap cap forces raw_twins=false; PORT_CBV=1 nulls non-256B CBVs -> B&W
 $env:VICTORY_PORT_GUARD = '1'
 $env:VICTORY_PORT_GUARD_PLAN = '1'
@@ -558,7 +559,7 @@ if ($SmoothMotion) {
 
 $outputSummary = if ($env:VICTORY_OUTPUT) { $env:VICTORY_OUTPUT } else { $Output }
 $scaleSummary = if ($env:VICTORY_RENDER_SCALE) { $env:VICTORY_RENDER_SCALE } elseif ($activeUpscaler -in @('dlss', 'fsr')) { "$activeUpscaler-$activeMode" } else { '1.0 (native)' }
-Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $outputSummary | Scale: $scaleSummary | Upscaler: $upscaleSummary | FrameGen: $fgSummary | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
+Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $outputSummary | Scale: $scaleSummary | Upscaler: $upscaleSummary | FrameGen: $fgSummary | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), GPU_RO_SKIP=$($env:VICTORY_GPU_RO_SKIP), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
 
 $argList = @('run')
 if (-not $DryRun) { $argList += '--execute' }
