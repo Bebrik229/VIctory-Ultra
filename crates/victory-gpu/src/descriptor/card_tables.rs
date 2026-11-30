@@ -32,8 +32,8 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether `SLOT_REMAP` (`t251`, `8 MiB`, 99.99% static in steady state)
-/// mirrors into device-local `DEFAULT` GDDR7 memory (`VICTORY_CARD_REMAP_MIRROR`,
-/// default ON unless `== "0"`, live-toggleable via `VICTORY_AB`).
+/// mirrors into device-local `DEFAULT` GDDR7 memory (`VICTORY_CARD_REMAP_MIRROR=1`,
+/// opt-in off by default on 48 MB L2 GPUs, live-toggleable via `VICTORY_AB`).
 pub(crate) fn remap_on() -> bool {
     if on() {
         return true;
@@ -42,7 +42,7 @@ pub(crate) fn remap_on() -> bool {
         return ab;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REMAP_MIRROR").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REMAP_MIRROR").is_some_and(|v| v == "1"))
 }
 
 /// Whether `SLOT_REMAP` allocates a `DEFAULT` mirror buffer at heap creation

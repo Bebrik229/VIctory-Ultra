@@ -198,6 +198,7 @@ $env:VICTORY_MOUSE_INVERT_Y = if ($env:VICTORY_MOUSE_INVERT_Y) { $env:VICTORY_MO
 $env:VICTORY_UPSCALER = '6'
 $env:VICTORY_RENDER_SCALE = ([string]$Scale).Replace(',', '.')
 $env:VICTORY_SLOT_REMAP = '1'
+$env:VICTORY_FAST_WAVE_BASE = if ($env:VICTORY_FAST_WAVE_BASE) { $env:VICTORY_FAST_WAVE_BASE } else { '0' }
 $env:VICTORY_HEAP_BANKS = '3'
 $env:VICTORY_BVH_MISS = '1'
 $env:VICTORY_NAN_SCRUB = if ($env:VICTORY_NAN_SCRUB) { $env:VICTORY_NAN_SCRUB } else { '1' }

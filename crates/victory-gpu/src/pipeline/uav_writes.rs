@@ -152,6 +152,65 @@ impl UavWritePlan {
     }
 }
 
+/// Whether any program in `programs` actually accesses a descriptor from
+/// `RootType::ResourceHeap` (`ResourceDescriptorHeap`), rather than merely
+/// inheriting an unused `ResourceHeap` entry in a shared root signature.
+/// Returns `true` conservatively when `programs` is empty or analysis falls back.
+pub(crate) fn programs_access_resource_heap(programs: &[NativeProgram]) -> bool {
+    programs.is_empty() || programs.iter().any(program_accesses_resource_heap)
+}
+
+fn program_accesses_resource_heap(native: &NativeProgram) -> bool {
+    if !native.layout.iter().any(|rp| rp.root == RootType::ResourceHeap) {
+        return false;
+    }
+    if !matches!(native.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms) {
+        return true;
+    }
+    let Ok(p) = victory_shader::spill::build(native) else {
+        return true;
+    };
+    if p.blocks.iter().any(|b| matches!(b.exit, Exit::Indirect)) {
+        return true;
+    }
+    let plain = victory_shader::resource::track(&p, &native.layout, native.stage, None);
+    let res = plain.or_else(|_| {
+        let st = victory_shader::structure::structure(&p);
+        victory_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
+    });
+    let Ok(res) = res else {
+        return true;
+    };
+    res.descriptors
+        .iter()
+        .filter(|d| d.role == Role::Resource)
+        .any(|d| {
+            let leaves = d.source.leaves();
+            leaves.is_empty()
+                || leaves.into_iter().any(|leaf| match leaf {
+                    Source::Loaded { load, .. } | Source::Fetched { load, .. } => res
+                        .scalar
+                        .iter()
+                        .find(|(s, _)| s == load)
+                        .is_none_or(|(_, a)| {
+                            native
+                                .layout
+                                .get(a.param)
+                                .is_none_or(|rp| rp.root == RootType::ResourceHeap)
+                        }),
+                    Source::Built { address, .. } => native
+                        .layout
+                        .get(address.param)
+                        .is_none_or(|rp| rp.root == RootType::ResourceHeap),
+                    Source::Constant(_) => false,
+                    Source::Phi { .. }
+                    | Source::Select { .. }
+                    | Source::Lanes { .. }
+                    | Source::LanePhi { .. } => true,
+                })
+        })
+}
+
 /// Analyzes all native programs of a container when `stores == true`.
 pub(crate) fn analyze_programs(programs: &[NativeProgram]) -> UavWritePlan {
     if programs.is_empty() {
@@ -690,5 +749,32 @@ mod tests {
         ];
         let smem_prog = cs_program(3, vec![root_desc(0, 0)], &smem_store);
         assert_eq!(analyze_programs(&[smem_prog]), UavWritePlan::All);
+    }
+
+    #[test]
+    fn unused_resource_heap_in_layout_is_distinguished_from_actual_bindless_load() {
+        let heap_param = RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 2,
+        };
+        // 1) Declares `RootType::ResourceHeap` in layout, but only loads from `RootType::Table` at s0.
+        let mut table_only = vec![sop1_mov(2, 0), sop1_mov(3, 128)];
+        table_only.extend(smem_load_dwordx4(8, 2, NULL, 0));
+        table_only.extend(mubuf(0x01c, 1, 0, 8, 128, 0, false, false));
+        table_only.push(S_ENDPGM);
+        let prog_unused = cs_program(5, vec![root_table(0, 0), heap_param.clone()], &table_only);
+        assert!(!programs_access_resource_heap(&[prog_unused]));
+
+        // 2) Actually loads descriptor from `RootType::ResourceHeap` at `user_data = 4` (`s4`).
+        let mut bindless = vec![sop1_mov(6, 4), sop1_mov(7, 128)];
+        bindless.extend(smem_load_dwordx4(8, 6, NULL, 64));
+        bindless.extend(mubuf(0x01c, 1, 0, 8, 128, 0, false, false));
+        bindless.push(S_ENDPGM);
+        let prog_used = cs_program(5, vec![root_table(0, 0), heap_param], &bindless);
+        assert!(programs_access_resource_heap(&[prog_used]));
     }
 }

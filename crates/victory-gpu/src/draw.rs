@@ -2702,6 +2702,14 @@ impl State {
                 || t.stores_by_address
                 || !t.host.root_indexed_views.is_empty()
                 || t.host
+                    .table_reads
+                    .as_deref()
+                    .is_none_or(|rs| {
+                        rs.iter().any(|&(s, k)| {
+                            k == u32::MAX || !t.tables.groups.iter().any(|g| g.slot == s)
+                        })
+                    })
+                || t.host
                     .root_srvs
                     .iter()
                     .any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES)
@@ -2815,6 +2823,16 @@ impl State {
                             if t.image_stores {
                                 summary.writes.insert(raw);
                             }
+                        }
+                    } else if let View::Shader(resource, _) = v {
+                        let r = *resource as This;
+                        if let Some(twin_tex) = crate::resource::twin_resource(r) {
+                            summary.reads.insert(twin_tex.as_raw() as usize);
+                            if let Some(plane_tex) = crate::resource::twin_plane_resource(r) {
+                                summary.reads.insert(plane_tex.as_raw() as usize);
+                            }
+                        } else if let Some(tex) = crate::resource::host_resource(r) {
+                            summary.reads.insert(tex.as_raw() as usize);
                         }
                     } else if is_uav && matches!(v, View::Placed(..)) {
                         return AccessSummary::opaque();

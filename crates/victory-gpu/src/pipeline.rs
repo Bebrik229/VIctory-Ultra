@@ -404,12 +404,7 @@ fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let uses_resource_heap = programs.is_empty()
-        || programs.iter().any(|p| {
-            p.layout
-                .iter()
-                .any(|rp| rp.root == victory_shader::RootType::ResourceHeap)
-        });
+    let uses_resource_heap = uav_writes::programs_access_resource_heap(&programs);
     let uav_writes = if stores {
         uav_writes::analyze_programs(&programs)
     } else {

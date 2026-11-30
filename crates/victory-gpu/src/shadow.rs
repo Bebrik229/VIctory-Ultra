@@ -901,7 +901,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let small = size < 1 << 20;
-    let small_cap = if active_card_windows() { most } else { most / 2 };
+    let small_cap = most / 2;
     if small && CARD_SMALL_BYTES.fetch_add(size, Ordering::Relaxed) + size > small_cap {
         CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -962,7 +962,7 @@ fn window_card_most() -> u64 {
         return 0;
     }
     let mb = match budget.map(|b| b >> 20) {
-        Some(mb) if (10 * 1024..=12 * 1024).contains(&mb) && active_card_windows() => 2304,
+        Some(mb) if (10 * 1024..=12 * 1024).contains(&mb) && active_card_windows() => 1664,
         _ => default_window_card_mb(budget),
     };
     mb << 20
@@ -1010,7 +1010,7 @@ fn window_card_percent(budget: u64, mapped_bar: bool) -> u64 {
     .unwrap_or_else(|| {
         let mb = budget >> 20;
         if !mapped_bar && (10 * 1024..=12 * 1024).contains(&mb) && active_card_windows() {
-            89
+            85
         } else {
             default_window_card_percent(budget, mapped_bar)
         }

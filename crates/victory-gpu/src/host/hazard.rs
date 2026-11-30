@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use super::narrow;
 
 /// Inline resource capacity before falling back to conservative `opaque = true`.
-pub(crate) const MAX_RESOURCES: usize = 32;
+pub(crate) const MAX_RESOURCES: usize = 64;
 
 /// Whether Wave 7A dispatch barrier deferral, non-UAV-draw `DRAWN` scoping,
 /// and `CAST_E5` targeted UAV texture barriers are active (`VICTORY_AB`
