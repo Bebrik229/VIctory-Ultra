@@ -22,13 +22,37 @@ use crate::host::{Host, name};
 const CHUNK_BYTES: usize = 4096;
 const CHUNK_WORDS_SHIFT: usize = 10; // 1024 u32 words = 4096 bytes
 
-/// Whether `SLOT_REMAP` and `SLOT_STRIDES` mirror into device-local `DEFAULT`
+/// Whether `SLOT_STRIDES` (and `SLOT_REMAP`) mirror into device-local `DEFAULT`
 /// memory (`VICTORY_CARD_TABLES=1`; off by default on 48 MB L2 GPUs because
 /// `SLOT_STRIDES` updates every submission and the resulting `COPY_DEST -> SRV`
 /// transitions flush read caches 17x/frame).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_TABLES").is_some_and(|v| v == "1"))
+}
+
+/// Whether `SLOT_REMAP` (`t251`, `8 MiB`, 99.99% static in steady state)
+/// mirrors into device-local `DEFAULT` GDDR7 memory (`VICTORY_CARD_REMAP_MIRROR`,
+/// default ON unless `== "0"`, live-toggleable via `VICTORY_AB`).
+pub(crate) fn remap_on() -> bool {
+    if on() {
+        return true;
+    }
+    if let Some(ab) = crate::ab::pick("VICTORY_CARD_REMAP_MIRROR") {
+        return ab;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REMAP_MIRROR").is_none_or(|v| v != "0"))
+}
+
+/// Whether `SLOT_REMAP` allocates a `DEFAULT` mirror buffer at heap creation
+/// (true when enabled or when `VICTORY_AB` toggles `VICTORY_CARD_REMAP_MIRROR`).
+pub(crate) fn remap_configured() -> bool {
+    remap_on() || crate::ab::bit("VICTORY_CARD_REMAP_MIRROR").is_some()
+}
+
+pub(crate) fn any_configured() -> bool {
+    on() || remap_configured()
 }
 
 pub(crate) struct DirtyChunks {
@@ -115,6 +139,7 @@ fn push_clamped(lo_chunk: usize, hi_chunk: usize, total_bytes: u64, out: &mut Ve
 
 pub(crate) struct CardTable {
     pub(crate) staging: ID3D12Resource,
+    staging_gpu: u64,
     pub(crate) card: Option<ID3D12Resource>,
     pub(crate) gpu: u64,
     pub(crate) data: usize,
@@ -125,17 +150,18 @@ impl CardTable {
     pub(crate) fn new(
         host: &Host,
         bytes: u64,
+        mirror: bool,
         label: &str,
         init: impl FnOnce(*mut u8, usize),
     ) -> Option<Self> {
         let (staging, ptr) = host.upload_buffer(bytes)?;
         init(ptr, bytes as usize);
-        let card = if on() { host.uav_buffer(bytes) } else { None };
+        let card = if mirror { host.uav_buffer(bytes) } else { None };
         // SAFETY: live D3D12 buffer resources.
-        let gpu = unsafe {
-            card.as_ref()
-                .unwrap_or(&staging)
-                .GetGPUVirtualAddress()
+        let (staging_gpu, gpu) = unsafe {
+            let s_gpu = staging.GetGPUVirtualAddress();
+            let c_gpu = card.as_ref().map_or(s_gpu, |c| c.GetGPUVirtualAddress());
+            (s_gpu, c_gpu)
         };
         if let Some(c) = &card {
             name(&staging, || format!("{label} (staging)"));
@@ -146,6 +172,7 @@ impl CardTable {
         let has_card = card.is_some();
         Some(Self {
             staging,
+            staging_gpu,
             card,
             gpu,
             data: ptr as usize,
@@ -156,6 +183,15 @@ impl CardTable {
     #[inline]
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         self.card.as_ref().unwrap_or(&self.staging)
+    }
+
+    #[inline]
+    pub(crate) fn active(&self, use_card: bool) -> (u64, &ID3D12Resource) {
+        if use_card && let Some(card) = &self.card {
+            (self.gpu, card)
+        } else {
+            (self.staging_gpu, &self.staging)
+        }
     }
 
     #[inline]

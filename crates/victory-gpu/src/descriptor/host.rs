@@ -2063,6 +2063,7 @@ impl HostHeap {
             let table = super::card_tables::CardTable::new(
                 host,
                 bytes,
+                super::card_tables::remap_configured(),
                 "virtual-to-physical view slot remap",
                 |data, _| {
                     // SAFETY: full mapping of newly created upload buffer.
@@ -2128,6 +2129,7 @@ impl HostHeap {
                 super::card_tables::CardTable::new(
                     host,
                     bytes,
+                    super::card_tables::on(),
                     "element strides by view heap slot",
                     |data, len| {
                         // SAFETY: the buffer's whole mapping.
@@ -2480,7 +2482,9 @@ impl HostHeap {
     }
 
     pub(crate) fn remap_gpu(&self) -> Option<(u64, &ID3D12Resource)> {
-        self.remap.as_ref().map(|r| (r.table.gpu, r.table.resource()))
+        self.remap
+            .as_ref()
+            .map(|r| r.table.active(super::card_tables::remap_on()))
     }
 
     pub(crate) fn card_tables(&self) -> impl Iterator<Item = &super::card_tables::CardTable> {

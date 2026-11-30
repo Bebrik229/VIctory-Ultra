@@ -574,6 +574,25 @@ pub(crate) fn cards() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
 }
 
+/// Whether active GDDR7 working-set management is enabled (`VICTORY_ACTIVE_CARD_WINDOWS`,
+/// default ON unless `== "0"`, live-toggleable via `VICTORY_AB`):
+/// - uncaps `< 1 MiB` registered buffer copies (`CARD_SMALL_BYTES` up to `most`),
+/// - scales 10–12 GiB non-BAR `LOOSE` window budget to `2304 MiB` / `89%`,
+/// - coalesces small `<= 512 B` dirty upload gaps on CPU-only copies,
+/// - evicts idle carded `LOOSE` windows after `2.5 s` and promotes hot un-carded
+///   `LOOSE` windows into GDDR7 without stalling in-flight submissions.
+pub(crate) fn active_card_windows() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_ACTIVE_CARD_WINDOWS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ACTIVE_CARD_WINDOWS").is_none_or(|v| v != "0"))
+}
+
+fn active_card_windows_configured() -> bool {
+    active_card_windows() || crate::ab::bit("VICTORY_ACTIVE_CARD_WINDOWS").is_some()
+}
+
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
@@ -627,20 +646,36 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
+        let min_mb_env = env_mb("VICTORY_CARD_BUFFERS_MIN_MB");
+        let max_mb_env = env_mb("VICTORY_CARD_BUFFERS_MB");
+        let min_kb_env = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&kib| kib > 0);
+        let (mut min_bytes, mut max_bytes) = resolve_card_limits(
             vram_budget,
-            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
+            min_mb_env,
+            max_mb_env,
         );
         // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
-            && kib > 0
-        {
+        if let Some(kib) = min_kb_env {
             min_bytes = kib << 10;
+        } else if min_mb_env.is_none()
+            && active_card_windows_configured()
+            && vram_budget.is_some_and(|b| (b >> 20) >= 10 * 1024)
+        {
+            min_bytes = 64 << 10;
+        }
+        if max_mb_env.is_none()
+            && active_card_windows_configured()
+            && vram_budget.is_some_and(|b| (b >> 20) >= 10 * 1024)
+            && max_bytes < (1024 << 20)
+        {
+            max_bytes = 1024 << 20;
         }
         if card_all() {
             min_bytes = 0;
@@ -866,7 +901,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let small = size < 1 << 20;
-    if small && CARD_SMALL_BYTES.fetch_add(size, Ordering::Relaxed) + size > most / 2 {
+    let small_cap = if active_card_windows() { most } else { most / 2 };
+    if small && CARD_SMALL_BYTES.fetch_add(size, Ordering::Relaxed) + size > small_cap {
         CARD_SMALL_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
@@ -908,21 +944,28 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// with the card does not shrink by this alone; what moves is what shaders
 /// read.
 fn window_card_most() -> u64 {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
+    static EXPLICIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(mb) = *EXPLICIT.get_or_init(|| {
         std::env::var("VICTORY_CARD_WINDOWS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or_else(|| {
-                if host().is_some_and(|h| h.mapped_card_memory()) {
-                    0
-                } else {
-                    let budget = host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
-                    default_window_card_mb(budget)
-                }
-            })
-            << 20
-    })
+    }) {
+        return mb << 20;
+    }
+    static BASE_BUDGET: std::sync::OnceLock<(bool, Option<u64>)> = std::sync::OnceLock::new();
+    let (mapped, budget) = *BASE_BUDGET.get_or_init(|| {
+        let mapped = host().is_some_and(|h| h.mapped_card_memory());
+        let budget = host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+        (mapped, budget)
+    });
+    if mapped {
+        return 0;
+    }
+    let mb = match budget.map(|b| b >> 20) {
+        Some(mb) if (10 * 1024..=12 * 1024).contains(&mb) && active_card_windows() => 2304,
+        _ => default_window_card_mb(budget),
+    };
+    mb << 20
 }
 
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
@@ -964,7 +1007,14 @@ fn window_card_percent(budget: u64, mapped_bar: bool) -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|percent| percent.clamp(50, 97))
     })
-    .unwrap_or_else(|| default_window_card_percent(budget, mapped_bar))
+    .unwrap_or_else(|| {
+        let mb = budget >> 20;
+        if !mapped_bar && (10 * 1024..=12 * 1024).contains(&mb) && active_card_windows() {
+            89
+        } else {
+            default_window_card_percent(budget, mapped_bar)
+        }
+    })
 }
 
 fn window_line(budget: u64, percent: u64, kept: u64, cap: u64) -> u64 {
@@ -1175,9 +1225,18 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         if !c.has_dirty.load(Ordering::Acquire) {
             return true;
         }
+        let gap = if active_card_windows()
+            && !shadow.written.load(Ordering::Acquire)
+            && !shadow.changes_only.load(Ordering::Acquire)
+            && !shadow.has_pending.load(Ordering::Acquire)
+        {
+            512
+        } else {
+            0
+        };
         let ranges = {
             let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let ranges = joined(std::mem::take(&mut *dirty));
+            let ranges = joined_with_gap(std::mem::take(&mut *dirty), gap);
             if relay_on {
                 let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                 sent.forget(fetched);
@@ -1223,9 +1282,18 @@ fn card_dirty_listed(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
         if !c.has_dirty.load(Ordering::Acquire) {
             continue;
         }
+        let gap = if active_card_windows()
+            && !shadow.written.load(Ordering::Acquire)
+            && !shadow.changes_only.load(Ordering::Acquire)
+            && !shadow.has_pending.load(Ordering::Acquire)
+        {
+            512
+        } else {
+            0
+        };
         let ranges = {
             let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let ranges = joined(std::mem::take(&mut *dirty));
+            let ranges = joined_with_gap(std::mem::take(&mut *dirty), gap);
             if relay_on {
                 let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                 sent.forget(fetched);
@@ -1434,7 +1502,12 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 }
 
 /// Ranges in order, those that overlap or touch as one.
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+fn joined(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    joined_with_gap(ranges, 0)
+}
+
+/// Ranges in order, coalescing adjacent runs separated by at most `gap` bytes.
+fn joined_with_gap(mut ranges: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
     if ranges.len() < 2 {
         return ranges;
     }
@@ -1444,7 +1517,7 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     let mut last = 0;
     for index in 1..ranges.len() {
         let (from, to) = ranges[index];
-        if from <= ranges[last].1 {
+        if from <= ranges[last].1.saturating_add(gap) {
             ranges[last].1 = ranges[last].1.max(to);
         } else {
             last += 1;
@@ -1625,7 +1698,10 @@ fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Ve
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_piece_runs_of, card_span_of, joined, joined_piece_runs};
+    use super::{
+        CardSpan, PIECE, card_hashed_of, card_piece_of, card_piece_runs_of, card_span_of, joined,
+        joined_piece_runs, joined_with_gap,
+    };
 
     #[test]
     fn card_piece_runs_bitset_matches_joined_piece_runs() {
@@ -1748,6 +1824,14 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+        assert_eq!(
+            joined_with_gap(vec![(0, 192), (256, 448), (512, 704), (1500, 1600)], 512),
+            [(0, 704), (1500, 1600)]
+        );
+        assert_eq!(
+            joined_with_gap(vec![(0, 64), (576, 640), (1153, 1200)], 512),
+            [(0, 640), (1153, 1200)]
+        );
     }
 
     /// A piece looks only at the joined ranges from the first that ends
@@ -4338,6 +4422,203 @@ pub(crate) fn let_go_idle() {
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+}
+
+static WINDOW_REBALANCE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Non-blocking active working-set rebalancer for `LOOSE` windows on GDDR7
+/// (`VICTORY_ACTIVE_CARD_WINDOWS`, throttled to every `500 ms` on `Host::submit`
+/// without calling `settle()`):
+/// 1. Evicts carded `LOOSE` windows unused for `>= 2,500 ms` and `>= 8` frames
+///    once unreferenced by lists and persistent descriptor slots (`references == 1`),
+///    freeing cold boot/menu/loading windows in `2.5 s` instead of `300,000 ms`.
+/// 2. Promotes up to `8` (`<= 32 MiB`) hot CPU-only un-carded `LOOSE` windows
+///    used within the last `500 ms` (`references == 1`) into GDDR7 `DEFAULT`
+///    memory, retiring the old sysmem copy safely after in-flight lists finish.
+pub(crate) fn rebalance_card_windows() {
+    const EVERY_MS: u64 = 500;
+    const COLD_CARD_IDLE_MS: u64 = 2_500;
+    const COLD_CARD_IDLE_FRAMES: u64 = 8;
+    const HOT_PROMOTE_MS: u64 = 500;
+    const MAX_EVICT_PER_TICK: usize = 32;
+    const MAX_PROMOTE_PER_TICK: usize = 8;
+    const MAX_PROMOTE_BYTES: u64 = 32 << 20;
+
+    if !active_card_windows() || !cards() {
+        return;
+    }
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now < prev.saturating_add(EVERY_MS)
+        || LAST_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+
+    // Phase 1: Evict cold carded LOOSE windows (fast shared-lock precheck first).
+    let has_cold = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        map.values().any(|s| {
+            s.card.is_some()
+                && Arc::strong_count(s) == 1
+                && !s.has_pending.load(Ordering::Acquire)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), COLD_CARD_IDLE_MS, COLD_CARD_IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+        })
+    };
+    if has_cold {
+        let evicted: Vec<Arc<Shadow>> = {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, s)| {
+                    s.card.is_some()
+                        && Arc::strong_count(s) == 1
+                        && !s.has_pending.load(Ordering::Acquire)
+                        && crate::host::long_ago(
+                            s.used.load(Ordering::Relaxed),
+                            COLD_CARD_IDLE_MS,
+                            COLD_CARD_IDLE_FRAMES,
+                        )
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .take(MAX_EVICT_PER_TICK)
+                .map(|(k, _)| *k)
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for shadow in evicted {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+    }
+
+    // Phase 2: Promote hot CPU-only un-carded LOOSE windows into GDDR7 when room exists.
+    let most = window_card_most();
+    if most == 0 || WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_add(64 << 10) > most {
+        return;
+    }
+    let Some(host) = host().filter(|h| h.card_ready()) else {
+        return;
+    };
+    if let Some([budget, used, ..]) = host.video_memory() {
+        let effective = used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()));
+        let line = window_line(
+            budget,
+            window_card_percent(budget, false),
+            card_room_kept() + crate::resource::targets_room_kept(),
+            crate::resource::room_line(budget),
+        );
+        if effective.saturating_add(64 << 10) > line {
+            return;
+        }
+    }
+
+    let candidates: Vec<(u64, u64)> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut hot: Vec<((u64, u64), u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                s.window
+                    && s.card.is_none()
+                    && !s.mapped
+                    && s.place.is_none()
+                    && !s.written.load(Ordering::Acquire)
+                    && !s.has_pending.load(Ordering::Acquire)
+                    && !crate::host::long_ago(s.used.load(Ordering::Relaxed), HOT_PROMOTE_MS, 0)
+                    && crate::host::references(&s.buffer) == 1
+            })
+            .map(|(&k, s)| (k, s.used.load(Ordering::Relaxed)))
+            .collect();
+        hot.sort_unstable_by_key(|&(k, used)| (std::cmp::Reverse(used), std::cmp::Reverse(k.1)));
+        let mut bytes = 0u64;
+        let mut out = Vec::with_capacity(MAX_PROMOTE_PER_TICK);
+        for (k, _) in hot {
+            if out.len() >= MAX_PROMOTE_PER_TICK || bytes.saturating_add(k.1) > MAX_PROMOTE_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(k.1);
+            out.push(k);
+        }
+        out
+    };
+
+    let mut promoted_any = false;
+    for (start, len) in candidates {
+        let Some(on_card) = window_room_for(len) else {
+            break;
+        };
+        let Some((staging, data)) = host.shared_buffer(len) else {
+            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+            drop(on_card);
+            break;
+        };
+        crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x}"));
+        crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card (promoted)"));
+        // SAFETY: live device-local D3D12 buffer.
+        let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(on_card, data, gpu, start, len);
+        shadow.window = true;
+        shadow.card = Some(Card::new(staging, len));
+        let new_shadow = Arc::new(shadow);
+
+        let replaced = {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let ok = map.get(&(start, len)).is_some_and(|old| {
+                old.window
+                    && old.card.is_none()
+                    && !old.mapped
+                    && old.place.is_none()
+                    && !old.written.load(Ordering::Acquire)
+                    && !old.has_pending.load(Ordering::Acquire)
+                    && crate::host::references(&old.buffer) == 1
+            });
+            if ok {
+                if let Some(old) = map.get(&(start, len)) {
+                    new_shadow.used.store(old.used.load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.asked[0].store(old.asked[0].load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.asked[1].store(old.asked[1].load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.unsized_asks.store(old.unsized_asks.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+                carded(&new_shadow);
+                map.insert((start, len), new_shadow.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(old_shadow) = replaced {
+            promoted_any = true;
+            WINDOW_REBALANCE_STATS[2].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[3].fetch_add(len, Ordering::Relaxed);
+            crate::host::retire(old_shadow);
+        } else {
+            drop(new_shadow);
+        }
+    }
+
+    let prev_log = LAST_LOG_MS.load(Ordering::Relaxed);
+    if (has_cold || promoted_any)
+        && now >= prev_log.saturating_add(5_000)
+        && LAST_LOG_MS
+            .compare_exchange(prev_log, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            evicted = WINDOW_REBALANCE_STATS[0].load(Ordering::Relaxed),
+            evicted_mb = WINDOW_REBALANCE_STATS[1].load(Ordering::Relaxed) >> 20,
+            promoted = WINDOW_REBALANCE_STATS[2].load(Ordering::Relaxed),
+            promoted_mb = WINDOW_REBALANCE_STATS[3].load(Ordering::Relaxed) >> 20,
+            window_card_mb = WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+            "GDDR7 LOOSE window working-set rebalancer (VICTORY_ACTIVE_CARD_WINDOWS)"
+        );
     }
 }
 
