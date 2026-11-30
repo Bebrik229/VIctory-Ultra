@@ -262,6 +262,9 @@ pub(crate) struct Translated {
     pub(crate) picks: std::sync::atomic::AtomicU8,
     /// Static per-UAV buffer write attribution (`VICTORY_UAV_WRITE_MASK`).
     pub(crate) uav_writes: uav_writes::UavWritePlan,
+    /// Whether any program in the container declares `RootType::ResourceHeap`
+    /// (bindless `ResourceDescriptorHeap` access; true when programs are unknown).
+    pub(crate) uses_resource_heap: bool,
 }
 
 #[cfg(windows)]
@@ -401,6 +404,12 @@ fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let uses_resource_heap = programs.is_empty()
+        || programs.iter().any(|p| {
+            p.layout
+                .iter()
+                .any(|rp| rp.root == victory_shader::RootType::ResourceHeap)
+        });
     let uav_writes = if stores {
         uav_writes::analyze_programs(&programs)
     } else {
@@ -432,6 +441,7 @@ fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
         stores_by_address,
         picks: Default::default(),
         uav_writes,
+        uses_resource_heap,
     })
 }
 
@@ -1338,11 +1348,11 @@ mod tests {
     #[test]
     fn hair_runs_only_when_asked_for_with_a_value_that_says_so() {
         use std::ffi::OsStr;
-        assert!(!super::hair_asked(None));
-        for off in ["", "0", " 0 ", "off", "OFF", "false", "no"] {
+        assert!(super::hair_asked(None));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
             assert!(!super::hair_asked(Some(OsStr::new(off))), "{off:?}");
         }
-        for on in ["1", "yes", "on", "true", "2"] {
+        for on in ["", "1", "yes", "on", "true", "2"] {
             assert!(super::hair_asked(Some(OsStr::new(on))), "{on:?}");
         }
     }
@@ -1374,21 +1384,24 @@ mod tests {
         assert_eq!(super::parse_skip_hashes(super::SKIN_WEATHERING).len(), 48);
         assert_eq!(super::parse_skip_hashes(super::DEPTH_OF_FIELD).len(), 4);
 
-        let all_skipped = super::build_skip_hashes("", None, None, None);
+        let default_on = super::build_skip_hashes("", None, None, None);
+        assert_eq!(default_on.len(), 0);
+
+        let all_skipped = super::build_skip_hashes("", Some(s("0")), Some(s("0")), Some(s("0")));
         assert_eq!(all_skipped.len(), 64 + 48 + 4);
         assert!(all_skipped.contains("bd768869e6a9bbb9"));
         assert!(all_skipped.contains("5542f25561f5dc75"));
         assert!(all_skipped.contains("291822a279c07067"));
 
-        let wet_on = super::build_skip_hashes("", Some(s("1")), None, None);
+        let wet_on = super::build_skip_hashes("", Some(s("1")), Some(s("0")), Some(s("0")));
         assert_eq!(wet_on.len(), 48 + 4);
         assert!(!wet_on.contains("bd768869e6a9bbb9"));
 
-        let skin_on = super::build_skip_hashes("", None, Some(s("1")), None);
+        let skin_on = super::build_skip_hashes("", Some(s("0")), Some(s("1")), Some(s("0")));
         assert_eq!(skin_on.len(), 64 + 4);
         assert!(!skin_on.contains("5542f25561f5dc75"));
 
-        let dof_on = super::build_skip_hashes("", None, None, Some(s("1")));
+        let dof_on = super::build_skip_hashes("", Some(s("0")), Some(s("0")), Some(s("1")));
         assert_eq!(dof_on.len(), 64 + 48);
         assert!(!dof_on.contains("291822a279c07067"));
 

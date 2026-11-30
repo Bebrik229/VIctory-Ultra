@@ -1191,7 +1191,8 @@ mod tests {
     fn static_samplers_bypass_library_on_nvidia_unless_overridden() {
         use std::ffi::OsStr;
         let s = OsStr::new;
-        assert!(samplers_made_for(true, None, None));
+        let order_on = std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0");
+        assert_eq!(samplers_made_for(true, None, None), !order_on);
         assert!(!samplers_made_for(false, None, None));
         assert!(!samplers_made_for(true, None, Some(s("1"))));
         assert!(samplers_made_for(false, None, Some(s("0"))));

@@ -24,14 +24,38 @@ pub(crate) struct Scope {
     pub(crate) after: u8,
 }
 
+/// Which prior shader stages a title barrier asks to synchronize before.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WaitKind {
+    /// Only `COMPUTE_SHADING` / `EXECUTE_INDIRECT` in `SyncBefore`.
+    ComputeOnly = 0,
+    /// Graphics shader stages in `SyncBefore`, `AccessBefore == UNORDERED_ACCESS` only.
+    GraphicsUav = 1,
+    /// Graphics stages in `SyncBefore` with non-UAV `AccessBefore` (e.g. SRV/VB/IB/COMMON WAR) or legacy wait.
+    GraphicsAll = 2,
+}
+
+impl WaitKind {
+    #[inline]
+    pub(crate) fn merge(self, other: Self) -> Self {
+        if (other as u8) > (self as u8) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// Upcoming command kind on a [`crate::host::HostList`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Use {
     /// Title compute dispatch (`wide`: keep all shader stages after the wait;
     /// `fetch`: indirect dispatch reading title-written arguments directly).
     Dispatch { wide: bool, fetch: bool },
-    /// Title draw (`fetch`: indirect mesh draw reading title-written arguments directly).
-    Draw { fetch: bool },
+    /// Title draw (`fetch`: indirect draw reading title-written arguments directly;
+    /// `writes_uav`: whether any bound graphics shader stage stores to buffer/image UAVs).
+    Draw { fetch: bool, writes_uav: bool },
     /// Any other command recorded onto the list.
     Other,
 }
@@ -43,6 +67,7 @@ const OWED_GRAPHICS: u8 = 1 << 3;
 const OWED_GRAPHICS_DRAWN: u8 = 1 << 4;
 const OWED_FETCH: u8 = 1 << 5;
 const OWED_FETCH_DRAWN: u8 = 1 << 6;
+const DRAWN_READ: u8 = 1 << 7;
 
 /// Per-list barrier narrowing state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,8 +76,14 @@ pub(crate) struct State(pub(crate) u8);
 impl State {
     /// Initial state at list creation and after reset: earlier lists on the
     /// queue may have drawn and left graphics stages or indirect fetch owed.
-    pub(crate) const START: Self =
-        Self(DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN | OWED_FETCH | OWED_FETCH_DRAWN);
+    pub(crate) const START: Self = Self(
+        DRAWN
+            | DRAWN_READ
+            | OWED_GRAPHICS
+            | OWED_GRAPHICS_DRAWN
+            | OWED_FETCH
+            | OWED_FETCH_DRAWN,
+    );
 
     fn has(self, bits: u8) -> bool {
         self.0 & bits != 0
@@ -62,16 +93,58 @@ impl State {
         self.has(PENDING)
     }
 
-    /// Whether a graphics draw may have executed without a subsequent wait
-    /// ordering its shader writes (`DRAWN | PENDING_DRAWN`).
+    pub(crate) fn owed_fetch(self) -> bool {
+        self.has(OWED_FETCH)
+    }
+
+    /// Whether any graphics draw (UAV-writing or read-only) may have executed
+    /// without a subsequent wait ordering its shader accesses.
     pub(crate) fn drawn_since_wait(self) -> bool {
+        self.has(DRAWN | DRAWN_READ | PENDING_DRAWN)
+    }
+
+    /// Whether a UAV-writing graphics draw may have executed without a
+    /// subsequent wait ordering its UAV writes (`DRAWN | PENDING_DRAWN`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn uav_drawn_since_wait(self) -> bool {
         self.has(DRAWN | PENDING_DRAWN)
+    }
+
+    /// Holds a title wait of `kind`; returns `(next_state, joined_existing_pending)`.
+    pub(crate) fn wait_kind(self, kind: WaitKind) -> (Self, bool) {
+        let drawn = match kind {
+            WaitKind::ComputeOnly => 0,
+            WaitKind::GraphicsUav => {
+                if self.has(DRAWN) {
+                    PENDING_DRAWN
+                } else {
+                    0
+                }
+            }
+            WaitKind::GraphicsAll => {
+                if self.has(DRAWN | DRAWN_READ) {
+                    PENDING_DRAWN
+                } else {
+                    0
+                }
+            }
+        };
+        (Self(self.0 | PENDING | drawn), self.has(PENDING))
+    }
+
+    /// Holds a title wait scoped to `sync_graphics_before` (`false` = compute-only).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn wait_scoped(self, sync_graphics_before: bool) -> (Self, bool) {
+        self.wait_kind(if sync_graphics_before {
+            WaitKind::GraphicsAll
+        } else {
+            WaitKind::ComputeOnly
+        })
     }
 
     /// Holds a title wait; returns `(next_state, joined_existing_pending)`.
     pub(crate) fn wait(self) -> (Self, bool) {
-        let drawn = if self.has(DRAWN) { PENDING_DRAWN } else { 0 };
-        (Self(self.0 | PENDING | drawn), self.has(PENDING))
+        self.wait_kind(WaitKind::GraphicsAll)
     }
 
     /// Computes the barrier (if any) required immediately before recording `what`.
@@ -80,8 +153,15 @@ impl State {
         let pending = self.has(PENDING);
         match what {
             Use::Other if pending => {
-                let drawn = self.has(PENDING_DRAWN | DRAWN) || self.has(OWED_GRAPHICS_DRAWN);
-                let mut n = s & !(PENDING | PENDING_DRAWN | DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+                let drawn =
+                    self.has(PENDING_DRAWN | DRAWN | DRAWN_READ) || self.has(OWED_GRAPHICS_DRAWN);
+                let mut n = s
+                    & !(PENDING
+                        | PENDING_DRAWN
+                        | DRAWN
+                        | DRAWN_READ
+                        | OWED_GRAPHICS
+                        | OWED_GRAPHICS_DRAWN);
                 n |= OWED_FETCH | if drawn { OWED_FETCH_DRAWN } else { 0 };
                 (Self(n), Some(Scope { drawn, after: COMPUTE | GRAPHICS }))
             }
@@ -97,14 +177,17 @@ impl State {
                     return (Self(n), Some(Scope { drawn, after: FETCH }));
                 }
                 if wide {
-                    let mut drawn = self.has(PENDING_DRAWN | DRAWN) || self.has(OWED_GRAPHICS_DRAWN);
+                    let mut drawn = self.has(PENDING_DRAWN) || self.has(OWED_GRAPHICS_DRAWN);
                     let mut after = COMPUTE | GRAPHICS;
                     if fetch_due {
                         drawn |= self.has(OWED_FETCH_DRAWN);
                         after |= FETCH;
                     }
                     let mut n =
-                        s & !(PENDING | PENDING_DRAWN | DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+                        s & !(PENDING | PENDING_DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+                    if drawn {
+                        n &= !(DRAWN | DRAWN_READ);
+                    }
                     if fetch_due {
                         n &= !(OWED_FETCH | OWED_FETCH_DRAWN);
                     } else {
@@ -112,39 +195,47 @@ impl State {
                     }
                     (Self(n), Some(Scope { drawn, after }))
                 } else {
-                    let pending_drawn = self.has(PENDING_DRAWN | DRAWN);
+                    let pending_drawn = self.has(PENDING_DRAWN);
                     let mut drawn = pending_drawn;
                     let mut after = COMPUTE;
                     if fetch_due {
                         drawn |= self.has(OWED_FETCH_DRAWN);
                         after |= FETCH;
                     }
-                    let mut n = s & !(PENDING | PENDING_DRAWN | DRAWN);
+                    let mut n = s & !(PENDING | PENDING_DRAWN);
+                    if drawn {
+                        n &= !(DRAWN | DRAWN_READ);
+                    }
                     n |= OWED_GRAPHICS;
-                    if pending_drawn {
+                    if drawn {
                         n |= OWED_GRAPHICS_DRAWN;
                     }
                     if fetch_due {
                         n &= !(OWED_FETCH | OWED_FETCH_DRAWN);
                     } else {
                         n |= OWED_FETCH;
-                        if pending_drawn {
+                        if drawn {
                             n |= OWED_FETCH_DRAWN;
                         }
                     }
                     (Self(n), Some(Scope { drawn, after }))
                 }
             }
-            Use::Draw { fetch } => {
+            Use::Draw { fetch, writes_uav } => {
+                let mark_drawn = if writes_uav {
+                    DRAWN | DRAWN_READ
+                } else {
+                    DRAWN_READ
+                };
                 let fetch_due = fetch && self.has(PENDING | OWED_FETCH);
                 let owed = self.has(OWED_GRAPHICS);
                 if !pending && !owed && !fetch_due {
-                    return (Self(s | DRAWN), None);
+                    return (Self(s | mark_drawn), None);
                 }
                 let mut drawn = owed && self.has(OWED_GRAPHICS_DRAWN);
                 let mut after = 0;
                 if pending {
-                    drawn |= self.has(PENDING_DRAWN | DRAWN);
+                    drawn |= self.has(PENDING_DRAWN);
                     after |= COMPUTE | GRAPHICS;
                 }
                 if owed {
@@ -155,13 +246,16 @@ impl State {
                     after |= FETCH;
                 }
                 let mut n = s & !(PENDING | PENDING_DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+                if pending && drawn {
+                    n &= !(DRAWN | DRAWN_READ);
+                }
                 if pending && !fetch_due {
                     n |= OWED_FETCH | if drawn { OWED_FETCH_DRAWN } else { 0 };
                 }
                 if fetch_due {
                     n &= !(OWED_FETCH | OWED_FETCH_DRAWN);
                 }
-                (Self(n | DRAWN), Some(Scope { drawn, after }))
+                (Self(n | mark_drawn), Some(Scope { drawn, after }))
             }
         }
     }
@@ -172,8 +266,14 @@ impl State {
     /// when `fetch` is false so a later direct mesh indirect draw still syncs.
     pub(crate) fn full(self, fetch: bool) -> (Self, bool) {
         let absorbed = self.has(PENDING);
-        let drawn = self.has(PENDING_DRAWN | DRAWN);
-        let mut n = self.0 & !(PENDING | PENDING_DRAWN | DRAWN | OWED_GRAPHICS | OWED_GRAPHICS_DRAWN);
+        let drawn = self.has(PENDING_DRAWN | DRAWN | DRAWN_READ);
+        let mut n = self.0
+            & !(PENDING
+                | PENDING_DRAWN
+                | DRAWN
+                | DRAWN_READ
+                | OWED_GRAPHICS
+                | OWED_GRAPHICS_DRAWN);
         if fetch {
             n &= !(OWED_FETCH | OWED_FETCH_DRAWN);
         } else {
@@ -375,8 +475,8 @@ mod tests {
         const WIDE: Use = Use::Dispatch { wide: true, fetch: false };
         const DISPATCH_FETCH: Use = Use::Dispatch { wide: false, fetch: true };
         const WIDE_FETCH: Use = Use::Dispatch { wide: true, fetch: true };
-        const DRAW: Use = Use::Draw { fetch: false };
-        const FETCHED: Use = Use::Draw { fetch: true };
+        const DRAW: Use = Use::Draw { fetch: false, writes_uav: true };
+        const FETCHED: Use = Use::Draw { fetch: true, writes_uav: true };
         let cases: &[(bool, &[Use], &[Option<Scope>])] = &[
             (false, &[DISPATCH], &[scope(false, COMPUTE)]),
             (true, &[DISPATCH], &[scope(true, COMPUTE)]),
@@ -409,21 +509,21 @@ mod tests {
     fn a_list_starts_owing_the_draws_and_the_fetch() {
         let (s, b) = State::START.before(Use::Dispatch { wide: false, fetch: false });
         assert_eq!(b, None);
-        let (s, b) = s.before(Use::Draw { fetch: false });
+        let (s, b) = s.before(Use::Draw { fetch: false, writes_uav: true });
         assert_eq!(b, scope(true, GRAPHICS));
-        let (s, b) = s.before(Use::Draw { fetch: false });
+        let (s, b) = s.before(Use::Draw { fetch: false, writes_uav: true });
         assert_eq!(b, None);
-        let (s, b) = s.before(Use::Draw { fetch: true });
+        let (s, b) = s.before(Use::Draw { fetch: true, writes_uav: true });
         assert_eq!(b, scope(true, FETCH));
-        assert_eq!(s.before(Use::Draw { fetch: true }).1, None);
+        assert_eq!(s.before(Use::Draw { fetch: true, writes_uav: true }).1, None);
         let (s, _) = State::START.wait();
-        assert_eq!(s.before(Use::Draw { fetch: true }).1, scope(true, ALL | FETCH));
+        assert_eq!(s.before(Use::Draw { fetch: true, writes_uav: true }).1, scope(true, ALL | FETCH));
 
         // Direct indirect dispatch at list start consumes owed FETCH without clearing owed GRAPHICS.
         let (s, b) = State::START.before(Use::Dispatch { wide: false, fetch: true });
         assert_eq!(b, scope(true, FETCH));
         assert_eq!(s.before(Use::Dispatch { wide: false, fetch: true }).1, None);
-        assert_eq!(s.before(Use::Draw { fetch: true }).1, scope(true, GRAPHICS));
+        assert_eq!(s.before(Use::Draw { fetch: true, writes_uav: true }).1, scope(true, GRAPHICS));
 
         // `drawn_since_wait` tracks un-waited graphics draws and clears after a flushed wait or full barrier.
         assert!(State::START.drawn_since_wait());
@@ -431,10 +531,50 @@ mod tests {
         assert!(held.drawn_since_wait());
         let (after_dispatch, _) = held.before(Use::Dispatch { wide: false, fetch: false });
         assert!(!after_dispatch.drawn_since_wait());
-        let (after_draw, _) = after_dispatch.before(Use::Draw { fetch: false });
+        let (after_draw, _) = after_dispatch.before(Use::Draw { fetch: false, writes_uav: true });
         assert!(after_draw.drawn_since_wait());
+        assert!(after_draw.uav_drawn_since_wait());
         let (after_full, _) = after_draw.full(false);
         assert!(!after_full.drawn_since_wait());
+        assert!(!after_full.uav_drawn_since_wait());
+    }
+
+    #[test]
+    fn non_uav_draw_consumes_pending_and_owed_without_setting_uav_drawn() {
+        let rtv_draw = Use::Draw {
+            fetch: false,
+            writes_uav: false,
+        };
+        let cs_dispatch = Use::Dispatch {
+            wide: false,
+            fetch: false,
+        };
+
+        // From clean state: RTV-only draw does NOT set `DRAWN` (`uav_drawn_since_wait == false`),
+        // so both `ComputeOnly` and `GraphicsUav` barriers stay `drawn == false` (`compute->compute`),
+        // while `GraphicsAll` (WAR) still remembers `DRAWN_READ` (`drawn == true`).
+        let (s, b) = State(0).before(rtv_draw);
+        assert_eq!(b, None);
+        assert!(!s.uav_drawn_since_wait());
+        assert!(s.drawn_since_wait());
+
+        let (held_cs, _) = s.wait_scoped(false);
+        let (s_after_cs, b_cs) = held_cs.before(cs_dispatch);
+        assert_eq!(b_cs, scope(false, COMPUTE));
+
+        // Consumes `OWED_GRAPHICS` before RTV draw without setting `DRAWN`.
+        let (s_after_rtv2, b_owed) = s_after_cs.before(rtv_draw);
+        assert_eq!(b_owed, scope(false, GRAPHICS));
+        assert!(!s_after_rtv2.uav_drawn_since_wait());
+
+        let (held_uav, _) = s_after_rtv2.wait_kind(WaitKind::GraphicsUav);
+        let (s_after_uav, b_uav) = held_uav.before(cs_dispatch);
+        assert_eq!(b_uav, scope(false, COMPUTE));
+
+        let (held_all, _) = s_after_uav.wait_scoped(true);
+        let (s_after_all, b_all) = held_all.before(cs_dispatch);
+        assert_eq!(b_all, scope(true, COMPUTE));
+        assert!(!s_after_all.drawn_since_wait());
     }
 
     #[test]
@@ -520,7 +660,7 @@ mod tests {
             let at = i + 2;
             let (use_, stage, stages) = match step {
                 Step::Dispatch(wide, fetch) => (Use::Dispatch { wide, fetch }, C, C | if fetch { F } else { 0 }),
-                Step::Draw(fetch) => (Use::Draw { fetch }, G, G | if fetch { F } else { 0 }),
+                Step::Draw(fetch) => (Use::Draw { fetch, writes_uav: true }, G, G | if fetch { F } else { 0 }),
                 Step::Other => (Use::Other, C, C),
                 Step::Wait => {
                     s = s.wait().0;

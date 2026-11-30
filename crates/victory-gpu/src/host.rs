@@ -5130,6 +5130,7 @@ fn late_line(frames: f64) {
     crate::port_journal::line(frames);
     crate::port_rt::line(frames);
     narrow::line(frames);
+    hazard::line(frames);
     crate::texture::alias_line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -5155,6 +5156,7 @@ use clock::{CARD_CLOCK_US, CardClock, card_clock_line, card_clock_watch, stood, 
 pub(crate) mod indirects;
 mod font;
 mod menu;
+pub(crate) mod hazard;
 pub(crate) mod narrow;
 pub(crate) mod passtime;
 mod panel;
@@ -8626,7 +8628,7 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        self.list.before_draw(false);
+        self.list.before_draw(false, false);
         passtime::ours_span(self.list.raw(), passtime::Kind::PlanePass, |_| 1, || {
             record_plane_pass(self.list.raw(), &depth.texture, &plane.texture);
         });

@@ -192,6 +192,8 @@ mod tests {
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
         assert_eq!(jitter(&[70.0]), (0.0, 0.0));
         assert_eq!(jitter(&[60.0, 80.0, 60.0, 80.0]), (20.0, 10.0));
+        let d = parse("8, VICTORY_DEFER_DISPATCH_BARRIERS").unwrap();
+        assert_eq!(d.switches, vec!["VICTORY_DEFER_DISPATCH_BARRIERS".to_string()]);
         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
     }
 }
