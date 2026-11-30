@@ -755,8 +755,11 @@ fn made_now(texture: &ID3D12Resource) {
 /// The private data a resource cut from a block holds ([`Reclaim`]).
 const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
 
-#[cfg(test)]
-fn in_block(resource: &ID3D12Resource) -> bool {
+/// Whether `resource` is a placed resource cut from one of our 64 MiB blocks
+/// (`CreatePlacedResource` with [`Reclaim`] private data; `false` for committed
+/// resources, on which `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` is invalid and
+/// poisons command-list `Close()` with `E_INVALIDARG` `0x80070057`).
+pub(crate) fn in_block(resource: &ID3D12Resource) -> bool {
     let mut size = 0u32;
     // SAFETY: asks only the size of the private data, if there is any.
     unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok() && size > 0
@@ -1448,5 +1451,76 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn aliasing_barrier_requires_in_block_placed_texture() {
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else { return };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut committed: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &default_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut committed,
+                )
+                .unwrap();
+        }
+        let committed = committed.unwrap();
+        assert!(!in_block(&committed));
+
+        let check_close = |res: &ID3D12Resource| unsafe {
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        pResourceAfter: std::mem::transmute_copy(res),
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[b]);
+            list.Close()
+        };
+        let bad = check_close(&committed);
+        assert_eq!(bad.unwrap_err().code().0 as u32, 0x8007_0057);
+
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 4 << 20,
+            Properties: default_heap,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&heap_desc, &mut heap) }.unwrap();
+        let heap = heap.unwrap();
+        let mut placed: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut placed) }.unwrap();
+        let placed = placed.unwrap();
+        give_back_with(&placed, Piece { block: usize::MAX, start: 0, len: 65536 });
+        assert!(in_block(&placed));
+        assert!(check_close(&placed).is_ok());
+        std::mem::forget(placed);
     }
 }

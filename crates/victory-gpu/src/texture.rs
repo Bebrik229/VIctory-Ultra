@@ -1068,7 +1068,10 @@ fn record_upload(
     );
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    // Committed fallback textures (`!pool::in_block`) have their own dedicated
+    // heap; emitting `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` on a committed
+    // resource makes `D3D12Core.dll` fail `Close()` with `0x80070057`.
+    if crate::pool::on() && !staging.uploaded.load(Relaxed) && crate::pool::in_block(texture) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
