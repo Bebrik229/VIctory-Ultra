@@ -12009,6 +12009,7 @@ impl Meter {
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
+            crate::draw::uav_write_mask_line(frames);
         }
         {
             let [own, asking, still, all] =

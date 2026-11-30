@@ -260,6 +260,8 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Static per-UAV buffer write attribution (`VICTORY_UAV_WRITE_MASK`).
+    pub(crate) uav_writes: uav_writes::UavWritePlan,
 }
 
 #[cfg(windows)]
@@ -319,6 +321,8 @@ impl Shader {
 
 #[cfg(windows)]
 mod motion_blur;
+#[cfg(windows)]
+pub(crate) mod uav_writes;
 
 /// `VICTORY_EXPORT_CLAMP`: pixel shaders of pipelines with no 32-bit float
 /// target get [`Shader::translated_clamped`] (float exports held at ±65504).
@@ -397,6 +401,11 @@ fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let uav_writes = if stores {
+        uav_writes::analyze_programs(&programs)
+    } else {
+        uav_writes::UavWritePlan::Known(Default::default())
+    };
     let used = programs
         .into_iter()
         .find(|p| {
@@ -407,7 +416,12 @@ fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, host.table_reads.as_deref());
+    let tables = crate::draw::TablePlan::with_uav_writes(
+        &used,
+        &host.root_indexed_views,
+        host.table_reads.as_deref(),
+        &uav_writes,
+    );
     Ok(Translated {
         host,
         threads,
@@ -417,6 +431,7 @@ fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
         image_stores,
         stores_by_address,
         picks: Default::default(),
+        uav_writes,
     })
 }
 

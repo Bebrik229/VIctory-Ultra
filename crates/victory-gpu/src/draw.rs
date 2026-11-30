@@ -24,6 +24,21 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// Per-table resource declaration annotated with static UAV write attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TableEntry {
+    pub(crate) used: UsedResource,
+    pub(crate) statically_written: bool,
+}
+
+impl std::ops::Deref for TableEntry {
+    type Target = UsedResource;
+
+    fn deref(&self) -> &Self::Target {
+        &self.used
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -36,10 +51,12 @@ struct TableGroup {
     slot: u8,
     has_cbv: bool,
     has_uav: bool,
+    dynamic_written: bool,
+    exact_written_dwords: Vec<u32>,
     srv_mask: [u64; 4],
     non_mask_entries: Vec<u16>,
     max_dword: u32,
-    entries: Vec<UsedResource>,
+    entries: Vec<TableEntry>,
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
@@ -51,7 +68,22 @@ struct TableGroup {
 }
 
 impl TablePlan {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], reads: Option<&[(u8, u32)]>) -> Self {
+        Self::with_uav_writes(
+            used,
+            indexed,
+            reads,
+            &crate::pipeline::uav_writes::UavWritePlan::All,
+        )
+    }
+
+    pub(crate) fn with_uav_writes(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        reads: Option<&[(u8, u32)]>,
+        uav_writes: &crate::pipeline::uav_writes::UavWritePlan,
+    ) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -65,6 +97,8 @@ impl TablePlan {
                 slot,
                 has_cbv: false,
                 has_uav: false,
+                dynamic_written: uav_writes.is_table_dynamic(slot),
+                exact_written_dwords: uav_writes.exact_table_dwords(slot),
                 srv_mask: [0; 4],
                 non_mask_entries: Vec::new(),
                 max_dword: 0,
@@ -97,7 +131,12 @@ impl TablePlan {
             group
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, entry_idx));
-            group.entries.push(u);
+            let statically_written = u.kind == ResourceType::Uav
+                && uav_writes.is_table_uav_written(u.slot, u.table_offset_dwords);
+            group.entries.push(TableEntry {
+                used: u,
+                statically_written,
+            });
         }
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
@@ -141,12 +180,20 @@ impl TableGroup {
             .fold(self.max_dword / 8, u32::max) + 1
     }
 
-    fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
+    fn entry(&self, descriptor: u32) -> Option<&TableEntry> {
         let i = self
             .by_descriptor
             .binary_search_by_key(&descriptor, |item| item.0)
             .ok()?;
         Some(&self.entries[self.by_descriptor[i].1])
+    }
+
+    #[inline]
+    fn is_descriptor_written(&self, descriptor: u32) -> bool {
+        self.dynamic_written
+            || descriptor
+                .checked_mul(8)
+                .is_some_and(|dw| self.exact_written_dwords.binary_search(&dw).is_ok())
     }
 
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
@@ -342,6 +389,41 @@ pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), Ato
 fn write_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
+}
+
+/// Whether buffer UAV write declarations are filtered and bounded using each
+/// shader's static [`crate::pipeline::uav_writes::UavWritePlan`] (`VICTORY_AB`
+/// override first, else `VICTORY_UAV_WRITE_MASK == "1"`, default `false` for
+/// clean A/B comparison).
+pub(crate) fn uav_write_mask() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_UAV_WRITE_MASK") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_WRITE_MASK").is_some_and(|v| v == "1"))
+}
+
+/// 1-Hz telemetry counters for `VICTORY_UAV_WRITE_MASK`.
+static ROOT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static ROOT_BOUNDED: AtomicU64 = AtomicU64::new(0);
+static ROOT_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+static TABLE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static TABLE_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn uav_write_mask_line(frames: f64) {
+    let f = frames.max(1.0);
+    let root_skipped = ROOT_SKIPPED.swap(0, Ordering::Relaxed) as f64 / f;
+    let root_bounded = ROOT_BOUNDED.swap(0, Ordering::Relaxed) as f64 / f;
+    let root_mb = ROOT_BYTES_SAVED.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let table_skipped = TABLE_SKIPPED.swap(0, Ordering::Relaxed) as f64 / f;
+    let table_mb = TABLE_BYTES_SAVED.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    if root_skipped + root_bounded + table_skipped > 0.0 {
+        tracing::info!(
+            "UAV write mask per frame (VICTORY_UAV_WRITE_MASK): {root_skipped:.0} root UAVs skipped, \
+             {root_bounded:.0} root UAVs bounded ({root_mb:.1} MB root saved), \
+             {table_skipped:.0} table buffer UAVs skipped ({table_mb:.1} MB table saved)"
+        );
+    }
 }
 
 /// A run of indirect records clamped in one pass ([`windows`]): the host
@@ -731,9 +813,9 @@ pub(crate) struct State {
     host_heaps_set: bool,
     /// Selected view-heap bank for the active recording: `(title_heap, bank_index)`.
     view_bank: Option<(usize, usize)>,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
+    /// Tables made afresh in this list: (table, slot count, contents, uav_write_mask) → first
     /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    fresh_tables: std::collections::HashMap<(u64, u32, u64, bool), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, heap identity, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -1040,6 +1122,7 @@ struct BindKey {
     epoch: u64,
     pso: usize,
     compute: bool,
+    uav_write_mask: bool,
     heaps: [usize; 2],
     view_bank: Option<(usize, usize)>,
     depth: usize,
@@ -2707,6 +2790,7 @@ impl State {
             epoch: list.epoch(),
             pso: p.pso.as_raw() as usize,
             compute,
+            uav_write_mask: uav_write_mask(),
             heaps: self.heaps,
             view_bank: self.view_bank,
             depth: self.depth,
@@ -3026,6 +3110,7 @@ impl State {
                     }
                 }
             }
+            let root_mask_on = uav_write_mask() && write_skip();
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
@@ -3049,7 +3134,17 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                let (slot_writes, write_max) =
+                    t.uav_writes.root_uav_plan(writes, root_mask_on, slot);
+                if !self.root_uav(
+                    list,
+                    address,
+                    param,
+                    compute,
+                    slot_writes,
+                    write_max,
+                    writes && !slot_writes,
+                ) {
                     return false;
                 }
             }
@@ -3070,7 +3165,9 @@ impl State {
     /// must be dropped.
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer
-    /// (`VICTORY_ROOT_UAV_MB` sets a limit for all three).
+    /// (`VICTORY_ROOT_UAV_MB` sets a limit for all three), except when
+    /// `write_max` narrows `shader_writes` via `VICTORY_UAV_WRITE_MASK`.
+    #[allow(clippy::too_many_arguments)]
     fn root_uav(
         &mut self,
         list: &HostList,
@@ -3078,6 +3175,8 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
+        write_max: Option<u32>,
+        skipped_by_mask: bool,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -3102,7 +3201,21 @@ impl State {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
-                s.shader_writes(list, a, len, pipeline);
+                let write_len = match write_max {
+                    Some(max_end) => {
+                        let bounded = len.min(u64::from(max_end));
+                        ROOT_BOUNDED.fetch_add(1, Ordering::Relaxed);
+                        ROOT_BYTES_SAVED.fetch_add(len.saturating_sub(bounded), Ordering::Relaxed);
+                        bounded
+                    }
+                    None => len,
+                };
+                if write_len > 0 {
+                    s.shader_writes(list, a, write_len, pipeline);
+                }
+            } else if skipped_by_mask {
+                ROOT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                ROOT_BYTES_SAVED.fetch_add(len, Ordering::Relaxed);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -5095,14 +5208,14 @@ impl State {
         }
     }
 
-    fn entry_begin(&mut self, list: &HostList, handle: u64, kind: ResourceType) -> EntryMemo {
+    fn entry_begin(&mut self, list: &HostList, handle: u64, kind: ResourceType, written: bool) -> EntryMemo {
         if table_memo() == 0 {
             return EntryMemo::Off;
         }
         // SAFETY: a descriptor slot in title memory, as `tables` reads it.
         let bytes = unsafe { (handle as *const [u64; 4]).read_unaligned() };
         let tested = TESTED_DEPTH.get();
-        let key = (handle, bytes, kind, STORES.get(), tested.0);
+        let key = (handle, bytes, kind, written, tested.0);
         let epoch = list.write_epoch();
         memo_count(0);
         let (hit, depth_hit) = match self.entry_memo.get(&key) {
@@ -5241,7 +5354,7 @@ impl State {
         };
     }
 
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &TableEntry, compute: bool, mask_on: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -5350,24 +5463,30 @@ impl State {
                 return;
             }
         }
-        let memo = self.entry_begin(list, handle, u.kind);
+        let baseline_writes = STORES.get();
+        let written = if mask_on { u.statically_written } else { baseline_writes };
+        let memo = self.entry_begin(list, handle, u.kind, written);
         if matches!(memo, EntryMemo::Skip) {
             return;
         }
-        let view = self.table_entry_whole(list, u, handle, host, index);
+        let skipped_by_mask = baseline_writes && !written && write_skip();
+        let view = self.table_entry_whole(list, u, handle, host, index, written, skipped_by_mask);
         self.entry_end(list, memo, view.as_ref());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn table_entry_whole(
         &self,
         list: &HostList,
-        u: &UsedResource,
+        u: &TableEntry,
         handle: u64,
         host: &'static crate::descriptor::host::HostHeap,
         index: u32,
+        written: bool,
+        skipped_by_mask: bool,
     ) -> Option<View> {
         let view = host.mirror(index, handle, true)?;
-        readable(list, u.kind, &view);
+        readable_with(list, u.kind, &view, written, skipped_by_mask);
         // Up to date by this draw: not the texture pass's to make.
         if crate::descriptor::host::is_texture_view(&view) {
             host.texture_slot_tabled(index, true);
@@ -5437,6 +5556,7 @@ impl State {
         compute: bool,
         extents: &[(u8, u32)],
     ) -> Few<(u8, u32), 16> {
+        let mask_on = uav_write_mask();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -5448,7 +5568,7 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                self.table_entry(list, &group.entries[e], compute, mask_on);
             }
         }
         let mut made = Few::default();
@@ -5486,7 +5606,8 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The table and what its entries hold (record words), keyed by `mask_on`
+            // so `VICTORY_AB` phase toggles never reuse stale write state.
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -5494,10 +5615,10 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                (table, n, h.0)
+                fresh_table_key(table, n, h.0, mask_on)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
-            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), mask_on, TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // (Fox T, `VICTORY_TABLE_NAMED_ONLY`) Slots this program reads
@@ -5529,7 +5650,7 @@ impl State {
                 }
                 let title_first = heap.index(table).filter(|first| first + own_count <= host.count());
                 if !fill.is_empty() {
-                    let (add_r, add_ro, add_d) = self.build_slots(list, heap, host, table, first, slot, group, &selected, title_first, own_count, &fill);
+                    let (add_r, add_ro, add_d) = self.build_slots(list, heap, host, table, first, slot, group, &selected, title_first, own_count, &fill, mask_on);
                     if let Some(known) = self.fresh_tables.get_mut(&key)
                         && known.tested_depth == TESTED_DEPTH.get().0
                     {
@@ -5626,7 +5747,7 @@ impl State {
                         }
                     }
                 }
-                let mut read_view = |this: &mut Self, handle: u64, k_slot: Option<usize>, kind: ResourceType, words: Option<[u32; 3]>, view: &View| {
+                let mut read_view = |this: &mut Self, handle: u64, k_slot: Option<usize>, kind: ResourceType, statically_written: bool, words: Option<[u32; 3]>, view: &View| {
                     let slot_before = TESTED_DEPTH.get();
                     let aliased = aliased_view(view);
                     let is_placed = matches!(view, View::Placed(..));
@@ -5661,8 +5782,10 @@ impl State {
                         }
                         return;
                     }
+                    let baseline_writes = STORES.get();
+                    let written = if mask_on { statically_written } else { baseline_writes };
                     let memo = if table_memo_slots() {
-                        this.entry_begin(list, handle, kind)
+                        this.entry_begin(list, handle, kind, written)
                     } else {
                         EntryMemo::Off
                     };
@@ -5681,7 +5804,8 @@ impl State {
                     let _ = crate::residency::take_staging_deferred();
                     let pre_depth = TESTED_DEPTH.get();
                     TESTED_DEPTH.set((pre_depth.0, false));
-                    let pure_ro = readable(list, kind, view);
+                    let skipped_by_mask = baseline_writes && !written && write_skip();
+                    let pure_ro = readable_with(list, kind, view, written, skipped_by_mask);
                     let d_hit = TESTED_DEPTH.get().1;
                     TESTED_DEPTH.set((pre_depth.0, pre_depth.1 || d_hit));
                     if let Some(title) = title_first
@@ -5727,7 +5851,7 @@ impl State {
                             None => crate::descriptor::view(handle),
                         };
                         if let Some(view) = view {
-                            read_view(self, handle, Some(k), ResourceType::Srv, words, &view);
+                            read_view(self, handle, Some(k), ResourceType::Srv, false, words, &view);
                         }
                     }
                 }
@@ -5740,7 +5864,7 @@ impl State {
                         None => crate::descriptor::view(handle),
                     };
                     if let Some(view) = view {
-                        read_view(self, handle, None, u.kind, words, &view);
+                        read_view(self, handle, None, u.kind, u.statically_written, words, &view);
                     }
                 }
                 for k in selected {
@@ -5751,7 +5875,8 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        read_view(self, handle, None, kind, crate::descriptor::record_at(handle), &view);
+                        let sw = kind == ResourceType::Uav && group.is_descriptor_written(k);
+                        read_view(self, handle, None, kind, sw, crate::descriptor::record_at(handle), &view);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -5842,7 +5967,7 @@ impl State {
             let pre_w = list.write_epoch();
             let pre_ro = list.ro_tex_epoch();
             let (init_ready_srv, init_ro_ready_srv, init_depth_srv) =
-                self.build_slots(list, heap, host, table, first, slot, group, &selected, title_first, own_count, ks);
+                self.build_slots(list, heap, host, table, first, slot, group, &selected, title_first, own_count, ks, mask_on);
             let can_seed = ready_once() && selected.is_empty() && !group.has_uav;
             let post_w = list.write_epoch();
             let post_ro = list.ro_tex_epoch();
@@ -5902,6 +6027,7 @@ impl State {
         title_first: Option<u32>,
         own_count: u32,
         ks: &[u32],
+        mask_on: bool,
     ) -> ([u64; 4], [u64; 4], [u64; 4]) {
         let list_views = crate::descriptor::host::list_views();
         if self.recording == 0 {
@@ -5946,8 +6072,8 @@ impl State {
                         if hold { Some(&mut batch) } else { None },
                     )
                 {
-                    let kind = group
-                        .entry(k)
+                    let entry = group.entry(k);
+                    let kind = entry
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
                     let was = (listed.ready, listed.ro_ready, listed.tabled);
@@ -6009,12 +6135,23 @@ impl State {
                         } else {
                             // (Fox T, `VICTORY_TABLE_MEMO_SLOTS`) The same entry made
                             // readable earlier in the list, nothing changed since.
+                            let statically_written = match entry {
+                                Some(u) => u.statically_written,
+                                None => kind == ResourceType::Uav && group.is_descriptor_written(k),
+                            };
+                            let baseline_writes = STORES.get();
+                            let written = if mask_on { statically_written } else { baseline_writes };
                             let handle = table + u64::from(k) * 32;
-                            let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
+                            let memo = if table_memo_slots() {
+                                self.entry_begin(list, handle, kind, written)
+                            } else {
+                                EntryMemo::Off
+                            };
                             if !matches!(memo, EntryMemo::Skip) {
                                 let _ = crate::residency::take_staging_deferred();
                                 TESTED_DEPTH.set((tested.0, false));
-                                let pure_ro = readable(list, kind, view);
+                                let skipped_by_mask = baseline_writes && !written && write_skip();
+                                let pure_ro = readable_with(list, kind, view, written, skipped_by_mask);
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                 if kind == ResourceType::Srv
@@ -6097,12 +6234,23 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
+                            let statically_written = match used {
+                                Some(u) => u.statically_written,
+                                None => kind == ResourceType::Uav && group.is_descriptor_written(k),
+                            };
+                            let baseline_writes = STORES.get();
+                            let written = if mask_on { statically_written } else { baseline_writes };
+                            let memo = if table_memo_slots() {
+                                self.entry_begin(list, handle, kind, written)
+                            } else {
+                                EntryMemo::Off
+                            };
                             if !matches!(memo, EntryMemo::Skip) {
                                 let _ = crate::residency::take_staging_deferred();
                                 let tested = TESTED_DEPTH.get();
                                 TESTED_DEPTH.set((tested.0, false));
-                                let pure_ro = readable(list, kind, &view);
+                                let skipped_by_mask = baseline_writes && !written && write_skip();
+                                let pure_ro = readable_with(list, kind, &view, written, skipped_by_mask);
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                 if kind == ResourceType::Srv
@@ -7125,6 +7273,11 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+#[inline]
+fn fresh_table_key(table: u64, n: u32, hash: u64, mask_on: bool) -> (u64, u32, u64, bool) {
+    (table, n, hash, mask_on)
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -7137,7 +7290,7 @@ struct FreshTable {
     ready_srv: [u64; 4],
     ro_ready_srv: [u64; 4],
     depth_srv: [u64; 4],
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready: Vec<((usize, usize, bool, bool, usize), bool)>,
     /// (Fox T, `VICTORY_TABLE_NAMED_ONLY`) Its slots made, one bit each
     /// (`None`: all `n`).
     built: Option<Vec<u64>>,
@@ -7231,6 +7384,16 @@ fn texspk_cap_ms(
 /// read-only non-aliased `flags & 0x7 == 0` texture SRV (no buffer copy, no
 /// RT/DS/UAV writes), whose readiness stays valid across `ro_tex_epoch`.
 fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
+    readable_with(list, kind, view, STORES.get(), false)
+}
+
+fn readable_with(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    written: bool,
+    skipped_by_mask: bool,
+) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -7241,11 +7404,15 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
         has_buffer = true;
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
-            // A shader that cannot store to buffers leaves the range as
-            // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
+            // A shader (or UAV slot under `VICTORY_UAV_WRITE_MASK`) that cannot
+            // store to this buffer leaves the range as the title has it.
+            if written || !write_skip() {
                 shadow.shader_writes(list, address, len, 0);
             } else {
+                if skipped_by_mask {
+                    TABLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    TABLE_BYTES_SAVED.fetch_add(len, Ordering::Relaxed);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
@@ -7806,5 +7973,49 @@ void main() { output.Store(0, a); output.Store(4, b); }
         assert!(!super::direct_draw_indirect_args_ok(INDEXED, 20, 48, 64));
         assert!(!super::direct_draw_indirect_args_ok(DRAW, 16, u64::MAX - 3, u64::MAX));
         assert!(!super::direct_draw_indirect_args_ok(DISPATCH, 16, 0, 64));
+    }
+
+    #[test]
+    fn table_plan_tracks_uav_write_attribution_and_fresh_keys_split_by_mask() {
+        use crate::pipeline::uav_writes::{KnownUavWrites, UavWritePlan};
+        let entry_decl = |kind, slot, offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: offset_dwords,
+            lower_bound: offset_dwords / 8,
+            stride: 8,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let mut known = KnownUavWrites::default();
+        known.table_exact.insert((1, 16));
+        known.table_dynamic_slots = 1u64 << 2;
+        let uav_plan = UavWritePlan::Known(known);
+
+        let used = [
+            entry_decl(ResourceType::Uav, 1, 8),
+            entry_decl(ResourceType::Uav, 1, 16),
+            entry_decl(ResourceType::Uav, 2, 0),
+            entry_decl(ResourceType::Srv, 2, 8),
+        ];
+        let plan = TablePlan::with_uav_writes(&used, &[], None, &uav_plan);
+        assert!(!plan.groups[0].entry(1).unwrap().statically_written);
+        assert!(plan.groups[0].entry(2).unwrap().statically_written);
+        assert!(!plan.groups[0].is_descriptor_written(1));
+        assert!(plan.groups[0].is_descriptor_written(2));
+        assert!(plan.groups[1].entry(0).unwrap().statically_written);
+        assert!(!plan.groups[1].entry(1).unwrap().statically_written);
+        assert!(plan.groups[1].is_descriptor_written(5));
+
+        let fallback = TablePlan::with_uav_writes(&used, &[], None, &UavWritePlan::All);
+        assert!(fallback.groups[0].entry(1).unwrap().statically_written);
+        assert!(fallback.groups[0].entry(2).unwrap().statically_written);
+
+        // `fresh_tables` cache keys must never collide across `VICTORY_AB` phase toggles.
+        assert_ne!(
+            super::fresh_table_key(0x1000, 16, 0xdead_beef, false),
+            super::fresh_table_key(0x1000, 16, 0xdead_beef, true),
+        );
     }
 }
