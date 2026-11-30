@@ -4,12 +4,13 @@
 //! the next action command (`super::narrow`), and routes barriers on
 //! `VICTORY_CAST_E5` textures to `D3D12_TEXTURE_BARRIER`.
 
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::narrow;
+use super::{hazard, narrow};
 
 fn waits_for_all(b: &D3D12_RESOURCE_BARRIER) -> bool {
     // SAFETY: union variant matches `D3D12_RESOURCE_BARRIER_TYPE_UAV`.
@@ -22,6 +23,8 @@ pub(crate) struct Rec {
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     narrow: AtomicU8,
+    hazard: Mutex<hazard::HazardState>,
+    hazard_armed: AtomicBool,
 }
 
 impl Rec {
@@ -35,6 +38,15 @@ impl Rec {
             list6,
             list7,
             narrow: AtomicU8::new(narrow::State::START.0),
+            hazard: Mutex::new(hazard::HazardState::new()),
+            hazard_armed: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn disarm_hazard_if_off(&self) {
+        if self.hazard_armed.swap(false, Relaxed) {
+            self.hazard.lock().unwrap_or_else(|e| e.into_inner()).restart();
         }
     }
 
@@ -85,26 +97,72 @@ impl Rec {
     /// Resets narrowed barrier tracking at the start of a new list recording.
     pub(crate) fn restart(&self) {
         self.narrow.store(narrow::State::START.0, Relaxed);
+        self.hazard_armed.store(false, Relaxed);
+        self.hazard.lock().unwrap_or_else(|e| e.into_inner()).restart();
+    }
+
+    /// Carries narrowed barrier state across `list::cut()` after the parent
+    /// `HostList` has closed (and flushed any pending barrier), while keeping
+    /// `HazardState` conservative until the first barrier in the new part.
+    pub(crate) fn inherit_narrow(&self, state: narrow::State) {
+        self.narrow.store(state.0, Relaxed);
+        let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+        haz.restart();
+        haz.had_graphics_draw = state.drawn_since_wait();
+        haz.had_uav_draw = state.uav_drawn_since_wait();
+    }
+
+    #[inline]
+    pub(crate) fn set_upcoming(&self, summary: hazard::AccessSummary) {
+        self.hazard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_upcoming(summary);
     }
 
     pub(crate) fn narrowed(&self) -> narrow::State {
         narrow::State(self.narrow.load(Relaxed))
     }
 
-    /// Whether any graphics draw may be un-waited on this list (`narrow` `DRAWN` bit).
+    /// Whether any graphics draw may be un-waited on this list (`narrow` `DRAWN` / `DRAWN_READ`).
     #[inline]
     pub(crate) fn drawn_since_wait(&self) -> bool {
         !narrow::kept() || self.narrowed().drawn_since_wait()
     }
 
-    /// Holds a title wait until the list's next action command (`VICTORY_NARROW_WAITS`).
-    pub(crate) fn title_wait(&self) {
-        let (state, joined) = self.narrowed().wait();
-        self.narrow.store(state.0, Relaxed);
+    /// Holds a title wait of `kind` until the list's next action command.
+    pub(crate) fn title_wait_kind(&self, kind: narrow::WaitKind) {
+        let joined = if hazard::defer_dispatch_barriers_active() {
+            self.hazard_armed.store(true, Relaxed);
+            self.hazard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .title_wait(&self.narrow, kind)
+        } else {
+            self.disarm_hazard_if_off();
+            let (state, joined) = self.narrowed().wait();
+            self.narrow.store(state.0, Relaxed);
+            joined
+        };
         narrow::count(narrow::Count::Held);
         if joined {
             narrow::count(narrow::Count::Joined);
         }
+    }
+
+    /// Holds a title wait scoped to `sync_graphics_before` (`false` = compute-only).
+    #[allow(dead_code)]
+    pub(crate) fn title_wait_scoped(&self, sync_graphics_before: bool) {
+        self.title_wait_kind(if sync_graphics_before {
+            narrow::WaitKind::GraphicsAll
+        } else {
+            narrow::WaitKind::ComputeOnly
+        });
+    }
+
+    /// Holds a title wait until the list's next action command (`VICTORY_NARROW_WAITS`).
+    pub(crate) fn title_wait(&self) {
+        self.title_wait_kind(narrow::WaitKind::GraphicsAll);
     }
 
     /// Notes that a legacy full null-UAV barrier was just emitted on the list.
@@ -112,12 +170,22 @@ impl Rec {
         if !narrow::kept() {
             return;
         }
-        let state = self.narrowed();
-        let (next, absorbed) = state.full(fetch);
+        let absorbed = if hazard::defer_dispatch_barriers_active() {
+            self.hazard_armed.store(true, Relaxed);
+            self.hazard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .full_wait(&self.narrow, fetch)
+        } else {
+            self.disarm_hazard_if_off();
+            let state = self.narrowed();
+            let (next, absorbed) = state.full(fetch);
+            self.narrow.store(next.0, Relaxed);
+            absorbed
+        };
         if absorbed {
             narrow::count(narrow::Count::Absorbed);
         }
-        self.narrow.store(next.0, Relaxed);
     }
 
     /// Emits resource barriers directly without prematurely widening a held
@@ -137,21 +205,25 @@ impl Rec {
         unsafe { super::emit_barriers(&self.list, self.list7.as_ref(), barriers) };
     }
 
-    pub(crate) fn before(&self, what: narrow::Use) {
-        if !narrow::kept() {
-            return;
-        }
+    fn before_plain(&self, what: narrow::Use) {
         let state = self.narrowed();
         let (next, scope) = state.before(what);
         if next != state {
             self.narrow.store(next.0, Relaxed);
         }
         if let Some(scope) = scope {
-            narrow::count(match what {
-                narrow::Use::Dispatch { .. } => narrow::Count::AtDispatch,
-                narrow::Use::Draw { .. } => narrow::Count::AtDraw,
-                narrow::Use::Other => narrow::Count::AtOther,
-            });
+            match what {
+                narrow::Use::Dispatch { .. } => {
+                    narrow::count(narrow::Count::AtDispatch);
+                    hazard::count(if scope.drawn {
+                        hazard::Count::ShadersToCompute
+                    } else {
+                        hazard::Count::ComputeToCompute
+                    });
+                }
+                narrow::Use::Draw { .. } => narrow::count(narrow::Count::AtDraw),
+                narrow::Use::Other => narrow::count(narrow::Count::AtOther),
+            }
             if !state.pending() {
                 narrow::count(narrow::Count::OwedOnly);
             }
@@ -159,27 +231,63 @@ impl Rec {
         }
     }
 
-    pub(crate) fn before_dispatch(&self) {
-        if narrow::kept() {
-            self.before(narrow::Use::Dispatch {
-                wide: narrow::wide_after(),
-                fetch: false,
-            });
+    fn before_dispatch_with(&self, fetch: bool) {
+        if !narrow::kept() {
+            return;
         }
+        let wide = narrow::wide_after();
+        if !hazard::defer_dispatch_barriers_active() {
+            self.disarm_hazard_if_off();
+            self.before_plain(narrow::Use::Dispatch { wide, fetch });
+            return;
+        }
+        self.hazard_armed.store(true, Relaxed);
+        let step = self
+            .hazard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_dispatch(&self.narrow, wide, fetch);
+        if let hazard::DispatchStep::Emit { scope, owed_only } = step {
+            narrow::count(narrow::Count::AtDispatch);
+            if owed_only {
+                narrow::count(narrow::Count::OwedOnly);
+            }
+            self.record_wait(scope);
+        }
+    }
+
+    pub(crate) fn before_dispatch(&self) {
+        self.before_dispatch_with(false);
     }
 
     pub(crate) fn before_dispatch_indirect(&self) {
-        if narrow::kept() {
-            self.before(narrow::Use::Dispatch {
-                wide: narrow::wide_after(),
-                fetch: true,
-            });
-        }
+        self.before_dispatch_with(true);
     }
 
-    pub(crate) fn before_draw(&self, fetch: bool) {
-        if narrow::kept() {
-            self.before(narrow::Use::Draw { fetch });
+    pub(crate) fn before_draw(&self, fetch: bool, writes_uav: bool) {
+        if !narrow::kept() {
+            return;
+        }
+        if !hazard::defer_dispatch_barriers_active() {
+            self.disarm_hazard_if_off();
+            self.before_plain(narrow::Use::Draw {
+                fetch,
+                writes_uav: true,
+            });
+            return;
+        }
+        self.hazard_armed.store(true, Relaxed);
+        let step = self
+            .hazard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_draw(&self.narrow, fetch, writes_uav);
+        if let Some((scope, owed_only)) = step {
+            narrow::count(narrow::Count::AtDraw);
+            if owed_only {
+                narrow::count(narrow::Count::OwedOnly);
+            }
+            self.record_wait(scope);
         }
     }
 
@@ -213,8 +321,52 @@ impl Rec {
     }
 
     fn wait_due(&self) {
-        if narrow::State(self.narrow.load(Relaxed)).pending() {
-            self.before(narrow::Use::Other);
+        if !narrow::State(self.narrow.load(Relaxed)).pending() {
+            return;
+        }
+        if !hazard::defer_dispatch_barriers_active() {
+            self.disarm_hazard_if_off();
+            self.before_plain(narrow::Use::Other);
+            return;
+        }
+        self.hazard_armed.store(true, Relaxed);
+        let step = self
+            .hazard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_other(&self.narrow);
+        if let Some((scope, owed_only)) = step {
+            narrow::count(narrow::Count::AtOther);
+            if owed_only {
+                narrow::count(narrow::Count::OwedOnly);
+            }
+            self.record_wait(scope);
+        }
+    }
+
+    fn untracked_action(&self) {
+        if !narrow::kept() {
+            return;
+        }
+        if !hazard::defer_dispatch_barriers_active() {
+            self.disarm_hazard_if_off();
+            if narrow::State(self.narrow.load(Relaxed)).pending() {
+                self.before_plain(narrow::Use::Other);
+            }
+            return;
+        }
+        self.hazard_armed.store(true, Relaxed);
+        let step = self
+            .hazard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_other(&self.narrow);
+        if let Some((scope, owed_only)) = step {
+            narrow::count(narrow::Count::AtOther);
+            if owed_only {
+                narrow::count(narrow::Count::OwedOnly);
+            }
+            self.record_wait(scope);
         }
     }
 }
@@ -224,7 +376,7 @@ impl std::ops::Deref for Rec {
 
     #[inline]
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        self.wait_due();
+        self.untracked_action();
         &self.list
     }
 }

@@ -613,16 +613,61 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
+#[inline]
+fn wait_kind_bits(kind: crate::host::narrow::WaitKind) -> u32 {
+    match kind {
+        crate::host::narrow::WaitKind::GraphicsAll => 0,
+        crate::host::narrow::WaitKind::ComputeOnly => 1,
+        crate::host::narrow::WaitKind::GraphicsUav => 2,
+    }
+}
+
+#[inline]
+fn wait_kind_from_bits(bits: u32) -> crate::host::narrow::WaitKind {
+    match bits & 3 {
+        1 => crate::host::narrow::WaitKind::ComputeOnly,
+        2 => crate::host::narrow::WaitKind::GraphicsUav,
+        _ => crate::host::narrow::WaitKind::GraphicsAll,
+    }
+}
+
 pub(super) fn pack_barrier_groups(count: u32, skip: bool) -> u64 {
     u64::from(count) | (u64::from(skip) << 32)
 }
 
-pub(super) fn pack_barrier_groups_textures(count: u32, tex_len: u8) -> u64 {
-    u64::from(count) | ((2 + u64::from(tex_len)) << 32)
+pub(super) fn pack_barrier_groups_global(
+    count: u32,
+    kind: crate::host::narrow::WaitKind,
+) -> u64 {
+    let tag = wait_kind_bits(kind) << 12;
+    u64::from(count) | (u64::from(tag) << 32)
 }
 
+pub(super) fn pack_barrier_groups_textures_scoped(
+    count: u32,
+    tex_len: u8,
+    kind: crate::host::narrow::WaitKind,
+) -> u64 {
+    let tag = (2 + u32::from(tex_len)) | (wait_kind_bits(kind) << 12);
+    u64::from(count) | (u64::from(tag) << 32)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn pack_barrier_groups_targeted(count: u32, tex_len: u8, buf_len: u8) -> u64 {
     let tag = 0x1_0000u32 | u32::from(tex_len) | (u32::from(buf_len) << 8);
+    u64::from(count) | (u64::from(tag) << 32)
+}
+
+pub(super) fn pack_barrier_groups_targeted_scoped(
+    count: u32,
+    tex_len: u8,
+    buf_len: u8,
+    kind: crate::host::narrow::WaitKind,
+) -> u64 {
+    let tag = 0x1_0000u32
+        | u32::from(tex_len)
+        | (u32::from(buf_len) << 8)
+        | (wait_kind_bits(kind) << 24);
     u64::from(count) | (u64::from(tag) << 32)
 }
 
@@ -670,17 +715,18 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         front(this).put(BARRIER_GROUPS, &[pack_barrier_groups(count, false)]);
         return;
     }
-    match super::scan_barrier_groups_thin(count, groups) {
+    let (sync, kind) = super::scan_barrier_groups_thin(count, groups);
+    match sync {
         super::ThinBarrierSync::Skip => {
             front(this).put(BARRIER_GROUPS, &[pack_barrier_groups(count, true)]);
         }
         super::ThinBarrierSync::Global => {
-            front(this).put(BARRIER_GROUPS, &[pack_barrier_groups(count, false)]);
+            front(this).put(BARRIER_GROUPS, &[pack_barrier_groups_global(count, kind)]);
         }
         super::ThinBarrierSync::Textures { len, handles } => {
             let n = usize::from(len);
             let mut words = [0u64; 17];
-            words[0] = pack_barrier_groups_textures(count, len);
+            words[0] = pack_barrier_groups_textures_scoped(count, len, kind);
             words[1..1 + n].copy_from_slice(&handles[..n]);
             front(this).put(BARRIER_GROUPS, &words[..1 + n]);
         }
@@ -693,7 +739,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             let tn = usize::from(tex_len);
             let bn = usize::from(buf_len);
             let mut words = [0u64; 1 + 16 + 8 * 5];
-            words[0] = pack_barrier_groups_targeted(count, tex_len, buf_len);
+            words[0] = pack_barrier_groups_targeted_scoped(count, tex_len, buf_len, kind);
             words[1..1 + tn].copy_from_slice(&textures[..tn]);
             for (i, item) in buffers[..bn].iter().enumerate() {
                 let dst = 1 + tn + i * 5;
@@ -883,6 +929,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER_GROUPS => {
                 let (count, tag) = unpack_barrier_groups_tag(w.first().copied().unwrap_or(0));
                 if let Some((tex_len, buf_len)) = unpack_barrier_groups_targeted(tag) {
+                    let kind = wait_kind_from_bits(tag >> 24);
                     let needed = 1 + tex_len + buf_len * 5;
                     if tex_len <= 16 && buf_len <= 8 && w.len() >= needed {
                         let mut bufs = [super::ThinBufferBarrier::default(); 8];
@@ -895,18 +942,20 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                             count,
                             &w[1..1 + tex_len],
                             &bufs[..buf_len],
+                            kind,
                         );
                     } else {
-                        super::barrier_groups_known(list, count, true);
+                        super::barrier_groups_known(list, count, true, kind);
                     }
                 } else {
-                    match tag {
-                        1 => super::barrier_groups_known(list, count, false),
+                    let kind = wait_kind_from_bits(tag >> 12);
+                    match tag & 0x0fff {
+                        1 => super::barrier_groups_known(list, count, false, kind),
                         t if t >= 2 => {
                             let tex_len = (t as usize - 2).min(w.len().saturating_sub(1));
-                            super::barrier_groups_textures(list, count, &w[1..1 + tex_len]);
+                            super::barrier_groups_textures(list, count, &w[1..1 + tex_len], kind);
                         }
-                        _ => super::barrier_groups_known(list, count, true),
+                        _ => super::barrier_groups_known(list, count, true, kind),
                     }
                 }
             }
@@ -1099,5 +1148,51 @@ mod tests {
         assert_eq!(kept[1], 2);
         assert_eq!(record(slot.as_ptr() as u64)[1], 99);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn wait_kind_packs_and_unpacks_cleanly_across_global_textures_and_targeted_tags() {
+        use crate::host::narrow::WaitKind;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+        };
+
+        assert_eq!(
+            super::super::enhanced_barrier::barrier_wait_kind(
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32
+                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+            ),
+            WaitKind::ComputeOnly
+        );
+        assert_eq!(
+            super::super::enhanced_barrier::barrier_wait_kind(
+                D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+            ),
+            WaitKind::GraphicsUav
+        );
+        assert_eq!(
+            super::super::enhanced_barrier::barrier_wait_kind(
+                D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32,
+            ),
+            WaitKind::GraphicsAll
+        );
+
+        for kind in [WaitKind::GraphicsAll, WaitKind::ComputeOnly, WaitKind::GraphicsUav] {
+            let (c, g_tag) = unpack_barrier_groups_tag(pack_barrier_groups_global(3, kind));
+            assert_eq!((c, g_tag & 0x0fff, wait_kind_from_bits(g_tag >> 12)), (3, 0, kind));
+
+            let (c, t_tag) = unpack_barrier_groups_tag(pack_barrier_groups_textures_scoped(4, 5, kind));
+            assert_eq!((c, t_tag & 0x0fff, wait_kind_from_bits(t_tag >> 12)), (4, 7, kind));
+
+            let (c, m_tag) = unpack_barrier_groups_tag(pack_barrier_groups_targeted_scoped(9, 2, 3, kind));
+            assert_eq!(c, 9);
+            assert_eq!(unpack_barrier_groups_targeted(m_tag), Some((2, 3)));
+            assert_eq!(wait_kind_from_bits(m_tag >> 24), kind);
+        }
     }
 }

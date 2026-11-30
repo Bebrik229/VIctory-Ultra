@@ -209,7 +209,6 @@ impl TableGroup {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     fn is_descriptor_written(&self, descriptor: u32) -> bool {
         self.descriptor_write_plan(descriptor).0
@@ -2680,11 +2679,190 @@ impl State {
         same
     }
 
+    fn collect_compute_upcoming(
+        &self,
+        p: &HostPipeline,
+        indirect_bufs: &[usize],
+    ) -> crate::host::hazard::AccessSummary {
+        use crate::host::hazard::AccessSummary;
+        use victory_shader::emit::{
+            SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK,
+        };
+        if crate::pipeline::is_builder(self.pipeline as This) {
+            return AccessSummary::opaque();
+        }
+        let mut summary = AccessSummary::empty();
+        for &raw in indirect_bufs {
+            summary.reads.insert(raw);
+        }
+        let roots = self.roots_ref(true);
+        for stage in &p.stages {
+            let t = stage.translated();
+            if t.uses_resource_heap
+                || t.stores_by_address
+                || !t.host.root_indexed_views.is_empty()
+                || t.host
+                    .root_srvs
+                    .iter()
+                    .any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES)
+                || t.host.root_uavs.contains(&SLOT_WALK)
+                || (t.stores
+                    && matches!(t.uav_writes, crate::pipeline::uav_writes::UavWritePlan::All))
+                || (t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks))
+            {
+                return AccessSummary::opaque();
+            }
+            for (views, is_srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+                for &(slot, _) in views {
+                    if is_srv && (slot == SLOT_TABLE_STRIDES || slot == SLOT_REMAP) {
+                        continue;
+                    }
+                    if let Some(&Root::View(address)) = roots.get(usize::from(slot))
+                        && let Some(shadow) = crate::shadow::find(address, 1)
+                    {
+                        summary.reads.insert(shadow.buffer.as_raw() as usize);
+                        if summary.is_opaque() {
+                            return summary;
+                        }
+                    }
+                }
+            }
+            for &(slot, _) in &stage.root_uavs {
+                if slot == SLOT_FAULTS {
+                    continue;
+                }
+                if let Some(&Root::View(address)) = roots.get(usize::from(slot))
+                    && let Some(shadow) = crate::shadow::find(address, 1)
+                {
+                    let raw = shadow.buffer.as_raw() as usize;
+                    summary.reads.insert(raw);
+                    let (slot_writes, _) = t.uav_writes.root_uav_plan(t.stores, true, slot);
+                    if slot_writes {
+                        summary.writes.insert(raw);
+                    }
+                    if summary.is_opaque() {
+                        return summary;
+                    }
+                }
+            }
+            for group in &t.tables.groups {
+                let Some(&Root::Table(table)) = roots.get(usize::from(group.slot)) else {
+                    continue;
+                };
+                if table == 0 {
+                    continue;
+                };
+                let Some(named) = &group.named else {
+                    return AccessSummary::opaque();
+                };
+                if group.entries.iter().any(|e| !e.table_offset_dwords.is_multiple_of(8)) {
+                    return AccessSummary::opaque();
+                }
+                for &k in named {
+                    let Some(handle) = table.checked_add(u64::from(k) * 32) else {
+                        continue;
+                    };
+                    if self.heap_of(handle).is_none() {
+                        continue;
+                    }
+                    let view = match crate::descriptor::record_at(handle) {
+                        Some(w) => crate::descriptor::view_words(w),
+                        None => crate::descriptor::view(handle),
+                    };
+                    let Some(view) = view else {
+                        continue;
+                    };
+                    let entry = group.entry(k);
+                    let is_uav = entry.is_some_and(|e| e.kind == ResourceType::Uav)
+                        || matches!(&view, View::Unordered(..) | View::Placed(true, ..));
+                    let placed = crate::descriptor::host::placed_texture(&view);
+                    let v = placed.as_ref().unwrap_or(&view);
+                    if let View::Constant(address, size) = v {
+                        if let Some(shadow) = crate::shadow::find(*address, u64::from(*size).max(1))
+                        {
+                            summary.reads.insert(shadow.buffer.as_raw() as usize);
+                        }
+                    } else if let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(v) {
+                        let raw = shadow.buffer.as_raw() as usize;
+                        summary.reads.insert(raw);
+                        if is_uav && t.stores {
+                            let written = match entry {
+                                Some(e) => e.statically_written,
+                                None => group.is_descriptor_written(k),
+                            };
+                            if written {
+                                summary.writes.insert(raw);
+                            }
+                        }
+                    } else if let View::Unordered(resource, _, _) = v {
+                        let r = *resource as This;
+                        if let Some(twin_tex) = crate::resource::twin_resource(r) {
+                            let raw = twin_tex.as_raw() as usize;
+                            summary.reads.insert(raw);
+                            if t.image_stores {
+                                summary.writes.insert(raw);
+                            }
+                            if let Some(plane_tex) = crate::resource::twin_plane_resource(r) {
+                                let p_raw = plane_tex.as_raw() as usize;
+                                summary.reads.insert(p_raw);
+                                if t.image_stores {
+                                    summary.writes.insert(p_raw);
+                                }
+                            }
+                        } else if let Some(tex) = crate::resource::host_resource(r) {
+                            let raw = tex.as_raw() as usize;
+                            summary.reads.insert(raw);
+                            if t.image_stores {
+                                summary.writes.insert(raw);
+                            }
+                        }
+                    } else if is_uav && matches!(v, View::Placed(..)) {
+                        return AccessSummary::opaque();
+                    }
+                    if summary.is_opaque() {
+                        return summary;
+                    }
+                }
+            }
+        }
+        summary
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_with_indirect(list, p, compute, &[], false)
+    }
+
+    fn bind_compute(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indirect_bufs: &[usize],
+        fetch: bool,
+    ) -> bool {
+        self.bind_with_indirect(list, p, true, indirect_bufs, fetch)
+    }
+
+    fn bind_with_indirect(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        indirect_bufs: &[usize],
+        fetch: bool,
+    ) -> bool {
         if compute {
-            list.list.before_dispatch();
+            if crate::host::hazard::defer_dispatch_barriers_active() && crate::host::narrow::kept()
+            {
+                let summary = self.collect_compute_upcoming(p, indirect_bufs);
+                list.list.set_upcoming(summary);
+            }
+            if fetch {
+                list.list.before_dispatch_indirect();
+            } else {
+                list.list.before_dispatch();
+            }
         } else {
-            list.list.before_draw(false);
+            list.list.before_draw(false, pipeline_writes_uav(p));
         }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2835,7 +3013,7 @@ impl State {
     }
 
     fn bind_rest(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let l = &list.list;
+        let l = list.list.raw();
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -4692,7 +4870,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         let timed = title_span(list, p);
-        unsafe { list.list.Dispatch(x, y, z) };
+        unsafe { list.list.raw().Dispatch(x, y, z) };
         crate::host::passtime::end(list.list.raw(), timed, 1);
         self.buffers_written();
         list.mark_uav_dirty();
@@ -6456,6 +6634,7 @@ impl State {
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
+                    .raw()
                     .DrawInstanced(count, instances, from, first_instance)
             };
             if frontend.is_some() {
@@ -6651,6 +6830,7 @@ impl State {
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
+                    .raw()
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             crate::host::passtime::end(list.list.raw(), timed, 1);
@@ -6664,6 +6844,14 @@ impl State {
             dropped(self.pipeline);
         }
     }
+}
+
+#[inline]
+fn pipeline_writes_uav(p: &HostPipeline) -> bool {
+    p.stages.iter().any(|stage| {
+        let t = stage.translated();
+        t.stores || t.image_stores
+    })
 }
 
 impl State {
@@ -6834,14 +7022,15 @@ impl State {
         if kind == MESH && max == 1 && count.is_none() && mesh_direct() {
             let offset = args.offset(arguments);
             if offset.is_multiple_of(4) {
-                list.list.before_draw(true);
+                let writes_uav = pipeline_writes_uav(p);
+                list.list.before_draw(true, writes_uav);
                 args.refresh(list, arguments, len);
                 self.march(list, p);
                 if !self.prepare_for(list, false, true) {
                     why("prepare failed");
                     return false;
                 }
-                list.list.before_draw(true);
+                list.list.before_draw(true, writes_uav);
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
                     self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), false)
@@ -6853,7 +7042,7 @@ impl State {
                 // SAFETY: open list with graphics root signature, mesh PSO, and
                 // narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
                 unsafe {
-                    list.list.ExecuteIndirect(
+                    list.list.raw().ExecuteIndirect(
                         &signature,
                         1,
                         &args.buffer,
@@ -6882,13 +7071,12 @@ impl State {
             let offset = args.offset(arguments);
             if offset.is_multiple_of(4) {
                 args.refresh(list, arguments, len);
-                list.list.before_dispatch_indirect();
                 self.march(list, p);
-                if !self.bind(list, p, true) {
+                let arg_raw = args.buffer.as_raw() as usize;
+                if !self.bind_compute(list, p, &[arg_raw], true) {
                     why("prepare failed");
                     return false;
                 }
-                list.list.before_dispatch_indirect();
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
                     self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), true)
@@ -6899,7 +7087,7 @@ impl State {
                 // SAFETY: open list with compute root signature, compute PSO, and
                 // narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
                 unsafe {
-                    list.list.ExecuteIndirect(
+                    list.list.raw().ExecuteIndirect(
                         &signature,
                         1,
                         &args.buffer,
@@ -6923,14 +7111,15 @@ impl State {
         {
             let offset = args.offset(arguments);
             if direct_draw_indirect_args_ok(kind, stride, offset, args.len()) {
+                let writes_uav = pipeline_writes_uav(p);
                 args.refresh(list, arguments, len);
-                list.list.before_draw(true);
+                list.list.before_draw(true, writes_uav);
                 self.march(list, p);
                 if !self.prepare(list, kind == INDEXED) {
                     why("prepare failed");
                     return false;
                 }
-                list.list.before_draw(true);
+                list.list.before_draw(true, writes_uav);
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
                     self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), false)
@@ -6941,7 +7130,7 @@ impl State {
                 // SAFETY: open list with graphics root signature, PSO, vertex/index
                 // buffers, and narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
                 unsafe {
-                    list.list.ExecuteIndirect(
+                    list.list.raw().ExecuteIndirect(
                         &signature,
                         1,
                         &args.buffer,
@@ -7068,17 +7257,20 @@ impl State {
                 (bounded, 0)
             }
         };
-        if kind == DISPATCH {
-            list.list.before_dispatch();
-        } else {
-            list.list.before_draw(false);
+        if kind != DISPATCH {
+            list.list.before_draw(false, pipeline_writes_uav(p));
         }
         // (After the clamp of the arguments, which has its own pipeline.)
         self.march(list, p);
+        let indirect_raws = [
+            args.buffer.as_raw() as usize,
+            bounded.as_raw() as usize,
+            counter.as_ref().map_or(0, |(s, _)| s.buffer.as_raw() as usize),
+        ];
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind_compute(list, p, &indirect_raws, false),
             _ => false,
         };
         if !ran {
@@ -7102,7 +7294,7 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            list.list.ExecuteIndirect(
+            list.list.raw().ExecuteIndirect(
                 &signature,
                 max,
                 &bounded,
