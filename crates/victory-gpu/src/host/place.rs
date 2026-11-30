@@ -686,24 +686,30 @@ impl HostList {
     /// Reusable device-local buffer for same-buffer [`HostList::place_copy`],
     /// grown on demand so steady-state frames make zero `uav_buffer` allocations.
     fn between_reused(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let want = len.max(1).next_multiple_of(1 << 16);
+        let want = super::uav_pool::uav_bucket_size(len.max(1));
         let mut guard = self.place_between.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((buf, cap)) = &*guard
             && *cap >= want
         {
             return Some(buf.clone());
         }
-        let buffer = host.uav_buffer(want)?;
+        let buffer = super::uav_pool::take_uav(host, want)?;
         name(&buffer, || "reusable bytes between copies".into());
-        *guard = Some((buffer.clone(), want));
+        let old = guard.replace((buffer.clone(), want));
+        drop(guard);
+        if let Some(old) = old {
+            self.deferred().retired_uavs.push(old);
+        }
         Some(buffer)
     }
 
-    /// A buffer on the card for this recording alone.
+    /// A buffer on the card for this recording alone (returned to `uav_pool`
+    /// after `between_common` transitions it back to `COMMON` at list close).
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let size = super::uav_pool::uav_bucket_size(len);
+        let buffer = super::uav_pool::take_uav(host, size)?;
         name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        self.deferred().between_uavs.push((buffer.clone(), size));
         Some(buffer)
     }
 }

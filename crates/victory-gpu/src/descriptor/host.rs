@@ -64,13 +64,28 @@ impl Slots {
         }
     }
 
-    /// Those that `which` says, in order.
-    fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+    /// Those selected by the word mask and predicate, in slot order.
+    fn selected(&self, mask: u64, which: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire), &mut out, &which);
+            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out, &which);
         }
         out
+    }
+
+    /// Exact bit-identical partition `slot % parts == part`, skipping non-matching
+    /// positions at the 64-bit word level when `parts` is a power of two `<= 64`.
+    fn partition(&self, part: u32, parts: u32) -> Vec<u32> {
+        if parts.is_power_of_two() && parts <= 64 && part < parts {
+            let mask = (part..64).step_by(parts as usize).fold(0u64, |bits, i| bits | (1u64 << i));
+            return self.selected(mask, |_| true);
+        }
+        self.selected(u64::MAX, |slot| slot % parts == part)
+    }
+
+    /// Those that `which` says, in order.
+    fn all(&self, which: impl Fn(u32) -> bool) -> Vec<u32> {
+        self.selected(u64::MAX, which)
     }
 
     /// All of them, and none is left.
@@ -3679,7 +3694,7 @@ impl HostHeap {
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
-        self.buffers.all(|slot| slot % parts == part)
+        self.buffers.partition(part, parts)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -3838,7 +3853,7 @@ impl HostHeap {
             && b == 0
             && r.shared_dyn.get(local as usize).is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
         {
-            let end = (local + n).min(per_bank) as usize;
+            let end = local.saturating_add(n).min(per_bank) as usize;
             for s in &r.shared_dyn[local as usize..end] {
                 s.store(false, std::sync::atomic::Ordering::Release);
             }
@@ -7516,7 +7531,7 @@ mod tests {
         };
         for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
             let v = view(start + off, raw);
-            assert_eq!(width(&v), len.next_multiple_of(256));
+            assert_eq!(width(&v), len.next_multiple_of(256).max(65536).next_power_of_two());
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
             assert_eq!((copy.span(), address, bytes), ((start + off, len), start + off, len));
         }
@@ -8742,6 +8757,24 @@ mod bake_flip_tests {
                     let got_cleared = clear_and_count_bits(&mut words[bank], start, end);
                     assert_eq!(got_cleared, want_cleared, "clear cap={cap} step={step} {start}..{end}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn slots_partition_matches_modulo_filter_across_powers_and_fallbacks() {
+        use super::Slots;
+        let slots = Slots::new(1024);
+        let mut s = 0x5eed_cafe_1234_5678u64;
+        for _ in 0..300 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            slots.put(((s >> 33) % 1024) as u32);
+        }
+        for parts in [1u32, 2, 3, 4, 5, 8, 16, 32, 64, 128] {
+            for part in 0..parts {
+                let fast = slots.partition(part, parts);
+                let slow = slots.all(|slot| slot % parts == part);
+                assert_eq!(fast, slow, "mismatch for part={part} parts={parts}");
             }
         }
     }

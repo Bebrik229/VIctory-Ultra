@@ -109,9 +109,155 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
-static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// Whether SSE4a `extrq` / `insertq` with immediate length and index are replaced the first
+/// time they fault by a jump to the same operation in SSE2 ([`sse4a_stub`]). On by default;
+/// `VICTORY_PATCH_SSE4A=0` emulates each time.
+fn patches_sse4a() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_SSE4A").is_none_or(|v| v != "0"))
+}
+
+/// `op xmm(reg), xmm(rm)` with `prefix`.
+fn xmm_rr(prefix: u8, op: &[u8], reg: u8, rm: u8) -> Vec<u8> {
+    let rex = 0x40 | (reg >> 3 & 1) << 2 | (rm >> 3 & 1);
+    let mut code = vec![prefix];
+    if rex != 0x40 {
+        code.push(rex);
+    }
+    code.push(0x0f);
+    code.extend(op);
+    code.push(0xc0 | (reg & 7) << 3 | (rm & 7));
+    code
+}
+
+/// `op xmm(reg), [rsp]` with `prefix`.
+fn xmm_rsp(prefix: u8, op: u8, reg: u8) -> Vec<u8> {
+    let mut code = vec![prefix];
+    if reg >= 8 {
+        code.push(0x44);
+    }
+    code.extend([0x0f, op, 0x04 | (reg & 7) << 3, 0x24]);
+    code
+}
+
+/// SSE4a `extrq` / `insertq` with immediate length and index as SSE2 code at `stub`, then a
+/// jump back past the `len` bytes of the instruction at `at`: the low quadword as
+/// [`decode::extrq`] / [`decode::insertq`] give it, the high one zeroed, as the emulation does.
+/// Registers other than the destination and the flags come out unchanged (`insertq` borrows a
+/// third XMM register, kept on the stack meanwhile).
+fn sse4a_stub(at: usize, len: usize, what: ConsoleOnly, stub: usize) -> Option<Vec<u8>> {
+    let ones = |l: u8| match l & 63 {
+        0 => u64::MAX,
+        l => (1u64 << l) - 1,
+    };
+    let mut fix = Vec::new();
+    let mut code = Vec::new();
+    let pand_const = |code: &mut Vec<u8>, fix: &mut Vec<(usize, usize)>, reg: u8, k: usize| {
+        code.push(0x66);
+        if reg >= 8 {
+            code.push(0x44);
+        }
+        code.extend([0x0f, 0xdb, 0x05 | (reg & 7) << 3, 0, 0, 0, 0]);
+        fix.push((code.len(), k));
+    };
+    let consts: Vec<u64> = match what {
+        ConsoleOnly::Extrq { dst, src: None, len: l, idx } => {
+            let mut shift = xmm_rr(0x66, &[0x73], 2, dst); // psrlq dst, idx
+            shift.push(idx & 63);
+            code.extend(shift);
+            pand_const(&mut code, &mut fix, dst, 0);
+            vec![ones(l)]
+        }
+        ConsoleOnly::Insertq { dst, src, reg: false, len: l, idx } => {
+            let idx = idx & 63;
+            let field = ones(l) << idx;
+            let t = (0..16).find(|&r| r != dst && r != src)?;
+            code.extend([0x48, 0x8d, 0x64, 0x24, 0xf0]); // lea rsp, [rsp - 16]
+            code.extend(xmm_rsp(0xf3, 0x7f, t)); // movdqu [rsp], t
+            code.extend(xmm_rr(0x66, &[0x6f], t, src)); // movdqa t, src
+            pand_const(&mut code, &mut fix, t, 0);
+            let mut shift = xmm_rr(0x66, &[0x73], 6, t); // psllq t, idx
+            shift.push(idx);
+            code.extend(shift);
+            pand_const(&mut code, &mut fix, dst, 1);
+            code.extend(xmm_rr(0x66, &[0xeb], dst, t)); // por dst, t
+            code.extend(xmm_rsp(0xf3, 0x6f, t)); // movdqu t, [rsp]
+            code.extend([0x48, 0x8d, 0x64, 0x24, 0x10]); // lea rsp, [rsp + 16]
+            vec![ones(l), !field]
+        }
+        _ => return None,
+    };
+    code.extend(jump(stub + code.len(), at + len)?);
+    // 16-byte align constants for legacy SSE `pand xmm, m128`.
+    code.resize(code.len().next_multiple_of(16), 0xcc);
+    let base = code.len();
+    for c in &consts {
+        code.extend(c.to_le_bytes());
+        code.extend(0u64.to_le_bytes());
+    }
+    for (end, k) in fix {
+        let rel = i32::try_from(base + 16 * k - end).ok()?;
+        code[end - 4..end].copy_from_slice(&rel.to_le_bytes());
+    }
+    Some(code)
+}
+
+/// Replaces the first 5 bytes of the SSE4a instruction at `at` (length `5..=16`)
+/// with an atomic `jmp rel32` to its [`sse4a_stub`]. Because the stub jumps
+/// directly to `at + len`, bytes `at+5..at+len` are never executed and only
+/// the 5-byte jump needs to stay within one 16-byte aligned cmpxchg16b window.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped.
+unsafe fn patch_sse4a(at: usize, code: &[u8], what: ConsoleOnly) -> bool {
+    let len = code.len();
+    if !(5..=16).contains(&len) || (at & 15) + 5 > 16 {
+        return false;
+    }
+    if sse4a_stub(at, len, what, at).is_none() {
+        return false;
+    }
+    let Some(stub) = put_stub(at, |stub| sse4a_stub(at, len, what, stub)) else {
+        return false;
+    };
+    let Some(jump) = jump(at, stub) else {
+        return false;
+    };
+    let was: [u8; 5] = code[..5].try_into().unwrap();
+    // SAFETY: the title's code, where the instruction just faulted; the stub
+    // performs the same operation and returns to `at + len`.
+    unsafe { patch::<5>(at, was, jump) }
+}
+
+/// Room for stubs near the title's code: every region we reserved, with the
+/// bytes used in it. A region out of `jmp rel32` reach for a later `at` is
+/// kept for code already jumping to it, and a new region is reserved near `at`.
+static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 pub(crate) const STUBS_LEN: usize = 64 << 10;
+
+/// Writes the stub `body` builds for its address into a [`STUBS`] region within
+/// reach of a `jmp rel32` at `at` (reserving a new region when needed).
+fn put_stub(at: usize, body: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<usize> {
+    let reach = |place: usize| jump(at, place).is_some() && jump(at, place + STUBS_LEN).is_some();
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let room = match stubs.iter().position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN) {
+        Some(i) => i,
+        None => {
+            stubs.push((near(at)?, 0));
+            stubs.len() - 1
+        }
+    };
+    let (place, used) = &mut stubs[room];
+    let stub = *place + *used;
+    let body = body(stub)?;
+    if *used + body.len() > STUBS_LEN {
+        return None;
+    }
+    // SAFETY: inside the memory made for it, which nothing runs yet.
+    unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len()) };
+    *used += body.len().next_multiple_of(16);
+    Some(stub)
+}
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
 pub(crate) fn near(at: usize) -> Option<usize> {
@@ -122,6 +268,43 @@ pub(crate) fn near(at: usize) -> Option<usize> {
         let got = unsafe { VirtualAlloc(place as *const _, STUBS_LEN, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
         (got != 0).then_some(got)
     })
+}
+
+/// Zeroes the 64-byte line at `line` with ordinary stores when [`writable`]
+/// refused a committed non-image `PAGE_READONLY` page (the exact protection
+/// placed by `victory-gpu::watch` write-watch guards). The ordinary store
+/// triggers an AV that the write-watch VEH opens cleanly instead of leaving
+/// `CLZERO`'s `STATUS_ILLEGAL_INSTRUCTION` (`0xc000001d`) unhandled on Intel CPUs.
+///
+/// Refuses uncommitted (`MEM_RESERVE`), image (`MEM_IMAGE`), guard (`PAGE_GUARD`),
+/// and non-`PAGE_READONLY` pages so we never fault inside the VEH on memory the
+/// write-watch handler does not own.
+///
+/// # Safety
+/// The title owns the line, as it owns the line of the instruction being emulated.
+unsafe fn zero_through_fault(line: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY, VirtualQuery,
+    };
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let found = unsafe { VirtualQuery(line as *const _, &mut m, size_of_val(&m)) } != 0;
+    ASKED.fetch_add(1, Relaxed);
+    if !found
+        || m.State != MEM_COMMIT
+        || m.Type == MEM_IMAGE
+        || (m.Protect & PAGE_GUARD) != 0
+        || (m.Protect & 0xff) != PAGE_READONLY
+    {
+        return false;
+    }
+    let words = line as *mut u64;
+    for i in 0..8 {
+        // SAFETY: see contract; write-watch VEH resolves guarded pages.
+        unsafe { words.add(i).write_volatile(0) };
+    }
+    true
 }
 
 /// Replaces the `clzero` loop at `at`, whose 12 bytes are `code`: whether it did.
@@ -135,26 +318,19 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
-    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
-        *stubs = near(at).map(|place| (place, 0));
+    let cmp = [x, y, z];
+    // Verify the loop form before reserving any stub region.
+    if (at & 15) + 5 > 16 || clzero_stub(at, at, cmp).is_none() {
+        return false;
     }
-    let Some((place, used)) = stubs.as_mut() else {
+    let Some(stub) = put_stub(at, |stub| clzero_stub(at, stub, cmp)) else {
         return false;
     };
-    let stub = *place + *used;
-    let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
+    let Some(jump) = jump(at, stub) else {
         return false;
     };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
-        return false;
-    }
-    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
-    unsafe {
-        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
-        patch(at, [a, b, c, d, e], jump)
-    }
+    // SAFETY: the title's code, where the loop's first instruction just faulted.
+    unsafe { patch(at, [a, b, c, d, e], jump) }
 }
 
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
@@ -392,6 +568,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     if what != ConsoleOnly::Ud2 {
         sites::count(rip, what);
     }
+    let code_len = len;
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
@@ -425,11 +602,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             // with an address-size prefix (0x67) the line is at EAX, zero-extended
             let a32 = code[..len - 3].contains(&0x67);
             let line = (if a32 { ctx.Rax & 0xFFFF_FFFF } else { ctx.Rax } as usize) & !63;
-            if !writable(line, 64) {
-                return 0; // the real instruction faults there too
+            if writable(line, 64) {
+                // SAFETY: the 64-byte line is committed and writable.
+                unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
+            } else if !unsafe { zero_through_fault(line) } {
+                return 0; // non-watch memory: the real instruction faults there too
             }
-            // SAFETY: the 64-byte line is committed and writable.
-            unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
@@ -466,9 +644,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 unsafe { std::ptr::write_bytes(at as *mut u8, 0, to - at) };
                 at = to;
             }
-            let done = (at - first) / 64;
+            let mut done = (at - first) / 64;
             if done == 0 {
-                return 0;
+                // First line is not writable (e.g. write-watch PAGE_READONLY guard):
+                // zero that line through a fault so the watch VEH opens it, then
+                // let the loop continue from the next line.
+                if !unsafe { zero_through_fault(first) } {
+                    return 0;
+                }
+                done = 1;
             }
             ZEROED.fetch_add((done * 64) as u64, Relaxed);
             ctx.Rax = ctx.Rax.wrapping_add((done * 64) as u64);
@@ -498,6 +682,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         }
         // the low quadword changes; the high one is zeroed, as a Zen 5 does
         ConsoleOnly::Extrq { dst, src, len, idx } => {
+            if src.is_none()
+                && patches_sse4a()
+                // SAFETY: the title's code, where the instruction just faulted.
+                && unsafe { patch_sse4a(rip, &code[..code_len], what) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let (len, idx) = match src {
@@ -512,6 +704,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             d.High = 0;
         }
         ConsoleOnly::Insertq { dst, src, reg, len, idx } => {
+            if !reg
+                && patches_sse4a()
+                // SAFETY: the title's code, where the instruction just faulted.
+                && unsafe { patch_sse4a(rip, &code[..code_len], what) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: as above.
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let s = x[src as usize & 15];
@@ -649,5 +849,231 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    #[test]
+    fn clzero_on_a_guarded_line_goes_through_the_guard() {
+        use std::sync::atomic::AtomicUsize;
+        use windows_sys::Win32::Foundation::STATUS_ACCESS_VIOLATION;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        static GUARDED: AtomicUsize = AtomicUsize::new(0);
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn guard(info: *mut EXCEPTION_POINTERS) -> i32 {
+            let record = unsafe { &*(*info).ExceptionRecord };
+            let page = GUARDED.load(Relaxed);
+            let at = record.ExceptionInformation[1];
+            if record.ExceptionCode == STATUS_ACCESS_VIOLATION && page != 0 && (page..page + 4096).contains(&at) {
+                let mut old = 0;
+                unsafe { VirtualProtect(page as *const _, 4096, PAGE_READWRITE, &mut old) };
+                OPENED.fetch_add(1, Relaxed);
+                return CONTINUE_EXECUTION;
+            }
+            0
+        }
+        unsafe {
+            let code = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(code != 0 && page != 0);
+            let guard_on = |page: usize| {
+                std::ptr::write_bytes(page as *mut u8, 0xaa, 4096);
+                let mut old = 0;
+                assert_ne!(VirtualProtect(page as *const _, 4096, PAGE_READONLY, &mut old), 0);
+                GUARDED.store(page, Relaxed);
+            };
+            let handler = AddVectoredExceptionHandler(1, Some(guard));
+            assert!(!handler.is_null());
+            let bytes = |at: usize, n: usize| std::slice::from_raw_parts(at as *const u8, n).to_vec();
+
+            std::ptr::copy_nonoverlapping([0x0f, 0x01, 0xfc, 0xc3].as_ptr(), (code + 16) as *mut u8, 4);
+            guard_on(page);
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = code as u64 + 16;
+            context.Rax = page as u64 + 64 + 8;
+            let opened = OPENED.load(Relaxed);
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION, "a clzero on a guarded line");
+            assert_eq!(context.Rip, code as u64 + 19);
+            assert!(OPENED.load(Relaxed) > opened, "through the guard");
+            assert!(bytes(page + 64, 64).iter().all(|&b| b == 0));
+            assert!(bytes(page, 64).iter().chain(&bytes(page + 128, 4096 - 128)).all(|&b| b == 0xaa));
+
+            std::ptr::copy_nonoverlapping(
+                [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3].as_ptr(),
+                (code + 32) as *mut u8,
+                13,
+            );
+            guard_on(page);
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = code as u64 + 32;
+            context.Rax = page as u64;
+            context.Rdx = page as u64 + 192;
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION, "a clzero loop whose first line is guarded");
+            assert_eq!(context.Rax, page as u64 + 64, "the first line, then the loop goes on");
+            assert!(bytes(page, 64).iter().all(|&b| b == 0));
+
+            RemoveVectoredExceptionHandler(handler);
+            GUARDED.store(0, Relaxed);
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = code as u64 + 16;
+            context.Rax = page as u64;
+            assert_eq!(emulate(&mut context), 0, "a clzero on free memory");
+            VirtualFree(code as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn an_sse4a_instruction_becomes_sse2() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let (a, b, c) = (
+            [0x0123_4567_89ab_cdefu64, 0x1111_2222_3333_4444],
+            [0xfedc_ba98_7654_3210u64, 0x5555_6666_7777_8888],
+            [7u64, 9],
+        );
+        let cases: [(&[u8], [[u64; 2]; 3], usize); 8] = [
+            (&[0xf2, 0x0f, 0x78, 0xc1, 16, 16], [[decode::insertq(a[0], b[0], 16, 16), 0], b, c], 16),
+            (&[0xf2, 0x0f, 0x78, 0xc8, 8, 4], [a, [decode::insertq(b[0], a[0], 8, 4), 0], c], 16),
+            (&[0xf2, 0x0f, 0x78, 0xc0, 4, 60], [[decode::insertq(a[0], a[0], 4, 60), 0], b, c], 16),
+            (&[0xf2, 0x0f, 0x78, 0xc1, 0, 0], [[b[0], 0], b, c], 16),
+            (&[0x66, 0x0f, 0x78, 0xc0, 12, 8], [[decode::extrq(a[0], 12, 8), 0], b, c], 16),
+            (&[0x66, 0x0f, 0x78, 0xc1, 0, 3], [a, [decode::extrq(b[0], 0, 3), 0], c], 16),
+            // High XMM register (`xmm8`, `c`) via REX prefix (`0x44` / `0x41`).
+            (&[0xf2, 0x44, 0x0f, 0x78, 0xc1, 12, 8], [a, b, [decode::insertq(c[0], b[0], 12, 8), 0]], 16),
+            // 6-byte instruction starting at offset 27 (mod 16 == 11): the 5-byte jmp
+            // lies inside [11..16), while byte 6 crosses the 16-byte boundary.
+            (&[0xf2, 0x0f, 0x78, 0xc1, 16, 16], [[decode::insertq(a[0], b[0], 16, 16), 0], b, c], 27),
+        ];
+        for (insn, want, offset) in cases {
+            unsafe {
+                let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                assert_ne!(page, 0);
+                // Load xmm0=[rcx], xmm1=[rdx], xmm8=[r8] (x64 ABI xmm8 is volatile? Save/restore xmm8 around call? No, x64 Windows ABI xmm6..xmm15 are non-volatile!).
+                // Save and restore xmm8 around test body so caller's xmm8 stays intact.
+                let mut code = vec![
+                    0x48, 0x83, 0xec, 0x18, // sub rsp, 24
+                    0xf3, 0x44, 0x0f, 0x7f, 0x04, 0x24, // movdqu [rsp], xmm8
+                    0xf3, 0x0f, 0x6f, 0x01, // movdqu xmm0, [rcx]
+                    0xf3, 0x0f, 0x6f, 0x0a, // movdqu xmm1, [rdx]
+                    0xf3, 0x45, 0x0f, 0x6f, 0x00, // movdqu xmm8, [r8]
+                ];
+                let real_offset = offset.max(code.len().next_multiple_of(16) + (offset & 15));
+                code.resize(real_offset, 0x90);
+                code.extend_from_slice(insn);
+                code.extend([
+                    0xf3, 0x0f, 0x7f, 0x01, // movdqu [rcx], xmm0
+                    0xf3, 0x0f, 0x7f, 0x0a, // movdqu [rdx], xmm1
+                    0xf3, 0x45, 0x0f, 0x7f, 0x00, // movdqu [r8], xmm8
+                    0xf3, 0x44, 0x0f, 0x6f, 0x04, 0x24, // movdqu xmm8, [rsp]
+                    0x48, 0x83, 0xc4, 0x18, // add rsp, 24
+                    0xc3,
+                ]);
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                let mut context: CONTEXT = std::mem::zeroed();
+                context.Rip = (page + real_offset) as u64;
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                assert_eq!(context.Rip, (page + real_offset + insn.len()) as u64);
+                if patches_sse4a() {
+                    assert_eq!(*((page + real_offset) as *const u8), 0xe9, "a jump at offset {real_offset}");
+                    let (mut x0, mut x1, mut x8) = (a, b, c);
+                    let run: extern "system" fn(*mut [u64; 2], *mut [u64; 2], *mut [u64; 2]) = std::mem::transmute(page);
+                    run(&mut x0, &mut x1, &mut x8);
+                    assert_eq!([x0, x1, x8], want, "{insn:02x?} at offset {real_offset}");
+                }
+                VirtualFree(page as *mut _, 0, MEM_RELEASE);
+            }
+        }
+        let insertq = ConsoleOnly::Insertq { dst: 0, src: 1, reg: true, len: 0, idx: 0 };
+        assert!(sse4a_stub(0x1000, 4, insertq, 0x2000).is_none(), "the register form is not replaced");
+    }
+
+    #[test]
+    fn clzero_loops_far_apart_are_each_replaced() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_TOP_DOWN: u32 = 0x0010_0000;
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return;
+        }
+        let mut code = vec![0x48, 0x89, 0xc8];
+        code.resize(16, 0x90);
+        code.extend([0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4, 0xc3]);
+        unsafe {
+            let low = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            let high = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN,
+                PAGE_EXECUTE_READWRITE,
+            ) as usize;
+            assert!(low != 0 && high != 0);
+            assert!(high.abs_diff(low) > 1 << 32, "{low:#x} and {high:#x} are within reach of each other");
+            for page in [high, low] {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
+                assert!(patch_clzero(page + 16, &code[16..28]), "the loop at {:#x}", page + 16);
+                assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump at {:#x}", page + 16);
+                let mut block = vec![0xaau8; 64 * 4];
+                let base = block.as_mut_ptr() as usize;
+                let first = base.next_multiple_of(64);
+                let run: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
+                assert_eq!(run(first, first + 128), first + 128);
+                let at = first - base;
+                assert!(block[at..at + 128].iter().all(|&b| b == 0));
+                assert!(block[..at].iter().chain(&block[at + 128..]).all(|&b| b == 0xaa));
+            }
+            VirtualFree(low as *mut _, 0, MEM_RELEASE);
+            VirtualFree(high as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_loop_the_stub_cannot_take_reserves_no_room() {
+        let code = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc0, 0x72, 0xf4];
+        assert_eq!(decode::decode(&code), Some((ConsoleOnly::ClzeroLoop { end_reg: 0 }, 12)));
+        let page = [0u8; 64];
+        let at = (page.as_ptr() as usize).next_multiple_of(16);
+        let regions = || STUBS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let before = regions();
+        for _ in 0..50 {
+            assert!(!unsafe { patch_clzero(at, &code) });
+        }
+        let more = regions() - before;
+        assert!(more < 10, "{more} regions reserved for a loop that was not replaced");
+    }
+
+    #[test]
+    fn zero_through_fault_refuses_reserved_noaccess_guard_and_image_pages() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        unsafe {
+            // 1. Uncommitted (MEM_RESERVE) page must be refused without faulting.
+            let reserved = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert!(reserved != 0);
+            assert!(!zero_through_fault(reserved));
+            VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
+
+            // 2. Committed PAGE_NOACCESS and PAGE_GUARD pages must be refused.
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert!(page != 0);
+            assert!(!zero_through_fault(page));
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(page as *const _, 4096, PAGE_READWRITE | PAGE_GUARD, &mut old), 0);
+            assert!(!zero_through_fault(page));
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+
+            // 3. Static image memory (MEM_IMAGE) must be refused even when read-only.
+            static IMAGE_DATA: [u64; 8] = [0x1122_3344_5566_7788; 8];
+            let aligned = (&raw const IMAGE_DATA as usize) & !63;
+            assert!(!zero_through_fault(aligned));
+        }
     }
 }

@@ -525,6 +525,7 @@ fn sweep() {
     crate::book::check();
     mark(0);
     crate::residency::refresh();
+    uav_pool::sweep_uav_spare();
     mark(1);
     let memory = host().and_then(|h| h.video_memory());
     mark(2);
@@ -798,7 +799,7 @@ mod retire_batch_tests {
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-fn bury_lag() -> u64 {
+pub(super) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
@@ -810,6 +811,7 @@ fn bury_lag() -> u64 {
 /// shard batch is disposed independently so COM Release distributes across reaper workers.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
+    uav_pool::drain_retired_uavs(finished);
     for shard in &RETIRED {
         let done: Vec<(u64, Retired)> = {
             let mut retired = shard.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -2322,17 +2324,22 @@ fn scratch_pool() -> bool {
 struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
+    /// The fewest bytes kept since the last [`Spare::trim`]: kept all that
+    /// while and never asked for (memory stack by skornuta,
+    /// skornuta/victory-memory-stack 57fb136, GPL-3.0).
+    low: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, low: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
+        self.low = self.low.min(self.bytes);
         Some(self.kept.remove(at).0)
     }
 
@@ -2738,6 +2745,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
+    uav_pool::trim_uav_spare_pressure();
     card_steps::trim_shared_chunks();
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2745,6 +2753,7 @@ fn trim_spare_chunks() {
             return;
         }
         spare.bytes = 0;
+        spare.low = 0;
         std::mem::take(&mut spare.kept)
     };
     let count = freed.len() as u64;
@@ -3503,6 +3512,12 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Per-recording `between` UAV buffers currently in `COPY_SOURCE`, moved to
+    /// `retired_uavs` by `HostList::between_common` at list close.
+    between_uavs: Vec<(ID3D12Resource, u64)>,
+    /// Scratch UAV buffers already transitioned back to `COMMON` during this
+    /// recording; returned to `uav_pool` on list reset / drop.
+    retired_uavs: Vec<(ID3D12Resource, u64)>,
 }
 
 impl Deferred {
@@ -3545,6 +3560,7 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
+        self.retire_pooled_uavs();
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -3558,6 +3574,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        self.retire_pooled_uavs();
         give_chunks(std::mem::take(&mut self.plane_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -5140,6 +5157,8 @@ pub(crate) mod passtime;
 mod panel;
 mod place;
 mod prelude_pool;
+mod uav_pool;
+pub(crate) use uav_pool::{allocator_trim, leave_uav_pool};
 pub(crate) mod rec;
 mod recycle;
 #[path = "host/split.rs"]
@@ -8368,6 +8387,7 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.batches_common();
+        self.between_common();
         self.card_budget_out();
         self.take_coming();
         self.list.before_dispatch();
@@ -8414,8 +8434,10 @@ impl HostList {
     /// Moves the completed recording's resource references into the
     /// retirement queue before the list and allocator are reset.
     pub(crate) fn take_landed_objects(&mut self) -> LandedObjects {
+        let mut deferred = std::mem::take(self.deferred.get_mut().unwrap_or_else(|e| e.into_inner()));
+        deferred.retire_pooled_uavs();
         LandedObjects {
-            _deferred: std::mem::take(self.deferred.get_mut().unwrap_or_else(|e| e.into_inner())),
+            _deferred: deferred,
             _states: std::mem::take(self.states.get_mut().unwrap_or_else(|e| e.into_inner())),
             _twins: std::mem::take(self.twins.get_mut().unwrap_or_else(|e| e.into_inner())),
             _aliases: std::mem::take(self.aliases.get_mut().unwrap_or_else(|e| e.into_inner())),
@@ -8481,6 +8503,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset();
+        self.reset_uav_scratch();
         self.list.restart();
         passtime::reset(self.list.raw());
         // SAFETY: the list is not executing.
@@ -9576,7 +9599,7 @@ impl HostList {
             return None;
         }
         self.list.raw().cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = uav_pool::take_uav(host()?, uav_pool::CARD_BUDGET_BYTES)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -9683,18 +9706,16 @@ impl HostList {
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let alloc = uav_pool::uav_bucket_size(prev.saturating_mul(2).max(needed));
+        let buffer = uav_pool::take_uav(host()?, alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
-        if let Some((old_buf, _)) = old {
-            // It ends the list common, as every scratch buffer does.
+        if let Some((old_buf, old_cap)) = old {
+            // It ends the list common, as every scratch buffer does, and
+            // returns to `uav_pool` on reset/drop once the submission lands.
             self.indirect_common(&old_buf);
-            self.keep(&old_buf);
+            self.deferred().retired_uavs.push((old_buf, old_cap));
         }
         Some(buffer)
     }
@@ -9708,8 +9729,8 @@ impl HostList {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
+            let size = uav_pool::BATCH_ARGS_BYTES;
+            let made = uav_pool::take_uav(host()?, size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }
@@ -12399,6 +12420,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            uav_pool::line(frames);
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

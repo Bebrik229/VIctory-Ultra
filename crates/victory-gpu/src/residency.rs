@@ -27,6 +27,7 @@ pub(crate) fn on() -> bool {
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static PHYSICAL_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -140,6 +141,7 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    PHYSICAL_FREE.store(physical, Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -169,6 +171,11 @@ pub(crate) fn headroom() -> Option<u64> {
 
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
+}
+
+/// Most recently observed available physical RAM (bytes), or `u64::MAX` before first sample.
+pub(crate) fn physical_free() -> u64 {
+    PHYSICAL_FREE.load(Ordering::Relaxed)
 }
 
 /// Whether the unmapped host-texture sweep under memory/VRAM pressure is enabled

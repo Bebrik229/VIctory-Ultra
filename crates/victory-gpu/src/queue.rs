@@ -1071,6 +1071,9 @@ fn frame_ends() {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
         }
+        if switch == "VICTORY_UAV_POOL" && was && !will {
+            crate::host::leave_uav_pool();
+        }
     });
     if let Some(on) = crate::ab::pick("VICTORY_LANE_CORE") {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

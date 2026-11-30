@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 
@@ -26,10 +28,57 @@ impl CacheKey {
     }
 }
 
+// Only in-flight keys occupy the registry. A hit never takes this lock.
+type Gate = Mutex<()>;
+type Gates = HashMap<PathBuf, Weak<Gate>>;
+
+fn gates() -> &'static Mutex<Gates> {
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    GATES.get_or_init(Mutex::default)
+}
+
+/// A lease keeps the per-output gate alive while the caller is working or
+/// waiting. The registry lock is never held during conversion or file I/O.
+struct Flight {
+    path: PathBuf,
+    gate: Option<Arc<Gate>>,
+}
+
+impl Flight {
+    fn acquire(path: &Path) -> Self {
+        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        let gate = entries.get(path).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let gate = Arc::new(Mutex::new(()));
+            entries.insert(path.to_owned(), Arc::downgrade(&gate));
+            gate
+        });
+        Self { path: path.to_owned(), gate: Some(gate) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate
+            .as_ref()
+            .expect("live lease")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.gate.take());
+        if entries.get(&self.path).is_some_and(|gate| gate.strong_count() == 0) {
+            entries.remove(&self.path);
+        }
+    }
+}
+
 /// Content-addressed store under the user's cache directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    canonical_root: PathBuf,
 }
 
 impl Cache {
@@ -38,7 +87,8 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        Ok(Cache { root, canonical_root })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -49,11 +99,24 @@ impl Cache {
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
-        let path = self.path_for(&key);
+        let hex = key.to_hex();
+        let path = self.root.join(&hex[..2]).join(&hex[2..]);
         if path.is_file() {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            tracing::trace!(converter = converter.id(), key = %hex, "cache hit");
             return Ok(path);
         }
+        // Hash-identical misses in the same cache share one conversion.
+        let gate_path = self.canonical_root.join(&hex[..2]).join(&hex[2..]);
+        let flight = Flight::acquire(&gate_path);
+        let _guard = flight.lock();
+        if path.is_file() {
+            return Ok(path);
+        }
+        Self::publish(&path, converter, input)?;
+        Ok(path)
+    }
+
+    fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<()> {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -63,13 +126,30 @@ impl Cache {
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
         }
-        published?;
-        Ok(path)
+        publish_staging(&tmp, path, |staging, destination| {
+            std::fs::rename(staging, destination)
+        })?;
+        Ok(())
     }
+}
+
+fn publish_staging(
+    staging: &Path,
+    destination: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Err(error) = rename(staging, destination) {
+        let _ = std::fs::remove_file(staging);
+        if destination.is_file() {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -232,5 +312,54 @@ mod tests {
     fn refuses_cache_inside_repo() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
         assert!(Cache::open(inside).is_err());
+    }
+
+    #[test]
+    fn concurrent_misses_deduplicate_conversion_and_clean_up_gate() {
+        struct SlowUpper {
+            runs: AtomicUsize,
+        }
+        impl Converter for SlowUpper {
+            fn id(&self) -> &'static str {
+                "test.slow_upper"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                self.runs.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                Ok(input.to_ascii_uppercase())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = SlowUpper {
+            runs: AtomicUsize::new(0),
+        };
+        let barrier = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..6)
+                .map(|_| {
+                    let c = cache.clone();
+                    let conv_ref = &conv;
+                    let bar = &barrier;
+                    s.spawn(move || {
+                        bar.wait();
+                        c.get_or_convert(conv_ref, b"parallel-dedup").unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                let p = h.join().unwrap();
+                assert_eq!(std::fs::read(p).unwrap(), b"PARALLEL-DEDUP");
+            }
+        });
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+        let key = CacheKey::new(&conv, b"parallel-dedup");
+        let hex = key.to_hex();
+        let gate_path = cache.canonical_root.join(&hex[..2]).join(&hex[2..]);
+        assert!(!gates().lock().unwrap().contains_key(&gate_path));
     }
 }
