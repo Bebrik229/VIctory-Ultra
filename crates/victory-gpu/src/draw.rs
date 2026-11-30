@@ -542,14 +542,14 @@ fn direct_dispatch_indirect() -> bool {
 
 /// Whether single-record uncounted indirect `DRAW` / `INDEXED` draws bypass the
 /// indirect clamp/batch/window scratch pass and execute directly via
-/// `ExecuteIndirect` (`VICTORY_AB` override first, else `VICTORY_DIRECT_DRAW_INDIRECT == "1"`).
+/// `ExecuteIndirect` (`VICTORY_AB` override first, else default ON unless `VICTORY_DIRECT_DRAW_INDIRECT == "0"`).
 fn direct_draw_indirect() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_DIRECT_DRAW_INDIRECT") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_DIRECT_DRAW_INDIRECT").is_some_and(|v| v == "1")
+        std::env::var_os("VICTORY_DIRECT_DRAW_INDIRECT").is_none_or(|v| v != "0")
     })
 }
 
