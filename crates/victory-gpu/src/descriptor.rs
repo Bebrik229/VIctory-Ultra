@@ -900,7 +900,7 @@ pub(crate) fn flush_card_tables(
     fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
     signal_fence: u64,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList> {
-    if !card_tables::on() {
+    if !card_tables::any_configured() {
         return None;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());

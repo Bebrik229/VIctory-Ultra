@@ -7314,6 +7314,7 @@ impl Host {
                 RES_REFRESH.store(swept_at, Ordering::Relaxed);
             }
         }
+        crate::shadow::rebalance_card_windows();
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
@@ -8010,7 +8011,7 @@ impl Host {
         self.fallback_remap
             .get_or_init(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_REMAP_COUNT) * 4;
-                if crate::descriptor::card_tables::on()
+                if crate::descriptor::card_tables::remap_on()
                     && let Some(buffer) = self.uav_buffer(bytes)
                 {
                     // SAFETY: live device-local buffer; D3D12 committed DEFAULT buffers are zeroed.
