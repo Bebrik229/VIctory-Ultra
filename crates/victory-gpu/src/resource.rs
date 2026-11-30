@@ -464,6 +464,15 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
     hosted(this, true).and_then(|made| made.1)
 }
 
+/// Both the host copy and optional colour twin of title texture `this` in one lock.
+#[cfg(windows)]
+pub(crate) fn host_or_twin_copy(this: This) -> Option<Made> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, true)
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 #[cfg(windows)]
 pub(crate) fn twin_resource<'a>(
@@ -1384,11 +1393,101 @@ pub(crate) struct HostTexture {
 }
 
 #[cfg(windows)]
+const CASTABLE_E5_SLOTS: usize = 2048;
+
+#[cfg(windows)]
 static CASTABLE_E5_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(windows)]
-static CASTABLE_E5_COM: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+static CASTABLE_E5_SLOTS_ARR: [std::sync::atomic::AtomicUsize; CASTABLE_E5_SLOTS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; CASTABLE_E5_SLOTS];
+
+#[cfg(windows)]
+static CASTABLE_E5_OVERFLOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+static CASTABLE_E5_COM_FALLBACK: std::sync::Mutex<std::collections::BTreeSet<usize>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(windows)]
+static CASTABLE_E5_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+#[inline]
+fn castable_e5_hash(raw: usize) -> usize {
+    ((raw as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize
+}
+
+#[cfg(windows)]
+fn castable_e5_insert(raw: usize) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if raw == 0 || raw == usize::MAX {
+        return;
+    }
+    let _guard = CASTABLE_E5_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let start = castable_e5_hash(raw);
+    let mut first_tombstone = None;
+    for step in 0..CASTABLE_E5_SLOTS {
+        let idx = (start + step) & (CASTABLE_E5_SLOTS - 1);
+        let v = CASTABLE_E5_SLOTS_ARR[idx].load(Relaxed);
+        if v == raw {
+            return;
+        }
+        if v == 0 {
+            let slot = first_tombstone.unwrap_or(idx);
+            CASTABLE_E5_SLOTS_ARR[slot].store(raw, Release);
+            CASTABLE_E5_COUNT.fetch_add(1, Release);
+            return;
+        }
+        if v == usize::MAX && first_tombstone.is_none() {
+            first_tombstone = Some(idx);
+        }
+    }
+    if let Some(slot) = first_tombstone {
+        CASTABLE_E5_SLOTS_ARR[slot].store(raw, Release);
+        CASTABLE_E5_COUNT.fetch_add(1, Release);
+        return;
+    }
+    if CASTABLE_E5_COM_FALLBACK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(raw)
+    {
+        CASTABLE_E5_OVERFLOW.fetch_add(1, Release);
+        CASTABLE_E5_COUNT.fetch_add(1, Release);
+    }
+}
+
+#[cfg(windows)]
+fn castable_e5_remove(raw: usize) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if raw == 0 || raw == usize::MAX {
+        return;
+    }
+    let _guard = CASTABLE_E5_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let start = castable_e5_hash(raw);
+    for step in 0..CASTABLE_E5_SLOTS {
+        let idx = (start + step) & (CASTABLE_E5_SLOTS - 1);
+        let v = CASTABLE_E5_SLOTS_ARR[idx].load(Relaxed);
+        if v == raw {
+            CASTABLE_E5_SLOTS_ARR[idx].store(usize::MAX, Release);
+            CASTABLE_E5_COUNT.fetch_sub(1, Release);
+            return;
+        }
+        if v == 0 {
+            break;
+        }
+    }
+    if CASTABLE_E5_OVERFLOW.load(Acquire) != 0
+        && CASTABLE_E5_COM_FALLBACK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&raw)
+    {
+        CASTABLE_E5_OVERFLOW.fetch_sub(1, Release);
+        CASTABLE_E5_COUNT.fetch_sub(1, Release);
+    }
+}
 
 /// Fast relaxed check for whether any `VICTORY_CAST_E5` host textures are alive.
 #[cfg(windows)]
@@ -1400,21 +1499,39 @@ pub(crate) fn any_castable_e5() -> bool {
 /// Whether raw COM pointer `raw` (`ID3D12Resource::as_raw() as usize`) was
 /// created via `CreateCommittedResource3` (`VICTORY_CAST_E5`).
 #[cfg(windows)]
+#[inline]
 pub(crate) fn is_castable_e5_raw(raw: usize) -> bool {
-    raw != 0
-        && any_castable_e5()
-        && CASTABLE_E5_COM
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if raw == 0 || raw == usize::MAX || !any_castable_e5() {
+        return false;
+    }
+    let start = castable_e5_hash(raw);
+    for step in 0..CASTABLE_E5_SLOTS {
+        let v = CASTABLE_E5_SLOTS_ARR[(start + step) & (CASTABLE_E5_SLOTS - 1)].load(Acquire);
+        if v == raw {
+            return true;
+        }
+        if v == 0 {
+            break;
+        }
+    }
+    CASTABLE_E5_OVERFLOW.load(Relaxed) != 0
+        && CASTABLE_E5_COM_FALLBACK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&raw)
 }
 
 /// Whether `R32_UINT` UAV textures are created with `R9G9B9E5_SHAREDEXP` in
-/// their castable format list. Off by default on native Windows D3D12 where
-/// `D3D12Core.dll` forbids `R32_UINT -> R9G9B9E5_SHAREDEXP` SRV creation
-/// (`VICTORY_CAST_E5=1` opt-in for Proton/vkd3d environments).
+/// their castable format list (`VICTORY_CAST_E5=1` opt-in; off by default so
+/// `R32_UINT` UAVs retain hardware lossless color compression while
+/// `VICTORY_DIRECT_ALIAS_COPY=1` performs single-pass `CopyTextureRegion`).
 #[cfg(windows)]
 pub(crate) fn cast_e5() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_CAST_E5") {
+        return on
+            && crate::host::host().is_some_and(|h| h.casts_relaxed_formats && h.device10.is_some());
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CAST_E5").is_some_and(|v| v == "1"))
         && crate::host::host().is_some_and(|h| h.casts_relaxed_formats && h.device10.is_some())
@@ -1456,6 +1573,7 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 /// when it supports zero-copy `R9G9B9E5_SHAREDEXP` SRV casting (`VICTORY_CAST_E5`).
 #[cfg(windows)]
 pub(crate) fn castable_e5_target(address: u64, desc: &[u32; 14]) -> Option<This> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     const DEPTH: u32 = 0x2;
     const UNORDERED: u32 = 0x4;
     const DENY_SHADER_RESOURCE: u32 = 0x8;
@@ -1469,7 +1587,7 @@ pub(crate) fn castable_e5_target(address: u64, desc: &[u32; 14]) -> Option<This>
         return None;
     }
     let held = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         let &other = targets.get(&address)?;
         let other = other as This;
         let o = resource(other);
@@ -1481,7 +1599,20 @@ pub(crate) fn castable_e5_target(address: u64, desc: &[u32; 14]) -> Option<This>
             && o.desc.sample_count <= 1
             && o.desc.flags & (DEPTH | UNORDERED | DENY_SHADER_RESOURCE) == UNORDERED
             && target_format(pc_format(o.desc.format)) == R32_UINT;
-        if !matches || !crate::object::add_ref_alive(other) {
+        if !matches {
+            return None;
+        }
+        if o.host.raw_texture.load(Acquire) != 0 {
+            if !o.host.castable_e5.load(Acquire) {
+                return None;
+            }
+            let now = crate::host::moment();
+            if o.host.used.load(Relaxed) != now {
+                o.host.used.store(now, Relaxed);
+            }
+            return Some(other);
+        }
+        if o.host.refused.load(Relaxed) || !crate::object::add_ref_alive(other) {
             return None;
         }
         Held(other)
@@ -1491,7 +1622,7 @@ pub(crate) fn castable_e5_target(address: u64, desc: &[u32; 14]) -> Option<This>
         return None;
     }
     static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let n = HITS.fetch_add(1, Relaxed) + 1;
     if n == 1 || n == 32 {
         tracing::info!(
             n,
@@ -1503,6 +1634,72 @@ pub(crate) fn castable_e5_target(address: u64, desc: &[u32; 14]) -> Option<This>
         );
     }
     Some(held.0)
+}
+
+/// Lock-free raw COM pointer pair `(primary_or_twin, optional_twin_plane)` for
+/// GPU-writable textures (`flags & 0x7 != 0` or placed alias targets); returns
+/// `None` immediately for pure title-filled read-only asset textures.
+#[cfg(windows)]
+pub(crate) fn writable_texture_raws(this: This) -> Option<(usize, usize)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    if fills(&r.desc) {
+        if r.host.placed.load(Relaxed) {
+            return placed_target_raws(r.data() as u64);
+        }
+        return None;
+    }
+    let tex = r.host.raw_texture.load(Acquire);
+    if tex != 0 {
+        let tw = r.host.raw_twin.load(Relaxed);
+        let pl = r.host.raw_twin_plane.load(Relaxed);
+        return Some((if tw != 0 { tw } else { tex }, pl));
+    }
+    if r.host.refused.load(Relaxed) {
+        return None;
+    }
+    let (host, twin) = hosted(this, true)?;
+    use windows::core::Interface;
+    match twin {
+        Some(t) => Some((
+            t.colour.texture.as_raw() as usize,
+            t.plane.as_ref().map_or(0, |p| p.texture.as_raw() as usize),
+        )),
+        None => Some((host.texture.as_raw() as usize, 0)),
+    }
+}
+
+/// Lock-free lookup of a GPU-written target texture at `address` (`TARGETS_AT`)
+/// for placed SRV hazard tracking without touching `PLACED_TEXTURES`.
+#[cfg(windows)]
+pub(crate) fn placed_target_raws(address: u64) -> Option<(usize, usize)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if address == 0 {
+        return None;
+    }
+    let held = {
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+        let &other = targets.get(&address)?;
+        let other = other as This;
+        let o = resource(other);
+        let tex = o.host.raw_texture.load(Acquire);
+        if tex != 0 {
+            let tw = o.host.raw_twin.load(Relaxed);
+            let pl = o.host.raw_twin_plane.load(Relaxed);
+            return Some((if tw != 0 { tw } else { tex }, pl));
+        }
+        if o.host.refused.load(Relaxed) || !crate::object::add_ref_alive(other) {
+            return None;
+        }
+        Held(other)
+    };
+    writable_texture_raws(held.0)
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1549,6 +1746,11 @@ struct Hosted {
     grown: std::sync::atomic::AtomicBool,
     /// Host copy was created with `VICTORY_CAST_E5` (`R32_UINT <-> R9G9B9E5`).
     castable_e5: std::sync::atomic::AtomicBool,
+    /// Cached raw COM pointers (`ID3D12Resource::as_raw() as usize`) of `made`
+    /// (`raw_texture` published with `Release` last, cleared on `made.take()`).
+    raw_texture: std::sync::atomic::AtomicUsize,
+    raw_twin: std::sync::atomic::AtomicUsize,
+    raw_twin_plane: std::sync::atomic::AtomicUsize,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1692,6 +1894,10 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        r.host.raw_texture.store(0, std::sync::atomic::Ordering::Release);
+        r.host.raw_twin.store(0, std::sync::atomic::Ordering::Release);
+        r.host.raw_twin_plane.store(0, std::sync::atomic::Ordering::Release);
+        r.host.castable_e5.store(false, std::sync::atomic::Ordering::Release);
         RO_COPY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
@@ -1721,8 +1927,15 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+type TargetsAtMap = std::collections::HashMap<
+    u64,
+    usize,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
+#[cfg(windows)]
+static TARGETS_AT: std::sync::LazyLock<std::sync::RwLock<TargetsAtMap>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(TargetsAtMap::default()));
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1769,7 +1982,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
@@ -1965,17 +2178,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        use windows::core::Interface;
+        let raw_tex = host.texture.as_raw() as usize;
         if cast_state.is_some() {
-            use windows::core::Interface;
             host.castable_e5 = true;
+            castable_e5_insert(raw_tex);
             r.host.castable_e5.store(true, std::sync::atomic::Ordering::Release);
-            let inserted = CASTABLE_E5_COM
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(host.texture.as_raw() as usize);
-            if inserted {
-                CASTABLE_E5_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
         }
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -1994,7 +2202,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        let (raw_tw, raw_tw_plane) = match &twin {
+            Some(t) => (
+                t.colour.texture.as_raw() as usize,
+                t.plane.as_ref().map_or(0, |p| p.texture.as_raw() as usize),
+            ),
+            None => (0, 0),
+        };
+        r.host.raw_twin.store(raw_tw, Relaxed);
+        r.host.raw_twin_plane.store(raw_tw_plane, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        r.host
+            .raw_texture
+            .store(raw_tex, std::sync::atomic::Ordering::Release);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2733,6 +2953,10 @@ pub(crate) fn let_go_idle() {
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.used.store(0, Relaxed);
+                r.host.raw_texture.store(0, std::sync::atomic::Ordering::Release);
+                r.host.raw_twin.store(0, std::sync::atomic::Ordering::Release);
+                r.host.raw_twin_plane.store(0, std::sync::atomic::Ordering::Release);
+                r.host.castable_e5.store(false, std::sync::atomic::Ordering::Release);
                 made.take()
             } else {
                 None
@@ -3067,13 +3291,7 @@ impl Drop for HostTexture {
         }
         if self.castable_e5 {
             use windows::core::Interface;
-            let removed = CASTABLE_E5_COM
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(self.texture.as_raw() as usize));
-            if removed {
-                CASTABLE_E5_COUNT.fetch_sub(1, Relaxed);
-            }
+            castable_e5_remove(self.texture.as_raw() as usize);
         }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
@@ -3598,6 +3816,9 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             castable_e5: std::sync::atomic::AtomicBool::new(false),
+            raw_texture: std::sync::atomic::AtomicUsize::new(0),
+            raw_twin: std::sync::atomic::AtomicUsize::new(0),
+            raw_twin_plane: std::sync::atomic::AtomicUsize::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3608,7 +3829,7 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGETS_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
         }
@@ -3634,13 +3855,16 @@ impl Drop for Resource {
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
                 }
             }
         }
+        self.host.raw_texture.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.host.raw_twin.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.host.raw_twin_plane.store(0, std::sync::atomic::Ordering::Relaxed);
         let made = self
             .host
             .made
@@ -4823,7 +5047,7 @@ mod tests {
         };
         // SAFETY: an open list, live resources, locations in the host layout.
         unsafe {
-            back.list.ResourceBarrier(&[crate::host::transition(
+            back.list.barriers(&[crate::host::transition(
                 host_image,
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -5851,6 +6075,37 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(crate::texture::ALIAS_STATS[1].load(Relaxed), 1, "expected 1 prelude copy");
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
         assert_eq!(resource_release(writer), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn castable_e5_lockfree_table_handles_collisions_and_tombstones() {
+        let base = 0x7ff0_1234_0000usize;
+        let bucket = castable_e5_hash(base);
+        let mut colliding = vec![base];
+        let mut candidate = base + 8;
+        while colliding.len() < 4 {
+            if castable_e5_hash(candidate) == bucket {
+                colliding.push(candidate);
+            }
+            candidate += 8;
+        }
+        for &ptr in &colliding {
+            castable_e5_insert(ptr);
+        }
+        for &ptr in &colliding {
+            assert!(is_castable_e5_raw(ptr));
+        }
+        castable_e5_remove(colliding[1]);
+        assert!(!is_castable_e5_raw(colliding[1]));
+        assert!(is_castable_e5_raw(colliding[2]));
+        assert!(is_castable_e5_raw(colliding[3]));
+        castable_e5_insert(colliding[1]);
+        assert!(is_castable_e5_raw(colliding[1]));
+        for &ptr in &colliding {
+            castable_e5_remove(ptr);
+            assert!(!is_castable_e5_raw(ptr));
+        }
     }
 }
 

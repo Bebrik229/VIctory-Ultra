@@ -150,11 +150,17 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 pub(crate) struct Through {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: Option<ID3D12Resource>,
     pub(crate) parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+fn direct_alias_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_ALIAS_COPY").is_none_or(|v| v != "0"))
+        && crate::host::host_made().is_some_and(|h| h.agility_cast_e5)
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -233,31 +239,43 @@ unsafe fn record_alias_copy_with(
             SubresourceIndex: index as u32,
         },
     };
+    let mark = crate::host::passtime::begin(
+        list,
+        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::AliasCopy),
+    );
+    let Some(through_buf) = through.buffer.as_ref() else {
+        // SAFETY: caller's contract; `from` is `COPY_SOURCE` and `to` is `COPY_DEST`,
+        // and Agility SDK `RelaxedFormatCastingSupported` permits direct same-texel-width
+        // subresource copies without intermediate buffer staging.
+        unsafe {
+            for index in 0..through.parts.len() {
+                list.CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+            }
+        }
+        crate::host::passtime::end(list, mark, through.parts.len() as u32);
+        return;
+    };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(through_buf) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
         },
     };
-    let mark = crate::host::passtime::begin(
-        list,
-        crate::host::passtime::Key::Ours(crate::host::passtime::Kind::AliasCopy),
-    );
     if let Some(l7) = list7 {
-        // SAFETY: caller's contract; `through.buffer` lives across the barriers and uses
+        // SAFETY: caller's contract; `through_buf` lives across the barriers and uses
         // only Enhanced Buffer Barriers on `HostList`.
         unsafe {
             let before = [crate::host::rec::make_buffer_barrier(
-                &through.buffer,
+                through_buf,
                 D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_ACCESS_COPY_SOURCE,
                 D3D12_BARRIER_ACCESS_COPY_DEST,
             )];
             let mid = [crate::host::rec::make_buffer_barrier(
-                &through.buffer,
+                through_buf,
                 D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -282,15 +300,15 @@ unsafe fn record_alias_copy_with(
     );
     // SAFETY: caller's contract.
     unsafe {
-        list.ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+        list.ResourceBarrier(&[crate::host::transition(through_buf, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        list.ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+        list.ResourceBarrier(&[crate::host::transition(through_buf, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
-        list.ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+        list.ResourceBarrier(&[crate::host::transition(through_buf, read, common)]);
     }
     crate::host::passtime::end(list, mark, 2 * through.parts.len() as u32);
 }
@@ -377,15 +395,20 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
+                let buffer = if direct_alias_copy() {
+                    None
+                } else {
+                    let Some(buffer) = host.uav_buffer(bytes[0]) else {
+                        return false;
+                    };
+                    crate::host::name(&buffer, || {
+                        format!(
+                            "alias copy {}x{} f{} to f{}",
+                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                        )
+                    });
+                    Some(buffer)
                 };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -394,6 +417,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
+                    direct = buffer.is_none(),
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
@@ -433,7 +457,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
         // SAFETY: open list; `from` and `to` are in `COPY_SOURCE` / `COPY_DEST`.
         unsafe { record_alias_copy_with(list.list.raw(), list.list.enhanced_clamp_list7(), from, to, &through) };
-        list.keep(&through.buffer);
+        if let Some(buf) = &through.buffer {
+            list.keep(buf);
+        }
         ALIAS_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if same_draw_writes
             && let Some(before) = before
@@ -466,7 +492,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // SAFETY: an open list and live resources; the buffer rests in common state between copies.
     unsafe { record_alias_copy_with(list.list.raw(), list.list.enhanced_clamp_list7(), from, to, &through) };
-    list.keep(&through.buffer);
+    if let Some(buf) = &through.buffer {
+        list.keep(buf);
+    }
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
     {

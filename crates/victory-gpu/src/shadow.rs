@@ -586,11 +586,18 @@ pub(crate) fn active_card_windows() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ACTIVE_CARD_WINDOWS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ACTIVE_CARD_WINDOWS").is_some_and(|v| v == "1"))
+}
+
+fn join_dirty_gap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_DIRTY_GAP").is_some_and(|v| v == "1"))
 }
 
 fn active_card_windows_configured() -> bool {
-    active_card_windows() || crate::ab::bit("VICTORY_ACTIVE_CARD_WINDOWS").is_some()
+    std::env::var_os("VICTORY_CARD_SMALL_BUFFERS").is_none_or(|v| v != "0")
+        || active_card_windows()
+        || crate::ab::bit("VICTORY_ACTIVE_CARD_WINDOWS").is_some()
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -1225,7 +1232,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         if !c.has_dirty.load(Ordering::Acquire) {
             return true;
         }
-        let gap = if active_card_windows()
+        let gap = if join_dirty_gap()
             && !shadow.written.load(Ordering::Acquire)
             && !shadow.changes_only.load(Ordering::Acquire)
             && !shadow.has_pending.load(Ordering::Acquire)
@@ -1282,7 +1289,7 @@ fn card_dirty_listed(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
         if !c.has_dirty.load(Ordering::Acquire) {
             continue;
         }
-        let gap = if active_card_windows()
+        let gap = if join_dirty_gap()
             && !shadow.written.load(Ordering::Acquire)
             && !shadow.changes_only.load(Ordering::Acquire)
             && !shadow.has_pending.load(Ordering::Acquire)

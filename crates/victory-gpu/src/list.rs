@@ -3508,15 +3508,14 @@ fn host_uav_texture_in(
     r: This,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    use windows::core::Interface;
-    if let Some(twin) = crate::resource::twin_resource(r) {
-        return Some(twin.clone());
+    let (copy, twin) = crate::resource::host_or_twin_copy(r)?;
+    if let Some(twin) = twin {
+        return Some(twin.colour.texture.clone());
     }
-    let copy = crate::resource::host_copy(r)?;
     if copy.flags() & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32) == 0 {
         return None;
     }
-    if crate::resource::is_castable_e5_raw(copy.texture.as_raw() as usize) {
+    if copy.castable_e5 {
         if !(crate::host::hazard::defer_dispatch_barriers_active() && crate::host::narrow::kept()) {
             return None;
         }

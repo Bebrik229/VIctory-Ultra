@@ -111,11 +111,11 @@ impl ResourceSet {
 
     #[inline]
     pub(crate) fn intersects(&self, other: &Self) -> bool {
+        if (!self.opaque && self.len == 0) || (!other.opaque && other.len == 0) {
+            return false;
+        }
         if self.opaque || other.opaque {
             return true;
-        }
-        if self.len == 0 || other.len == 0 {
-            return false;
         }
         if ((self.bloom[0] & other.bloom[0])
             | (self.bloom[1] & other.bloom[1])
@@ -166,7 +166,7 @@ impl AccessSummary {
 
     #[inline]
     pub(crate) fn is_opaque(&self) -> bool {
-        self.reads.opaque || self.writes.opaque
+        self.reads.opaque && self.writes.opaque
     }
 }
 
@@ -305,24 +305,23 @@ impl HazardState {
         let b = self.take_upcoming();
         let state = narrow::State(narrow_atomic.load(Relaxed));
         if state.pending() && !wide && !(fetch && state.owed_fetch()) {
-            let any_opaque = self.latched_reads.opaque
-                || self.latched_writes.opaque
-                || b.reads.opaque
-                || b.writes.opaque;
-            if any_opaque {
-                count(Count::FlushOpaque);
-            } else {
-                let conflict = b.reads.intersects(&self.latched_writes)
-                    || b.writes.intersects(&self.latched_writes)
-                    || b.writes.intersects(&self.latched_reads);
-                if !conflict {
-                    self.active_reads.merge(&b.reads);
-                    self.active_writes.merge(&b.writes);
-                    count(Count::Deferred);
-                    return DispatchStep::Deferred;
-                }
-                count(Count::FlushHazard);
+            let raw_conflict = b.reads.intersects(&self.latched_writes);
+            let waw_conflict = b.writes.intersects(&self.latched_writes);
+            let war_conflict = b.writes.intersects(&self.latched_reads);
+            if !(raw_conflict || waw_conflict || war_conflict) {
+                self.active_reads.merge(&b.reads);
+                self.active_writes.merge(&b.writes);
+                count(Count::Deferred);
+                return DispatchStep::Deferred;
             }
+            let via_opaque = (raw_conflict && (b.reads.opaque || self.latched_writes.opaque))
+                || (waw_conflict && (b.writes.opaque || self.latched_writes.opaque))
+                || (war_conflict && (b.writes.opaque || self.latched_reads.opaque));
+            count(if via_opaque {
+                Count::FlushOpaque
+            } else {
+                Count::FlushHazard
+            });
         } else if state.pending() {
             let any_opaque = self.latched_reads.opaque
                 || self.latched_writes.opaque
@@ -738,5 +737,44 @@ mod tests {
                 owed_only: false,
             }
         );
+    }
+
+    #[test]
+    fn split_reads_opaque_defers_when_writes_and_latched_writes_do_not_intersect() {
+        let narrow = AtomicU8::new(0);
+        let mut haz = HazardState::new_clean();
+
+        // 1) RTV-only draw -> GraphicsAll wait sets `latched_reads.opaque = true`, `latched_writes = empty`.
+        // Upcoming bindless-SRV read-only compute dispatch (`reads.opaque = true`, `writes = empty`) has
+        // zero RAW/WAW/WAR conflicts and safely defers while preserving `drawn` for a later writer!
+        assert_eq!(haz.before_draw(&narrow, false, false), None);
+        haz.title_wait(&narrow, WaitKind::GraphicsAll);
+        let mut bindless_ro = AccessSummary::empty();
+        bindless_ro.reads.opaque = true;
+        haz.set_upcoming(bindless_ro);
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
+
+        // Next dispatch writes `0x7000` -> WAR against `latched_reads.opaque` flushes with `drawn: true`!
+        let mut bindless_writer = AccessSummary::empty();
+        bindless_writer.reads.opaque = true;
+        bindless_writer.writes.insert(0x7000);
+        haz.set_upcoming(bindless_writer);
+        assert_eq!(
+            haz.before_dispatch(&narrow, false, false),
+            DispatchStep::Emit {
+                scope: Scope {
+                    drawn: true,
+                    after: COMPUTE,
+                },
+                owed_only: false,
+            }
+        );
+
+        // 2) `bindless_writer` seeded `active_reads = opaque, active_writes = {0x7000}`.
+        // After `ComputeOnly` wait, an upcoming dispatch with known reads `{0x8000}` and EMPTY writes
+        // has `reads ∩ {0x7000} == empty` and `empty ∩ latched == empty` -> safely defers!
+        haz.title_wait(&narrow, WaitKind::ComputeOnly);
+        haz.set_upcoming(read_only_summary(&[0x8000], &[]));
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
     }
 }

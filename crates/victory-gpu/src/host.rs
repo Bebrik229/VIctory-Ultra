@@ -40,6 +40,7 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     pub(crate) device10: Option<ID3D12Device10>,
     pub(crate) casts_relaxed_formats: bool,
+    pub(crate) agility_cast_e5: bool,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -1193,10 +1194,18 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        match crate::streamline::device_shader_model(&device) {
+        let shader_model = crate::streamline::device_shader_model(&device);
+        let agility_cast_e5 =
+            casts_relaxed_formats && device10.is_some() && shader_model.is_some_and(|sm| sm >= (6, 8));
+        match shader_model {
             Some(sm) if sm >= crate::streamline::SHADER_MODEL_NEEDED => {
                 let runtime = crate::streamline::d3d12_core_path().map(|p| p.display().to_string());
-                tracing::info!(model = %format!("{}.{}", sm.0, sm.1), ?runtime, "host shader model");
+                tracing::info!(
+                    model = %format!("{}.{}", sm.0, sm.1),
+                    agility_cast_e5,
+                    ?runtime,
+                    "host shader model"
+                );
             }
             sm => tracing::error!(
                 model = %sm.map_or("unknown".to_owned(), |sm| format!("{}.{}", sm.0, sm.1)),
@@ -1246,6 +1255,7 @@ fn create() -> windows::core::Result<Host> {
             device,
             device10,
             casts_relaxed_formats,
+            agility_cast_e5,
             queue,
             fence,
             submitted: Mutex::new(0),
@@ -6576,6 +6586,7 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut backs_to_drop = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
@@ -6593,6 +6604,9 @@ impl Host {
                     for detached in &mut flight.lists {
                         detached.release_tables();
                     }
+                    if !flight.back.is_empty() {
+                        backs_to_drop.push(flight.back);
+                    }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -6605,6 +6619,9 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if !backs_to_drop.is_empty() {
+            crate::reaper::dispose(backs_to_drop);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
