@@ -3950,6 +3950,7 @@ struct Line {
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    signals_in_hand: Vec<(usize, u64)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
 }
@@ -3967,6 +3968,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     poke: false,
     landed: Vec::new(),
     in_hand: Vec::new(),
+    signals_in_hand: Vec::new(),
     landing: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
@@ -4405,12 +4407,15 @@ pub(crate) fn joins() -> (usize, usize) {
 }
 
 fn joins_asked() -> (usize, usize) {
-    static MOST: OnceLock<(usize, usize)> = OnceLock::new();
-    let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
-    if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
-    }
+    static ASKED: OnceLock<(Option<usize>, Option<usize>)> = OnceLock::new();
+    let of = |n: &str| std::env::var(n).ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let (ep, el) = *ASKED.get_or_init(|| (of("VICTORY_JOIN_PARTS"), of("VICTORY_JOIN_LISTS")));
+    let on = crate::queue::late_fence_join_active();
+    let lists = el.unwrap_or(if on { 64 } else { 48 }).max(1);
+    let parts = match crate::ab::pick("VICTORY_JOIN_PARTS") {
+        Some(ab) => if ab { 8 } else { 1 },
+        None => ep.unwrap_or(if on { 16 } else { 1 }).max(1),
+    };
     (parts, lists)
 }
 
@@ -4434,13 +4439,8 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     blocked_by(&joined, next, false).is_none()
 }
 
-/// Whether a bottom-of-pipe write of `list` meets `wait`.
-pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool {
-    let (address, bytes) = wait.place();
-    // The last write there says.
-    let deferred = list.deferred();
-    let last = deferred.writes.iter().rev().find(|(at, _, n)| *at < address + bytes && address < *at + *n);
-    matches!(last, Some((at, crate::queue::Written::Value(v), n)) if *at == address && *n >= bytes && wait.holds_for(*v))
+pub(crate) fn last_write_meets<'a>(lists: impl DoubleEndedIterator<Item = &'a HostList>, wait: &crate::list::ValueWait) -> Option<bool> {
+    lists.rev().find_map(|list| crate::queue::write_sequence_meets(list.deferred().writes.iter(), wait))
 }
 
 /// Lists and the order they run in.
@@ -4484,6 +4484,15 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
+}
+
+pub(crate) fn late_fence_known(fence: usize, value: u64) -> bool {
+    if !late() { return false; }
+    let l = line();
+    let met = l.signals_in_hand.iter().any(|&(f, v)| f == fence && v >= value)
+        || l.line.iter().any(|i| matches!(*i, Late::Signal(f, v) if f == fence && v >= value));
+    if met { crate::queue::note_late_fence_met(); }
+    met
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -4904,6 +4913,7 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
+                line.signals_in_hand = items.iter().filter_map(|l| if let &Late::Signal(f, v) = l { Some((f, v)) } else { None }).collect();
                 if card_steps::stage() > 0 {
                     line.landing = card_steps::writers(&items);
                 }
@@ -6612,11 +6622,13 @@ impl Host {
                 poke,
                 landed: kept,
                 in_hand,
+                signals_in_hand,
                 landing,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
+            signals_in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
             written.clear();
@@ -6997,6 +7009,7 @@ impl Host {
                 line.settling = true;
                 line.written.clear();
                 line.lists = 0;
+                line.signals_in_hand = line.line.iter().filter_map(|l| if let &Late::Signal(f, v) = l { Some((f, v)) } else { None }).collect();
                 std::mem::take(&mut line.line)
             };
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
@@ -7104,7 +7117,7 @@ impl Host {
                 FINISHED.store(last, Ordering::Release);
                 bury(last);
             }
-            line().landed.extend(landed);
+            { let mut l = line(); l.signals_in_hand.clear(); l.landed.extend(landed); }
         }
         if counted {
             self.log_messages();
@@ -8326,6 +8339,14 @@ impl HostList {
     /// How many deferred steps the list has queued.
     pub(crate) fn deferred_steps(&self) -> usize {
         self.deferred().copies.len()
+    }
+
+    pub(crate) fn has_gpu_write_at(&self, a: usize, n: usize) -> bool {
+        self.deferred().copies.iter().any(|s| match s {
+            &Step::GpuWrite(_, x, len) | &Step::Copy(x, _, len) => x < a + n && a < x + len,
+            Step::Placed(p) => p.dst < a + n && a < p.dst + p.len,
+            _ => false,
+        })
     }
 
     pub(crate) fn epoch(&self) -> u64 {

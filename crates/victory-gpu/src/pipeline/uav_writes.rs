@@ -6,7 +6,7 @@
 //! valid while distinguishing read-only UAVs and bounded counter root UAVs from
 //! unbounded buffer stores.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use victory_shader::gfx10::{Fields, NULL, Operand, decode};
 use victory_shader::ir::Exit;
@@ -32,8 +32,11 @@ pub(crate) struct KnownUavWrites {
     /// index, VGPR offset, or non-constant scalar offset).
     pub(crate) root_uavs: HashMap<u8, Option<u32>>,
     /// Statically addressed descriptor-table UAVs `(table_slot, table_offset_dwords)`
-    /// that may be written.
-    pub(crate) table_exact: BTreeSet<(u8, u32)>,
+    /// that may be written, mapped to an optional conservative exclusive byte
+    /// upper bound `Some(max_end)` relative to that descriptor view's base
+    /// address (`None` when any write uses `offen`, `idxen`, or a non-constant
+    /// scalar offset).
+    pub(crate) table_exact: BTreeMap<(u8, u32), Option<u32>>,
     /// Bitmask of descriptor-table root slots (`0..64`) that have at least one
     /// dynamically indexed buffer store or atomic.
     pub(crate) table_dynamic_slots: u64,
@@ -57,11 +60,25 @@ impl KnownUavWrites {
             .or_insert(bound);
     }
 
+    fn merge_table_exact(&mut self, slot: u8, dwords: u32, bound: Option<u32>) {
+        self.table_exact
+            .entry((slot, dwords))
+            .and_modify(|cur| {
+                *cur = match (*cur, bound) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            })
+            .or_insert(bound);
+    }
+
     fn merge_from(&mut self, other: Self) {
         for (slot, bound) in other.root_uavs {
             self.merge_root(slot, bound);
         }
-        self.table_exact.extend(other.table_exact);
+        for ((slot, dwords), bound) in other.table_exact {
+            self.merge_table_exact(slot, dwords, bound);
+        }
         self.table_dynamic_slots |= other.table_dynamic_slots;
     }
 }
@@ -90,7 +107,24 @@ impl UavWritePlan {
         match self {
             UavWritePlan::All => true,
             UavWritePlan::Known(k) => {
-                k.is_table_slot_dynamic(slot) || k.table_exact.contains(&(slot, table_offset_dwords))
+                k.is_table_slot_dynamic(slot) || k.table_exact.contains_key(&(slot, table_offset_dwords))
+            }
+        }
+    }
+
+    /// Conservative exclusive byte upper bound `Some(max_end)` relative to the
+    /// descriptor view's base address for statically written table entry
+    /// `(slot, table_offset_dwords)`, or `None` when unbounded / dynamic / `All`.
+    #[inline]
+    pub(crate) fn table_uav_bound(&self, slot: u8, table_offset_dwords: u32) -> Option<u32> {
+        match self {
+            UavWritePlan::All => None,
+            UavWritePlan::Known(k) => {
+                if k.is_table_slot_dynamic(slot) {
+                    None
+                } else {
+                    *k.table_exact.get(&(slot, table_offset_dwords)).unwrap_or(&None)
+                }
             }
         }
     }
@@ -105,14 +139,14 @@ impl UavWritePlan {
         }
     }
 
-    /// Sorted `table_offset_dwords` statically written in table `slot`.
-    pub(crate) fn exact_table_dwords(&self, slot: u8) -> Vec<u32> {
+    /// Sorted `(table_offset_dwords, write_max)` statically written in table `slot`.
+    pub(crate) fn exact_table_entries(&self, slot: u8) -> Vec<(u32, Option<u32>)> {
         match self {
             UavWritePlan::All => Vec::new(),
             UavWritePlan::Known(k) => k
                 .table_exact
                 .range((slot, 0)..=(slot, u32::MAX))
-                .map(|&(_, dwords)| dwords)
+                .map(|(&(_, dwords), &bound)| (dwords, bound))
                 .collect(),
         }
     }
@@ -253,7 +287,14 @@ pub(crate) fn analyze_program(native: &NativeProgram) -> UavWritePlan {
                                             let Some(dwords) = dwords else {
                                                 return UavWritePlan::All;
                                             };
-                                            known.table_exact.insert((rp.slot, dwords));
+                                            let bound = static_table_uav_bound(
+                                                soffset,
+                                                *offset,
+                                                *offen,
+                                                *idxen,
+                                                name,
+                                            );
+                                            known.merge_table_exact(rp.slot, dwords, bound);
                                         } else {
                                             if rp.slot >= 64 {
                                                 return UavWritePlan::All;
@@ -299,6 +340,23 @@ fn static_root_uav_bound(
     address
         .offset
         .checked_add(soff_const)?
+        .checked_add(u32::from(inst_offset))?
+        .checked_add(width)
+}
+
+fn static_table_uav_bound(
+    soffset: &Operand,
+    inst_offset: u16,
+    offen: bool,
+    idxen: bool,
+    opcode_name: &str,
+) -> Option<u32> {
+    if idxen || offen {
+        return None;
+    }
+    let soff_const = const_soffset(soffset)?;
+    let width = store_width_bytes(opcode_name);
+    soff_const
         .checked_add(u32::from(inst_offset))?
         .checked_add(width)
 }
@@ -520,9 +578,47 @@ mod tests {
         };
         assert!(k.root_uavs.is_empty());
         assert_eq!(k.table_dynamic_slots, 0);
-        assert_eq!(k.table_exact, BTreeSet::from([(2, 4)]));
+        assert_eq!(k.table_exact, BTreeMap::from([((2, 4), None)]));
         assert!(!plan.is_table_uav_written(2, 0));
         assert!(plan.is_table_uav_written(2, 4));
+        assert_eq!(plan.table_uav_bound(2, 4), None);
+    }
+
+    #[test]
+    fn static_table_uav_constant_offset_is_bounded_and_merges_conservatively() {
+        // Table at root slot 2 in s0:
+        // - Descriptor at byte offset 0 (`dwords = 0`): constant-offset atomic at +0 (`8`) and store_dwordx4 at +16 (`32`) -> `Some(32)`
+        // - Descriptor at byte offset 32 (`dwords = 8`): constant-offset store at +0 (`8`) AND VGPR-offset (`offen`) store -> `None`
+        let mut words = vec![
+            sop1_mov(2, 0),
+            sop1_mov(3, 128),
+        ];
+        words.extend(smem_load_dwordx4(4, 2, NULL, 0));
+        words.extend(smem_load_dwordx4(8, 2, NULL, 32));
+        // buffer_atomic_add v1, off, s[4:7], 0 offset:0
+        words.extend(mubuf(0x032, 1, 0, 4, 128, 0, false, false));
+        // buffer_store_dwordx4 v[4:7], off, s[4:7], 0 offset:16 -> 16 + 16 = 32
+        words.extend(mubuf(0x01e, 4, 0, 4, 128, 16, false, false));
+        // buffer_store_dword v1, off, s[8:11], 0 offset:0 -> 8
+        words.extend(mubuf(0x01c, 1, 0, 8, 128, 0, false, false));
+        // buffer_store_dword v1, v0, s[8:11], 0 offen -> unbounded None
+        words.extend(mubuf(0x01c, 1, 0, 8, 128, 0, true, false));
+        words.push(S_ENDPGM);
+
+        let prog = cs_program(1, vec![root_table(2, 0)], &words);
+        let plan = analyze_programs(&[prog]);
+        assert_eq!(plan.table_uav_bound(2, 0), Some(32));
+        assert_eq!(plan.table_uav_bound(2, 8), None);
+        assert_eq!(plan.exact_table_entries(2), vec![(0, Some(32)), (8, None)]);
+
+        // Dynamic table slot forces `table_uav_bound` to `None` even if `table_exact` had a bound.
+        let UavWritePlan::Known(mut k) = plan else {
+            panic!("expected Known");
+        };
+        k.table_dynamic_slots |= 1u64 << 2;
+        let dyn_plan = UavWritePlan::Known(k);
+        assert_eq!(dyn_plan.table_uav_bound(2, 0), None);
+        assert_eq!(UavWritePlan::All.table_uav_bound(2, 0), None);
     }
 
     #[test]

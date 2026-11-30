@@ -9,6 +9,8 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 mod behind;
+#[cfg(windows)]
+pub(crate) use behind::{late_fence_join_active, note_late_fence_met, write_sequence_meets};
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -342,7 +344,7 @@ pub(crate) fn release_held(all: bool) {
                 match held.first() {
                     None => break,
                     Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                        if !all && !fence_met(fence, value) =>
                     {
                         break;
                     }
@@ -490,6 +492,12 @@ pub(crate) fn behind_line(frames: f64) {
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
     wait.met() || (crate::host::late() && crate::host::late_met(wait))
+}
+
+#[cfg(windows)]
+fn fence_met(fence: usize, value: u64) -> bool {
+    crate::fence::completed(fence as This) >= value
+        || (behind::late_fence_join_active() && crate::host::late_fence_known(fence, value))
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -768,7 +776,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
+            let behind = !held.is_empty() || !fence_met(fence as usize, value);
             if behind && waits() {
                 held.push(Held::Wait(fence as usize, value));
             }

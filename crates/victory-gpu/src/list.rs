@@ -134,6 +134,10 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// Bottom-of-pipe writes recorded into the current open `host` part, for
+    /// intra-list `write -> wait` cut elision (`VICTORY_LATE_FENCE_JOIN`).
+    #[cfg(windows)]
+    pending_writes: std::sync::Mutex<Vec<(usize, usize, Written)>>,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -790,6 +794,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        pending_writes: std::sync::Mutex::new(Vec::new()),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -849,6 +855,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.pending_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -2482,6 +2489,24 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
+#[cfg(windows)]
+static ELIDED_LIST_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn take_elided_list_cuts() -> u64 {
+    ELIDED_LIST_CUTS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) const fn test_value_wait(address: u64, comparison: u32, reference: u64, wide: bool) -> ValueWait {
+    ValueWait {
+        address,
+        comparison,
+        reference,
+        wide,
+    }
+}
+
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
     let wait = ValueWait {
         address,
@@ -2509,9 +2534,72 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             )
         });
     }
-    // The list is cut here, and the wait stands before what follows.
+    // The list is cut here, unless a prior bottom-of-pipe write in this same
+    // open part already satisfies `wait` with no intervening GPU write there.
     #[cfg(windows)]
     if crate::queue::cuts() {
+        if !this.is_null() && crate::queue::late_fence_join_active() {
+            // SAFETY: one of our lists, recorded by one thread at a time.
+            let list_obj = unsafe { &*this.cast::<List>() };
+            let (at, bytes) = wait.place();
+            let met_by_pending = if at != 0 {
+                let pending = list_obj.pending_writes.lock().unwrap_or_else(|e| e.into_inner());
+                pending
+                    .iter()
+                    .rev()
+                    .find(|&&(w_at, w_bytes, _)| w_at < at + bytes && at < w_at + w_bytes)
+                    .is_some_and(|&(w_at, w_bytes, what)| {
+                        matches!(what, Written::Value(v) if w_at == at && w_bytes >= bytes && wait.holds_for(v))
+                    })
+            } else {
+                false
+            };
+            if met_by_pending
+                && let Some(host) = list_obj.host.as_ref()
+                && !host.has_gpu_write_at(at, bytes)
+            {
+                with_state(this, |_, state| state.synced());
+                host.clear_uav_dirty();
+                if crate::host::narrow::supported() == Some(true)
+                    && let Some(list7) = host.list.list7()
+                {
+                    use windows::Win32::Graphics::Direct3D12::{
+                        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
+                        D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_GLOBAL, D3D12_GLOBAL_BARRIER,
+                    };
+                    host.list.full_wait(true);
+                    let global = [D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                    }];
+                    let group = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 {
+                            pGlobalBarriers: global.as_ptr(),
+                        },
+                    };
+                    // SAFETY: open command list; `global` lives across `Barrier`.
+                    unsafe { list7.Barrier(&[group]) };
+                } else {
+                    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                    host.list.full_wait(false);
+                    // SAFETY: same layout; null UAV barrier.
+                    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                    // SAFETY: open command list.
+                    unsafe { host.list.raw().ResourceBarrier(&[barrier]) };
+                }
+                ELIDED_LIST_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+        if !this.is_null() {
+            // SAFETY: one of our lists, recorded by one thread at a time.
+            let list_obj = unsafe { &*this.cast::<List>() };
+            list_obj.pending_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         cut(this, wait);
         return;
     }
@@ -3753,6 +3841,7 @@ fn value_written(this: This, address: u64, value: u64) {
             return;
         };
         current.close();
+        list.pending_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(done) = list.host.replace(fresh) {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
@@ -3777,6 +3866,13 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
         list.defer_write(address as *mut u8, what, bytes);
+        // SAFETY: `host_list(this)` returned `Some`, so `this` is a live `List`.
+        let list_obj = unsafe { &*this.cast::<List>() };
+        list_obj
+            .pending_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((address as usize, bytes, what));
         return;
     }
     let _ = this;
