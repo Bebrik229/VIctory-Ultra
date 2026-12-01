@@ -77,8 +77,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
                 0
             } else if pressure {
                 1
+            } else if crate::residency::limited_host_ram() {
+                // 32 GB of RAM or less: two (DoubleGhosty/cool_fox 2c7a83fd8, #150, GPL-3.0-or-later).
+                2
             } else {
-                limit
+                // No more than its own count: `limit` is the card's (up to 4 GiB),
+                // and staging blocks are the PC's memory.
+                STAGING_KEPT.min(limit)
             };
             pool.reclaim(tick, staging_limit, true)
         }
@@ -934,6 +939,11 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
         || true,
         || Ripe::ALL,
         || {
+            if kind == CpuBuffer::Upload
+                && let Some(heap) = crate::nvapi::create_upload_heap(device, BLOCK)
+            {
+                return Some(heap);
+            }
             let properties = match kind {
                 CpuBuffer::Upload => D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_UPLOAD,

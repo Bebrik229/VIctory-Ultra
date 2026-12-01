@@ -154,7 +154,12 @@ impl CardTable {
         label: &str,
         init: impl FnOnce(*mut u8, usize),
     ) -> Option<Self> {
-        let (staging, ptr) = host.upload_buffer(bytes)?;
+        let (staging, ptr) = if !mirror {
+            host.mapped_card_buffer(bytes, false)
+                .or_else(|| host.upload_buffer(bytes))?
+        } else {
+            host.upload_buffer(bytes)?
+        };
         init(ptr, bytes as usize);
         let card = if mirror { host.uav_buffer(bytes) } else { None };
         // SAFETY: live D3D12 buffer resources.

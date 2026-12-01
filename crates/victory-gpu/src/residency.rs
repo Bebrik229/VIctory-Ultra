@@ -114,6 +114,11 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
+    // Under host memory pressure no new staging blocks outside the bake
+    // (DoubleGhosty/cool_fox 2c7a83fd8, #150, GPL-3.0-or-later).
+    if pressured() && !bake {
+        return false;
+    }
     has_growth_reserve(sample_commit(now), bake)
 }
 

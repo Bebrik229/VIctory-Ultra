@@ -2880,7 +2880,9 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
+        // Under host memory pressure idle textures go without a card-budget cap
+        // (DoubleGhosty/cool_fox 2c7a83fd8, #150, GPL-3.0-or-later).
+        Some([budget, used, ..]) if keep && !crate::residency::pressured() => {
             let used = used
                 .saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()))
                 .saturating_add(crate::shadow::card_room_kept())

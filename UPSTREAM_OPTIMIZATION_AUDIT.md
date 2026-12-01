@@ -213,3 +213,29 @@ WIDE is **−0.6 fps (−2.3 %)** on RTX 5070 despite 22–43 % fewer DXIL load 
 - 0 shader translations / pipeline compiles in the last 10 min (`compiling=0.0 q=0`) → warmed cache `cache-audit-sh` (3580/3580, `warm --used`) works.
 - Freezes = 120–218 ms spikes (`prep_ms` up to 159 ms) driven by **memory pressure**: `shared=9567 MB` (vs 7.4 GB without FG), host **free RAM 1.1 GB / 32 GB**, `victory` WS 15.8 GB, `tex_wait=43036`, `gpu_busy=65–68%` (`CPU-SUBMIT-STARVING-GPU`). Each >100 ms frame resets the DLSS-FG frame timer (streamline `dlfgPresent.cpp:1323`).
 - Confirms P5b priority: shrinking the 7–9.6 GB `shared` spill is the #1 lever for both native FPS and stutter.
+
+---
+
+## 10. Batch P5b-1 (2026-12-01) — Memory Census, Resolution-Scaling Wall, NVAPI ReBAR Upload & Double-Ask Fix
+
+### Resolution-scaling wall (RTX 5070 12 GB, native lossless)
+Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms`, `gpu=80.1%` -> **28.2 ms GPU**) vs `diag-scale10-A1` (`Scale=1.0`, 2560x1440: `p50=38.8 ms`, `gpu=95.8%` -> **37.2 ms GPU**):
+- `T_GPU(Scale) ≈ 25.2 ms (resolution-independent) + 12.0 ms * Scale^2`.
+- Native 1440p pixel-scaling shading is only ~12.0 ms (fits 60 FPS / 16.67 ms); the wall is **25.2 ms of resolution-independent GPU overhead** (PCIe `shared` reads/page faults, 623 global GPU barriers/f, and our card passes).
+
+### Diagnostics census (`p5b-memcensus`, `--features diagnostics`, `VICTORY_MEMORY_CATEGORIES=1`, Settle=480)
+- `shared` (`NON_LOCAL` PCIe sysmem) breakdown: `6489` alive shadows (`5400 MB`), of which **`2742` `LOOSE` windows outside buffers = `4334 MB`** lying over only **`2500 MB`** of title memory (`1834 MB` pure overlap duplication).
+- Win11 23H2 (`22631.6936`, WDDM 3.1) rejects `D3D12_HEAP_TYPE_GPU_UPLOAD` (`GPUUploadHeapSupported=false`) even though RTX 5070 has full 16 GiB BAR1.
+- **NVAPI breakthrough:** dynamic `nvapi64.dll` (`NvAPI_D3D12_QueryCpuVisibleVidmem` reports `16352 MiB` total, `16256 MiB` free) creates `UPLOAD` committed buffers (`NV_D3D12_RESOURCE_FLAG_CPUVISIBLE_VIDMEM=2`) and `UPLOAD` placed heaps (`NV_D3D12_HEAP_FLAG_CPUVISIBLE_VIDMEM=1`) directly in **local GDDR7 (`local_delta=size, nonlocal_delta=0`)**. Hard constraint: `ALLOW_UNORDERED_ACCESS` is unsupported on NVAPI `UPLOAD` resources; they stay in `GENERIC_READ`.
+- **P3b double-`ask` bug found:** `host.rs` threw away `ask_cached` + `walked` when `own.is_some() && walked.is_some()` while `ask_job` was in flight, forcing a synchronous second `ask_once_submission` (`7.4 ms` write-watch after `4.9 ms` `ahead.part(12)`).
+
+### Implemented in Batch P5b-1
+| Item | Source / Attribution | Files | Verification |
+|---|---|---|---|
+| NVAPI CPU-visible GDDR7 uploader (`SLOT_REMAP` + `SLOT_STRIDES` + `pool::CpuBuffer::Upload` heaps) | Original architectural impl (`nvapi64.dll`) | `nvapi.rs`, `lib.rs`, `host.rs`, `card_tables.rs`, `pool.rs` | `nvapi::tests` 1/1 ok (`+64 MiB` local, `0` non-local); live log: `upload buffers=2 (16 MiB)`, `upload heaps=16 (1024 MiB)` |
+| Staging pressure cap (`allow_staging_growth`, `let_go_idle`, `limited_host_ram()` cap=2) | `DoubleGhosty/cool_fox` `2c7a83fd8` (#150, GPL-3.0-or-later) | `pool.rs`, `residency.rs`, `resource.rs` | `residency::tests` 4/4 ok; free host RAM `+2.4 GB` (`321 MB -> 2751 MB`) |
+| Remove redundant double `ask_once_submission` + settle-before-ask ordering | Local bugfix on P3b `57455854` | `host.rs` | `host::walk::tests` 5/5 ok; `cpu_prep_ms` `20.5 -> 19.2 ms` (`17.8 ms` steady) |
+
+- **Benchmark `p5b1-nvapi-askfix-ab1` (`Settle=35, Measure=45`, lossless PNG verified `1,738,274 B`, `exit=0`):**
+  - `fps avg 25.64` (24.77–26.31, `draws=6109`) vs `p5b-base-ab2` `25.91` (`draws=5857`), `p50=37.5 vs 37.5 ms`, `prep=19.2–17.8 ms` (down from `20.5 ms`), `free RAM=2751 MB` (up from `321 MB`), `shared=6845 MB` (4.3 GB `LOOSE` windows still in `shared` -> target of Batch P5b-2).
+

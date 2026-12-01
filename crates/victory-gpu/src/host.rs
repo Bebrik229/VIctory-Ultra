@@ -7587,7 +7587,11 @@ impl Host {
             if late_free_present() && now > SWEPT.load(Ordering::Relaxed) + sweep_every {
                 // With the present sent ahead nothing else brings a moment
                 // with nothing in the air: one is made for the sweep.
+                if let Some(job) = ask_job.take() {
+                    job.finish();
+                }
                 self.settle(&mut submitted, WHY_SYNC);
+                settled_before_ask = true;
                 if upcheck::on() {
                     upcheck::at_rest(self);
                 }
@@ -7613,11 +7617,9 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        if own.is_some() && walked.is_some() {
-            batch = Batch::default();
-            walked = None;
-            ask_cached = None;
-        }
+        // `own.list()` (when `card_steps` runs) carries no deferred `Refresh`/`GpuWrite`/`Texture`
+        // steps and shifts `parts` by +1 only for itself, so `batch`/`walked`/`ask_cached`
+        // gathered ahead of `card_steps` remain exact (avoiding a duplicate `ask_once_submission`).
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -13193,6 +13195,13 @@ impl Host {
     /// mapping crosses the bus a few bytes at a time.
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
+            if !written
+                && let Some(made) = crate::nvapi::create_upload_buffer(&self.device, size)
+            {
+                MADE[4].fetch_add(1, Ordering::Relaxed);
+                MADE[5].fetch_add(size, Ordering::Relaxed);
+                return Some(made);
+            }
             return None;
         }
         MADE[4].fetch_add(1, Ordering::Relaxed);
