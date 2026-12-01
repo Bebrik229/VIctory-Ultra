@@ -1212,13 +1212,16 @@ fn create() -> windows::core::Result<Host> {
                 "host shader model below 6.6: place Agility SDK D3D12\\D3D12Core.dll beside victory.exe"
             ),
         }
+        prio::process_class();
         let queue: ID3D12CommandQueue = match crate::streamline::device_made(&device) {
             Some(queue) => queue,
             None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                Priority: prio::drawing_queue(),
                 ..Default::default()
             })?,
         };
+        crate::trim::start();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -2788,10 +2791,6 @@ fn trim_spare_chunks() {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    // g6-vt4: let go on a thread of its own, not in the sweep on the
-    // submitting thread: hundreds of MB of host resources released at once
-    // stood in a frame's way for up to 194 ms (run sweep-time-20261127-201912,
-    // the PC's memory pressured from frame 1904 on, so every second).
     if std::thread::Builder::new().name("victory-trim".into()).spawn(move || drop(freed)).is_err() {
         // (no thread: freed here, as before)
     }
@@ -3598,6 +3597,34 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+    }
+
+    /// Extracts resource-owning fields for retirement while keeping the list's
+    /// warm hash-set and hash-map allocations intact for the next recording.
+    fn take_for_retirement(&mut self) -> Self {
+        self.retire_pooled_uavs();
+        let mut out = Self::default();
+        out.copies = std::mem::take(&mut self.copies);
+        out.uploads = std::mem::take(&mut self.uploads);
+        out.plane_uploads = std::mem::take(&mut self.plane_uploads);
+        out.upload_bytes = std::mem::replace(&mut self.upload_bytes, 0);
+        out.kept = std::mem::take(&mut self.kept);
+        out.backs = std::mem::take(&mut self.backs);
+        out.back_leases = std::mem::take(&mut self.back_leases);
+        out.texture_backs = std::mem::take(&mut self.texture_backs);
+        out.between_uavs = std::mem::take(&mut self.between_uavs);
+        out.retired_uavs = std::mem::take(&mut self.retired_uavs);
+        self.bound.clear();
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.textures.clear();
+        self.writes.clear();
+        self.back_regions.clear();
+        self.back_wanted.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
+        out
     }
 }
 
@@ -5198,6 +5225,7 @@ pub(crate) mod passtime;
 mod panel;
 mod place;
 mod prelude_pool;
+pub(crate) mod prio;
 mod uav_pool;
 pub(crate) use uav_pool::{allocator_trim, leave_uav_pool};
 pub(crate) mod rec;
@@ -8268,10 +8296,14 @@ impl HostList {
     }
 
     /// Moves the completed recording's resource references into the
-    /// retirement queue before the list and allocator are reset.
+    /// retirement queue before the list and allocator are reset, keeping
+    /// per-list hash-table allocations warm.
     pub(crate) fn take_landed_objects(&mut self) -> LandedObjects {
-        let mut deferred = std::mem::take(self.deferred.get_mut().unwrap_or_else(|e| e.into_inner()));
-        deferred.retire_pooled_uavs();
+        let deferred = self
+            .deferred
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_for_retirement();
         LandedObjects {
             _deferred: deferred,
             _states: std::mem::take(self.states.get_mut().unwrap_or_else(|e| e.into_inner())),
@@ -12311,6 +12343,7 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
             uav_pool::line(frames);
+            crate::trim::line();
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

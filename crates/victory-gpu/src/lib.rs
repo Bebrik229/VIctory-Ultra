@@ -118,6 +118,8 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod trim;
 
 /// The F1 settings menu is shown (`host/menu.rs`): meanwhile the title gets no
 /// keyboard, stand-in pad or mouse look (read by the HLE input module).
