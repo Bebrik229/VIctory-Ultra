@@ -3084,14 +3084,20 @@ mod enhanced_barrier {
         } else {
             raw_access
         };
-        // Indirect clamp compute shaders read indirect buffers as SRVs in compute shading.
+        // Indirect clamp compute shaders read indirect buffers as SRVs in compute shading
+        // (and mesh amplification shaders in pre-rasterization when `VICTORY_MESH_AMPLIFY` is on).
+        let amp_sync = if crate::pipeline::host::amplify() {
+            SYNC_VERTEX_SHADING
+        } else {
+            0
+        };
         if (sync & SYNC_EXECUTE_INDIRECT) != 0 && (sync & SYNC_ALL) == 0 {
-            sync |= SYNC_COMPUTE_SHADING;
+            sync |= SYNC_COMPUTE_SHADING | amp_sync;
         }
         if access != ACCESS_COMMON && (access & ACCESS_INDIRECT_ARGUMENT) != 0 {
             access |= ACCESS_SHADER_RESOURCE;
             if (sync & SYNC_ALL) == 0 {
-                sync |= SYNC_COMPUTE_SHADING;
+                sync |= SYNC_COMPUTE_SHADING | amp_sync;
             }
         }
         if !is_buf_access_compatible(sync, access) {
@@ -3174,7 +3180,12 @@ mod enhanced_barrier {
             access |= ACCESS_STREAM_OUTPUT;
         }
         if (state & 0x200) != 0 {
-            sync |= SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING;
+            let amp_sync = if crate::pipeline::host::amplify() {
+                SYNC_VERTEX_SHADING
+            } else {
+                0
+            };
+            sync |= SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING | amp_sync;
             access |= ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE;
         }
         if (state & 0x400) != 0 {
@@ -3266,6 +3277,12 @@ mod enhanced_barrier {
         sync_before: u32,
         access_before: u32,
     ) -> crate::host::narrow::WaitKind {
+        if (sync_before & SYNC_EXECUTE_INDIRECT) != 0
+            && (access_before == ACCESS_COMMON || (access_before & ACCESS_INDIRECT_ARGUMENT) != 0)
+            && crate::pipeline::host::amplify()
+        {
+            return crate::host::narrow::WaitKind::GraphicsAll;
+        }
         if (sync_before & !NON_GRAPHICS_SYNC) == 0 {
             crate::host::narrow::WaitKind::ComputeOnly
         } else if (sync_before & !(NON_GRAPHICS_SYNC | SHADER_GRAPHICS_SYNC)) == 0
@@ -5089,6 +5106,7 @@ mod native_barrier_tests {
             D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
             D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_NONE,
+            D3D12_BARRIER_SYNC_VERTEX_SHADING,
         };
 
         // NO_ACCESS forces Sync = NONE regardless of raw_sync, and SYNC_NONE forces NO_ACCESS.
@@ -5118,14 +5136,21 @@ mod native_barrier_tests {
             )
         );
 
-        // Indirect argument also includes compute SRV for indirect clamp shaders.
+        // Indirect argument also includes compute SRV (plus pre-rasterization SRV when `amplify()` is on).
+        let expected_amp = if crate::pipeline::host::amplify() {
+            D3D12_BARRIER_SYNC_VERTEX_SHADING
+        } else {
+            D3D12_BARRIER_SYNC_NONE
+        };
         assert_eq!(
             map_buffer_sync_access(
                 D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32,
                 D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32
             ),
             (
-                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+                    | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                    | expected_amp,
                 D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
             )
         );
@@ -5252,33 +5277,33 @@ mod native_barrier_tests {
         ));
 
         buf.resource = fake_buf;
-        let eight = [buf; 8];
-        let g_eight = [EnhancedBarrierGroup {
+        let full = [buf; 32];
+        let g_full = [EnhancedBarrierGroup {
             kind: TYPE_BUFFER,
-            num_barriers: 8,
-            barriers: eight.as_ptr().cast(),
+            num_barriers: 32,
+            barriers: full.as_ptr().cast(),
         }];
         assert!(matches!(
-            scan_thin_with(1, g_eight.as_ptr().cast(), true),
-            ThinBarrierSync::Targeted { buf_len: 8, .. }
+            scan_thin_with(1, g_full.as_ptr().cast(), true),
+            ThinBarrierSync::Targeted { buf_len: 32, .. }
         ));
         assert!(matches!(
-            scan_with(1, g_eight.as_ptr().cast(), false, true),
-            GroupSync::Targeted { buf_len: 8, .. }
+            scan_with(1, g_full.as_ptr().cast(), false, true),
+            GroupSync::Targeted { buf_len: 32, .. }
         ));
 
-        let nine = [buf; 9];
-        let g_nine = [EnhancedBarrierGroup {
+        let over = [buf; 33];
+        let g_over = [EnhancedBarrierGroup {
             kind: TYPE_BUFFER,
-            num_barriers: 9,
-            barriers: nine.as_ptr().cast(),
+            num_barriers: 33,
+            barriers: over.as_ptr().cast(),
         }];
         assert_eq!(
-            scan_thin_with(1, g_nine.as_ptr().cast(), true),
+            scan_thin_with(1, g_over.as_ptr().cast(), true),
             ThinBarrierSync::Global
         );
         assert!(matches!(
-            scan_with(1, g_nine.as_ptr().cast(), false, true),
+            scan_with(1, g_over.as_ptr().cast(), false, true),
             GroupSync::Global
         ));
     }

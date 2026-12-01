@@ -276,6 +276,9 @@ thread_local! {
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// While a mesh draw through the pipeline's amplified twin is prepared
+    /// (`State::amplified`): `State::bind` sets the twin.
+    static AMPLIFIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -2759,7 +2762,8 @@ impl State {
     ) -> crate::host::hazard::AccessSummary {
         use crate::host::hazard::AccessSummary;
         use victory_shader::emit::{
-            SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK,
+            SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP, SLOT_STRIDES,
+            SLOT_TABLE_STRIDES, SLOT_WALK,
         };
         if crate::pipeline::is_builder(self.pipeline as This) {
             return AccessSummary::opaque();
@@ -2885,7 +2889,11 @@ impl State {
             if !summary.reads.opaque_buf {
                 for (views, is_srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                     for &(slot, _) in views {
-                        if is_srv && (slot == SLOT_TABLE_STRIDES || slot == SLOT_REMAP) {
+                        if is_srv
+                            && (slot == SLOT_TABLE_STRIDES
+                                || slot == SLOT_REMAP
+                                || slot == SLOT_CODE_TABLE)
+                        {
                             continue;
                         }
                         if let Some(&Root::View(address)) = roots.get(usize::from(slot))
@@ -3149,7 +3157,11 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) {
             return None;
         }
-        if self.host_pipeline != p.pso.as_raw() as usize
+        let pso = match &p.amplified {
+            Some(a) if AMPLIFIED.get() => &a.pso,
+            _ => &p.pso,
+        };
+        if self.host_pipeline != pso.as_raw() as usize
             || self.host_roots[usize::from(compute)] != p.root.as_raw() as usize
             || !self.host_heaps_set
             || self.host_heaps != self.heaps
@@ -3221,7 +3233,7 @@ impl State {
         }
         Some(BindKey {
             epoch: list.epoch(),
-            pso: p.pso.as_raw() as usize,
+            pso: pso.as_raw() as usize,
             compute,
             uav_write_mask: uav_write_mask(),
             heaps: self.heaps,
@@ -3320,12 +3332,19 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        // A mesh draw through the twin with an amplification stage
+        // (`State::amplified`) sets that twin; the two share the root
+        // signature, so the bindings below serve either.
+        let pso = match &p.amplified {
+            Some(a) if AMPLIFIED.get() => &a.pso,
+            _ => &p.pso,
+        };
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, pso, &p.root);
         }
         // Stages reading different lengths of the same native table share
         // its largest snapshot. Resource readiness remains stage-specific.
@@ -3464,6 +3483,22 @@ impl State {
                                 }
                             },
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_CODE_TABLE {
+                        // Ours: the program's constant table, made with the
+                        // pipeline and kept for the process
+                        // (provenance: DoubleGhosty/cool_fox 1178d2eaa, zeeboguy, GPL-3.0-or-later).
+                        if !self.same_root(compute, param, GivenRoot::View(1, stage.code_table)) {
+                            // SAFETY: an open list; the table is never freed.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, stage.code_table);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, stage.code_table);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -5521,12 +5556,128 @@ impl State {
         }
     }
 
+    /// A mesh draw through the pipeline's twin with an amplification stage
+    /// (`crate::pipeline::host::Amplified`): the title's record at `record`
+    /// (a host copy and its offset), bounded and charged to the list's
+    /// budget by the stage, or `direct` groups. False if it cannot run so
+    /// (no twin, an unaligned record, no budget): the caller goes the
+    /// plain way
+    /// (provenance: Biskwit/VIctory-reloaded 9e9415830, Biskwit, GPL-3.0-or-later).
+    fn amplified(
+        &mut self,
+        list: &HostList,
+        record: Option<(&ID3D12Resource, u64)>,
+        direct: u32,
+    ) -> bool {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        let Some(a) = &p.amplified else {
+            return false;
+        };
+        if record.is_some_and(|(_, offset)| !offset.is_multiple_of(4)) {
+            return false;
+        }
+        let Some(budget) = list.budget() else {
+            return false;
+        };
+        if let Some((buffer, _)) = record
+            && !crate::host::narrow::kept()
+            && list.is_uav_dirty()
+            && (crate::list::barrier_test() & 2 == 0)
+        {
+            if crate::list::native_barriers() {
+                let b = [crate::host::uav_barrier_for(buffer)];
+                crate::list::count_barrier_targeted(1);
+                // SAFETY: open command list and live argument buffer.
+                unsafe { list.list.barriers(&b) };
+            } else {
+                let null = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                // SAFETY: open command list.
+                unsafe { list.list.barriers(&[null]) };
+                list.clear_uav_dirty();
+            }
+        }
+        struct ResetAmplified;
+        impl Drop for ResetAmplified {
+            fn drop(&mut self) {
+                AMPLIFIED.set(false);
+            }
+        }
+        AMPLIFIED.set(true);
+        let guard = ResetAmplified;
+        let prepared = self.prepare_for(list, false, true);
+        drop(guard);
+        if !prepared {
+            return false;
+        }
+        if record.is_some() {
+            list.list.before_draw(true, pipeline_writes_uav(p));
+        }
+        let Some(l6) = list.list.list6() else {
+            return false;
+        };
+        // SAFETY: a live buffer (`args.refresh` or `budget_resource` holds it on `list`).
+        let at = record.map_or(budget, |(buffer, offset)| unsafe {
+            buffer.GetGPUVirtualAddress() + offset
+        });
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("mesh {direct} amplified"), false));
+        #[cfg(feature = "diagnostics")]
+        {
+            let (kind, count) = if record.is_some() {
+                (10, 1)
+            } else {
+                (crate::host::indirects::DIRECT, direct)
+            };
+            list.ran_indirect(a.pso.as_raw() as usize, &p.name, kind, count, &self.user);
+        }
+        self.mesh_scissor(list, true);
+        let timed = draw_span(list, Some(p));
+        let l = list.list.raw();
+        // SAFETY: an open list with graphics root signature and amplified mesh PSO
+        // set; `a.record`, `a.budget`, and `a.direct` belong to the shared root
+        // signature (`AMPLIFY_SPACE`); `args` and `budget` are kept alive by `list`.
+        unsafe {
+            l.SetGraphicsRootShaderResourceView(a.record, at);
+            l.SetGraphicsRootUnorderedAccessView(a.budget, budget);
+            l.SetGraphicsRoot32BitConstant(a.direct, direct, 0);
+            l6.DispatchMesh(1, 1, 1);
+        }
+        crate::host::passtime::end(l, timed, 1);
+        self.mesh_scissor(list, false);
+        self.drew(list, Some(p));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // (0 groups go the plain way: to the stage, 0 means a record.)
+        if x != 0
+            && crate::pipeline::host::amplify_takes().0
+            && mesh_test() != 1
+            && mesh_kept(self.pipeline)
+        {
+            if x > 65_535 {
+                once!(x, "a mesh dispatch of more groups than the host takes: cut");
+            }
+            if self.amplified(list, None, x) {
+                return;
+            }
+        }
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -7234,6 +7385,31 @@ impl State {
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
+        }
+        // A mesh draw of one record through the pipeline's amplified twin:
+        // the record is read, bounded and charged where the title keeps it,
+        // with no clamp pass of ours ahead of the draw
+        // (provenance: Biskwit/VIctory-reloaded 9e9415830, Biskwit, GPL-3.0-or-later).
+        if kind == MESH
+            && max == 1
+            && count.is_none()
+            && stride >= 12
+            && crate::pipeline::host::amplify_takes().1
+            && p.amplified.is_some()
+        {
+            let offset = args.offset(arguments);
+            if offset.is_multiple_of(4)
+                && offset.checked_add(12).is_some_and(|end| end <= args.width())
+            {
+                self.synced();
+                list.list.before_draw(true, pipeline_writes_uav(p));
+                args.refresh(list, arguments, len);
+                self.march(list, p);
+                if self.amplified(list, Some((&args.buffer, offset)), 0) {
+                    self.window = None;
+                    return true;
+                }
+            }
         }
         if kind == MESH && max == 1 && count.is_none() && mesh_direct() {
             let offset = args.offset(arguments);

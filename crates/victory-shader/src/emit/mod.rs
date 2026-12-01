@@ -98,8 +98,12 @@ mod intersect_tests;
 pub mod host;
 mod idiom;
 mod link;
+#[cfg(all(test, windows))]
+mod lds_sub_tests;
 mod lower;
 mod own_bits;
+#[cfg(test)]
+mod p4_tests;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
@@ -135,10 +139,11 @@ pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_vi
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP,
     SLOT_REMAP_COUNT, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, fast_wave_base, raw_views, set_raw_views, set_view_heap_limit, slot_remap, view_heap_limit,
+    code_table_private, constants_raw, fast_wave_base, raw_views, set_raw_views, set_view_heap_limit, slot_remap, view_heap_limit,
 };
 
 /// Whether programs that reach memory by address (ray tracing and what
@@ -490,7 +495,150 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(u8::from(shader::code_table_private()));
+    let p4_bits: u16 = u16::from(opt_narrow64_bits_on())
+        | (u16::from(opt_dead_lds_barriers_on()) << 1)
+        | (u16::from(opt_cbv_dynamic_rows_on()) << 2)
+        | (u16::from(opt_norm_first_bit_on()) << 3)
+        | (u16::from(opt_mesh_uniform_on()) << 4)
+        | (u16::from(opt_mesh_exchange_on()) << 5)
+        | (u16::from(opt_mesh_counts_on()) << 6)
+        | (u16::from(legacy_short_on()) << 7)
+        | (u16::from(ms_exchange_on()) << 8);
+    out.extend_from_slice(&p4_bits.to_le_bytes());
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_DEAD_LDS_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_CBV_DYNAMIC_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_NORM_FIRST_BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_MESH_UNIFORM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_MESH_EXCHANGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_MESH_COUNTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_LEGACY_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_MS_EXCHANGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant
+/// 64-bit shifts into 32-bit ops, narrows single-direction 64->32 truncations,
+/// and elides bounds clamps/masks proven redundant by known bits.
+/// (provenance: antocorvo3000/SixPort b5bfbcdb7, Antonio Corvino, GPL-3.0-or-later)
+pub fn opt_narrow64_bits_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_NARROW64_BITS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_NARROW64_BITS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_DEAD_LDS_BARRIERS` (default on unless `0`): marks group-uniform
+/// inputs for `v_readfirstlane`, drops dead non-escaping LDS stores, and removes
+/// orphaned TGSM-only barriers.
+/// (provenance: antocorvo3000/SixPort b5bfbcdb7, Antonio Corvino, GPL-3.0-or-later)
+pub fn opt_dead_lds_barriers_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_DEAD_LDS_BARRIERS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_DEAD_LDS_BARRIERS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_CBV_DYNAMIC_ROWS` (default on unless `0`): coalesces multi-dword
+/// constant-buffer loads at dynamic byte offsets into unique row loads plus two-level
+/// bit selects instead of per-dword `cbufferLoadLegacy` calls.
+/// (provenance: antocorvo3000/SixPort b5bfbcdb7, Antonio Corvino, GPL-3.0-or-later)
+pub fn opt_cbv_dynamic_rows_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_CBV_DYNAMIC_ROWS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_CBV_DYNAMIC_ROWS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_NORM_FIRST_BIT` (default on unless `0`): computes normalized
+/// buffer-format mantissa shifts with `firstBitHi` + `IMax` instead of float
+/// round-trips or 7-step compare ladders.
+/// (provenance: antocorvo3000/SixPort b5bfbcdb7, Antonio Corvino, GPL-3.0-or-later)
+pub fn opt_norm_first_bit_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_NORM_FIRST_BIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_NORM_FIRST_BIT").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_MESH_UNIFORM` (default on unless `0`): seeds group-uniform
+/// `MeshGroup` inputs, uniform scalar masks, and unguarded uniform SRV loads in
+/// wave64 mesh shaders so redundant `v_readfirstlane_b32` LDS exchanges drop out.
+/// (provenance: antocorvo3000/SixPort b5bfbcdb7, Antonio Corvino, GPL-3.0-or-later)
+pub fn opt_mesh_uniform_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_MESH_UNIFORM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_MESH_UNIFORM").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_MESH_EXCHANGE` (default on unless `0`): batches `v_readfirstlane_b32`
+/// active flags, coalesces consecutive same-guard `v_readfirstlane_b32`s, and uses
+/// private LDS exchange slots in acyclic mesh shaders without guest LDS.
+/// (provenance: antocorvo3000/SixPort b5bfbcdb7, Antonio Corvino, GPL-3.0-or-later)
+pub fn opt_mesh_exchange_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_MESH_EXCHANGE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_MESH_EXCHANGE").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_MESH_COUNTS` (default on unless `0`): emits `SetMeshOutputCounts`
+/// with the console program's dynamic vertex/primitive counts (`0, 0` when empty)
+/// at the `GS_ALLOC_REQ` dominator and drops proven-covered prologue `emitIndices`.
+/// (provenance: antocorvo3000/SixPort b5bfbcdb7, Antonio Corvino, GPL-3.0-or-later)
+pub fn opt_mesh_counts_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_MESH_COUNTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_MESH_COUNTS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_LEGACY_SHORT` (default on unless `0`): bit-exact shortened
+/// `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` on non-RDNA hosts
+/// where a factor is proven finite (`(a * b) + 0.0` preserving `0.0 * NaN = +0.0`
+/// and `-0.0 + 0.0 = +0.0`).
+/// (provenance: Corgansm/victory-corgi 8b6671cc2, Corgan, GPL-3.0-or-later)
+pub fn legacy_short_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_SHORT").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_MS_EXCHANGE` (default off; set `1` to enable): exchanges cross-half
+/// `v_readfirstlane_b32` reads in wave64 mesh shaders through LDS.
+/// Off by default because multi-wave mesh shaders have single-wave/single-lane
+/// allocation paths where workgroup-wide `GroupMemoryBarrierWithGroupSync` hangs warps.
+/// (provenance: antocorvo3000/SixPort b5bfbcdb7, Antonio Corvino, GPL-3.0-or-later)
+pub fn ms_exchange_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MS_EXCHANGE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MS_EXCHANGE").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
@@ -548,6 +696,12 @@ pub struct HostShader {
     /// as (root parameter, descriptor in the table); `u32::MAX` for computed indices,
     /// `None` if unknown/spilled (check every descriptor).
     pub table_reads: Option<Vec<(u8, u32)>>,
+    /// The program's constant table (the code from the first byte it reads through
+    /// `s_getpc_b64` on), in dwords, when read from root SRV `t<SLOT_CODE_TABLE>`
+    /// in [`ROOT_CBV_SPACE`]. Empty when the shader has no table or keeps it internal
+    /// (`VICTORY_CODE_TABLE_PRIVATE=1`).
+    /// (provenance: DoubleGhosty/cool_fox 1178d2eaa, zeeboguy, GPL-3.0-or-later)
+    pub code_table: Vec<u32>,
 }
 
 /// See [`HostShader::table_reads`].
@@ -959,7 +1113,9 @@ fn emit_forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
-    if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+    let cs_half = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    let ms_half = native.stage == HwStage::Ms && native.wave64 && ms_exchange_on();
+    if stuck && (cs_half || ms_half) {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
@@ -970,7 +1126,7 @@ fn emit_forms(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if !too_wide(*wave));
-        if crate::fold::enabled() && fold_named(c) {
+        if cs_half && crate::fold::enabled() && fold_named(c) {
             match folded(c, native, why) {
                 Ok(shader) => {
                     if why {
@@ -1097,7 +1253,7 @@ fn emit_forms(
         // last for it (`emit_any`). (`VICTORY_WAVE_PAIRS=0` turns the paired form off here
         // too.)
         let exactly = |approximate: Result<(HostShader, Option<u32>), ShaderError>| {
-            if pairs_on() && pairs_first() {
+            if cs_half && pairs_on() && pairs_first() {
                 let again = paired(c, native, p, io, res);
                 report("paired lanes, before an approximate form", &again);
                 if done(&again) {
@@ -1134,7 +1290,7 @@ fn emit_forms(
                     // loops) is tried first for them and the wave-wide form stays their
                     // fallback. Unset (default) or an explicit `VICTORY_WAVE_WIDE=1`:
                     // cool_fox's order.
-                    if wide_option.is_none() && pairs_on() && pairs_first() {
+                    if cs_half && wide_option.is_none() && pairs_on() && pairs_first() {
                         let again = paired(c, native, p, io, res);
                         report("paired lanes, before cool_fox's wave-wide default", &again);
                         if done(&again) {
@@ -1163,7 +1319,7 @@ fn emit_forms(
                         }
                     }
                 }
-                if strict {
+                if strict || !cs_half {
                     break;
                 }
             }
@@ -1189,7 +1345,7 @@ fn emit_forms(
                 }
             }
         }
-        if local_on && !exact_only {
+        if cs_half && local_on && !exact_only {
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {
@@ -1213,7 +1369,7 @@ fn emit_forms(
         // is entered and left (`lower::with_loose_lds`, approximate). A 32-lane host refuses
         // the 64-lane form outright, which drops every dispatch of the program.
         let loose_on = std::env::var_os("VICTORY_WAVE_LDS_LOOSE").is_none_or(|v| v != "0");
-        if loose_on && !strict {
+        if cs_half && loose_on && !strict {
             let bases = [forms[0].1.as_ref(), forms[1].1.as_ref()];
             for (name, f) in [("without early-outs", bases[0]), ("without skips", bases[1])] {
                 if let Some((p, st, io, res)) = f {
@@ -1935,6 +2091,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         table_reads: table_reads(native, p, res),
+        code_table: l.code_table,
     };
     Ok((shader, wave_size))
 }
@@ -2792,6 +2949,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: None,
+            code_table: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2805,6 +2963,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 table_reads: None,
+            code_table: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3415,6 +3574,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             table_reads: None,
+            code_table: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3569,6 +3729,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 table_reads: None,
+            code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -4134,6 +4295,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: None,
+            code_table: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -4693,6 +4855,7 @@ mod barycentric_tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             table_reads: None,
+            code_table: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let magic = [0x1234_5678u32, 0xCAFE_BABE];

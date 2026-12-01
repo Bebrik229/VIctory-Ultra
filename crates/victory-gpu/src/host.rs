@@ -9774,10 +9774,15 @@ impl HostList {
         unsafe {
             if let Some(list7) = self.list.enhanced_clamp_list7() {
                 list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                let amp_sync = if crate::pipeline::host::amplify() {
+                    D3D12_BARRIER_SYNC_VERTEX_SHADING
+                } else {
+                    D3D12_BARRIER_SYNC_NONE
+                };
                 let b = [rec::make_buffer_barrier(
                     card,
                     D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | amp_sync,
                     D3D12_BARRIER_ACCESS_COPY_DEST,
                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 )];
@@ -9817,9 +9822,14 @@ impl HostList {
         // mapped one is promoted from common to the copy destination.
         unsafe {
             if let Some(list7) = self.list.enhanced_clamp_list7() {
+                let amp_sync = if crate::pipeline::host::amplify() {
+                    D3D12_BARRIER_SYNC_VERTEX_SHADING
+                } else {
+                    D3D12_BARRIER_SYNC_NONE
+                };
                 let b = [rec::make_buffer_barrier(
                     card,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING | amp_sync,
                     D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                     D3D12_BARRIER_ACCESS_COPY_SOURCE,

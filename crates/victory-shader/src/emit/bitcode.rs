@@ -333,6 +333,38 @@ impl Module {
         }
     }
 
+    /// Evaluates a constant or constant-expression integer `V` up to depth `8`.
+    pub fn eval_const_u32(&self, v: V) -> Option<u32> {
+        fn eval(m: &Module, v: V, depth: u32) -> Option<u32> {
+            if let Some(x) = m.int_value(v) {
+                return Some(x as u32);
+            }
+            if depth == 0 {
+                return None;
+            }
+            let V::Inst(i) = v else { return None };
+            match m.insts[i as usize].op {
+                Op::Bin(op, a, b) => {
+                    let (a, b) = (eval(m, a, depth - 1)?, eval(m, b, depth - 1)?);
+                    Some(match op {
+                        Bin::Add => a.wrapping_add(b),
+                        Bin::Sub => a.wrapping_sub(b),
+                        Bin::Mul => a.wrapping_mul(b),
+                        Bin::And => a & b,
+                        Bin::Or => a | b,
+                        Bin::Xor => a ^ b,
+                        Bin::Shl => a.wrapping_shl(b & 31),
+                        Bin::LShr => a.wrapping_shr(b & 31),
+                        Bin::AShr => ((a as i32).wrapping_shr(b & 31)) as u32,
+                        _ => return None,
+                    })
+                }
+                _ => None,
+            }
+        }
+        eval(self, v, 8)
+    }
+
     /// `x` where `v` is the integer negation `0 - x` of a value `x` that is no constant.
     pub fn negation_of(&self, v: V) -> Option<V> {
         let V::Inst(i) = v else { return None };
@@ -666,6 +698,24 @@ impl Module {
                 self.insts[id as usize].op = Op::Phi(rest);
             }
         }
+    }
+
+    /// Calls of functions named `name` that [`Module::write`] writes.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn written_calls(&self, name: &str) -> usize {
+        let live = self.live();
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| live[i as usize])
+            .filter(|&&i| {
+                matches!(
+                    self.insts[i as usize].op,
+                    Op::Call(f, _) if self.funcs[f as usize].name == name
+                )
+            })
+            .count()
     }
 
     pub fn write(&self) -> Vec<u8> {

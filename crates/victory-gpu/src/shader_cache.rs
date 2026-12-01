@@ -96,6 +96,17 @@ fn build() -> [u8; 32] {
             "VICTORY_LOOPS_WAVE",
             "VICTORY_LDS_BOUNDS",
             "VICTORY_LDS_FIRST_INIT",
+            "VICTORY_CODE_TABLE_PRIVATE",
+            "VICTORY_CODE_TABLE_MIN_DWORDS",
+            "VICTORY_OPT_MESH_COUNTS",
+            "VICTORY_OPT_MESH_UNIFORM",
+            "VICTORY_OPT_MESH_EXCHANGE",
+            "VICTORY_LEGACY_SHORT",
+            "VICTORY_OPT_NARROW64_BITS",
+            "VICTORY_OPT_DEAD_LDS_BARRIERS",
+            "VICTORY_OPT_CBV_DYNAMIC_ROWS",
+            "VICTORY_OPT_NORM_FIRST_BIT",
+            "VICTORY_MS_EXCHANGE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -354,6 +365,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
             }
         }
     }
+    // Last, and only when there is one: entries written before it existed
+    // still read (provenance: DoubleGhosty/cool_fox 1178d2eaa, zeeboguy, GPL-3.0-or-later).
+    if !s.code_table.is_empty() {
+        word(&mut out, s.code_table.len() as u32);
+        for &v in &s.code_table {
+            word(&mut out, v);
+        }
+    }
     out
 }
 
@@ -432,6 +451,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
         Some(reads)
     };
+    let mut code_table = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        code_table.reserve(n.min(1 << 16));
+        for _ in 0..n {
+            code_table.push(r.word()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -443,6 +470,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         table_reads,
+        code_table,
     })
 }
 
@@ -478,6 +506,7 @@ mod tests {
                 shift: 5,
             }],
             table_reads: Some(vec![(1, 0), (1, 3), (2, u32::MAX)]),
+            code_table: vec![7, 0xdead_beef],
         }
     }
 
@@ -536,7 +565,11 @@ mod tests {
         assert_eq!(decode(b"VSH1"), None);
         assert_eq!(decode(b"VSH0"), None);
 
-        let none = HostShader { table_reads: None, ..s };
+        let none = HostShader {
+            table_reads: None,
+            code_table: Vec::new(),
+            ..s
+        };
         let none_bytes = encode(&none);
         assert_eq!(decode(&none_bytes), Some(none));
     }

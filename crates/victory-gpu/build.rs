@@ -1,8 +1,10 @@
 //! Fingerprints the shader translator, so that cached translations
 //! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything.
+//! only until the next build of anything, and compiles the amplification stage
+//! of mesh pipelines (`src/amplify.hlsl`) into `$OUT_DIR/amplify.dxil`.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -13,6 +15,23 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+/// `VICTORY_PC_DXC`, else the newest Windows SDK's x64 `dxc.exe` (which signs
+/// what it compiles with the `dxil.dll` beside it)
+/// (provenance: Biskwit/VIctory-reloaded 8dc9413a8, Biskwit, GPL-3.0-or-later).
+fn dxc() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("VICTORY_PC_DXC") {
+        return Some(PathBuf::from(path));
+    }
+    let kits = PathBuf::from(std::env::var_os("ProgramFiles(x86)")?).join(r"Windows Kits\10\bin");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path().join(r"x64\dxc.exe")))
+        .filter(|dxc| dxc.exists())
+        .collect();
+    found.sort();
+    found.pop()
 }
 
 fn main() {
@@ -42,4 +61,26 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+
+    // Compile `src/amplify.hlsl` into `$OUT_DIR/amplify.dxil` so nothing
+    // compiled is stored in git (docs/asset-policy.md;
+    // provenance: Biskwit/VIctory-reloaded 8dc9413a8, Biskwit, GPL-3.0-or-later).
+    let amplify = here.join("src/amplify.hlsl");
+    println!("cargo:rerun-if-changed={}", amplify.display());
+    println!("cargo:rerun-if-env-changed=VICTORY_PC_DXC");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("amplify.dxil");
+    let built = dxc().is_some_and(|dxc| {
+        Command::new(dxc)
+            .args(["-nologo", "-T", "as_6_5", "-E", "main", "-Fo"])
+            .arg(&out)
+            .arg(&amplify)
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if !built {
+        println!(
+            "cargo:warning=no Windows SDK dxc.exe (or VICTORY_PC_DXC): mesh pipelines are built without the amplification stage"
+        );
+        std::fs::write(&out, []).expect("the build's output is writable");
+    }
 }

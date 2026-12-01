@@ -49,6 +49,11 @@ thread_local! {
     /// a hash of each one's bitcode, with its counts (a program may be
     /// emitted in several forms before one is kept).
     static WRITTEN: RefCell<Vec<(usize, u64, Census)>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static WRITTEN_CALLS: RefCell<Vec<(usize, u64, std::collections::HashMap<String, usize>)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -60,7 +65,36 @@ fn fnv(bytes: &[u8]) -> u64 {
 /// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if HERE.get() {
+        return true;
+    }
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
+}
+
+#[cfg(test)]
+pub(in crate::emit) fn with_census<T>(emit: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HERE.set(self.0);
+        }
+    }
+    let _reset = Reset(HERE.replace(true));
+    emit()
+}
+
+#[cfg(test)]
+pub(in crate::emit) fn take_calls(
+    dxil: &[u8],
+) -> Option<std::collections::HashMap<String, usize>> {
+    let written = WRITTEN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
+    written
+        .into_iter()
+        .rev()
+        .find(|(len, hash, _)| dxil.get(at..at + len).is_some_and(|b| fnv(b) == *hash))
+        .map(|w| w.2)
 }
 
 /// The counts of the module whose bitcode the container `dxil` holds, if
@@ -81,8 +115,28 @@ pub(crate) fn note(m: &Module, bitcode: &[u8]) {
     if !enabled() {
         return;
     }
+    let hash = fnv(bitcode);
     let c = m.census();
-    WRITTEN.with(|l| l.borrow_mut().push((bitcode.len(), fnv(bitcode), c)));
+    WRITTEN.with(|l| l.borrow_mut().push((bitcode.len(), hash, c)));
+    #[cfg(test)]
+    if HERE.get() {
+        let live = m.live();
+        let reached = m.reached();
+        let mut calls = std::collections::HashMap::new();
+        for (b, blk) in m.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if live[i as usize]
+                    && let Op::Call(f, _) = m.insts[i as usize].op
+                {
+                    *calls.entry(m.funcs[f as usize].name.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        WRITTEN_CALLS.with(|l| l.borrow_mut().push((bitcode.len(), hash, calls)));
+    }
 }
 
 fn kind(name: &str) -> usize {

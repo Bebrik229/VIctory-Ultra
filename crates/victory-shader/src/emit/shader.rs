@@ -128,6 +128,12 @@ pub const USER_BVH_EMPTY: u32 = 0x108;
 /// infinities exported to float colour targets. Counted where they are made,
 /// before any guard.
 pub const SLOT_NAN: u8 = 250;
+/// The program's constant table ([`super::HostShader::code_table`]): a raw
+/// root SRV `t<SLOT_CODE_TABLE>` in [`ROOT_CBV_SPACE`] that the host fills
+/// once per shader instead of an internal constant array (SPIR-V `Private`
+/// scratch memory). `VICTORY_CODE_TABLE_PRIVATE=1` keeps the internal array.
+/// (provenance: DoubleGhosty/cool_fox 1178d2eaa, zeeboguy, GPL-3.0-or-later)
+pub const SLOT_CODE_TABLE: u8 = 249;
 /// Programs the [`SLOT_NAN`] buffer has room for.
 pub const NAN_SLOTS: u32 = 1 << 14;
 /// (Fox T, `VICTORY_NAN_ORIGIN`) After the programs' counts, per program named
@@ -168,6 +174,12 @@ pub(crate) struct Types {
     pub cbuf_ret: Ty,
     pub res_ret: Ty,
 }
+
+/// The payload a mesh shader declares and does not read: the bytes an
+/// amplification stage hands it (`victory-gpu`'s `amplify.hlsl`), whose size
+/// must match; one with a payload runs without an amplification stage as well.
+/// (provenance: Biskwit 9e9415830, Corentin Gorski, GPL-3.0-or-later)
+pub const MESH_PAYLOAD: u32 = 4;
 
 /// What a mesh shader declares beyond its thread-group size.
 #[derive(Debug, Clone, Copy)]
@@ -238,6 +250,41 @@ pub fn fast_wave_base() -> bool {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`code_table_private`].
+    pub(crate) static CODE_TABLE_PRIVATE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`code_table_min_dwords`].
+    pub(crate) static CODE_TABLE_MIN_HERE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_CODE_TABLE_PRIVATE=1`: constant tables stay inside the shader
+/// instead of reading [`SLOT_CODE_TABLE`] (part of the shader cache key).
+/// (provenance: DoubleGhosty/cool_fox 1178d2eaa & 504992195, zeeboguy, GPL-3.0-or-later)
+pub fn code_table_private() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CODE_TABLE_PRIVATE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_PRIVATE").is_some_and(|v| v == "1"))
+}
+
+/// Minimum dynamic table length in dwords (`VICTORY_CODE_TABLE_MIN_DWORDS`, default `1`)
+/// moved to [`SLOT_CODE_TABLE`]. Compile-time constant `s_getpc_b64 + imm` reads fold
+/// directly to `i32` immediates via `eval_const_u32`, while dynamically indexed tables
+/// (`>= 1` dword) use deduplicated GDDR7 `mapped_card_buffer` SRV slabs so NVIDIA `ptxas`
+/// never spills non-uniform constant-array lookups to per-thread `STL`/`LDL` local scratch.
+pub fn code_table_min_dwords() -> usize {
+    #[cfg(test)]
+    if let Some(n) = CODE_TABLE_MIN_HERE.get() {
+        return n;
+    }
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_CODE_TABLE_MIN_DWORDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+    })
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
@@ -683,7 +730,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            self.m.optimise_with_threads(passes, self.threads);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -959,7 +1006,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        MESH_PAYLOAD,
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];
@@ -1071,7 +1118,16 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            mesh: self.mesh.map(|m| {
+                let shared = if (super::opt_mesh_uniform_on() || super::opt_mesh_exchange_on())
+                    && self.lds.is_none()
+                {
+                    0
+                } else {
+                    self.lds_dwords * 4
+                };
+                (m, shared)
+            }),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
