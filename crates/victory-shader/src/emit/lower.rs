@@ -4597,22 +4597,53 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
+        if let Some(nb) = self.x.st.bools.not_cached(b)
+            && let Some(&nv) = self.bools.get(&(at, nb))
+        {
+            let t = self.s.m.bool(true);
+            let v = self.s.m.bin(at, Bin::Xor, nv, t);
+            self.bools.insert((at, b), v);
+            return Ok(v);
+        }
+        if let Some((atom, is_or, neg_atom, rest)) = self.x.st.bools.peel(b) {
+            let r = self.boolean(rest, at)?;
+            let mut a = self.atom(atom, at)?;
+            if neg_atom {
+                let t = self.s.m.bool(true);
+                a = self.s.m.bin(at, Bin::Xor, a, t);
+            }
+            let op = if is_or { Bin::Or } else { Bin::And };
+            let v = self.s.m.bin(at, op, r, a);
+            self.bools.insert((at, b), v);
+            return Ok(v);
+        }
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
         let a = self.atom(atom, at)?;
-        let m = &mut self.s.m;
         let v = match (lo, hi) {
             (Bool::FALSE, Bool::TRUE) => a,
             (Bool::TRUE, Bool::FALSE) => {
-                let t = m.bool(true);
-                m.bin(at, Bin::Xor, a, t)
+                let t = self.s.m.bool(true);
+                self.s.m.bin(at, Bin::Xor, a, t)
             }
             (Bool::FALSE, h) => {
                 let h = self.boolean(h, at)?;
                 self.s.m.bin(at, Bin::And, a, h)
             }
+            (l, Bool::FALSE) => {
+                let l = self.boolean(l, at)?;
+                let t = self.s.m.bool(true);
+                let na = self.s.m.bin(at, Bin::Xor, a, t);
+                self.s.m.bin(at, Bin::And, na, l)
+            }
             (l, Bool::TRUE) => {
                 let l = self.boolean(l, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
+            }
+            (Bool::TRUE, h) => {
+                let h = self.boolean(h, at)?;
+                let t = self.s.m.bool(true);
+                let na = self.s.m.bin(at, Bin::Xor, a, t);
+                self.s.m.bin(at, Bin::Or, na, h)
             }
             (l, h) => {
                 let l = self.boolean(l, at)?;

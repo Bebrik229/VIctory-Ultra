@@ -63,6 +63,8 @@ pub struct Bools {
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
     ids: Map<Atom, u32>,
+    peels: Map<Bool, Option<(Atom, bool, bool, Bool)>>,
+    nots: Map<Bool, Bool>,
     overflow: bool,
 }
 
@@ -124,8 +126,22 @@ impl Bools {
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
+            peels: Map::default(),
+            nots: Map::default(),
             overflow: false,
         }
+    }
+
+    /// Youngest-variable top-level factor `(atom, is_or, neg_atom, rest)` of
+    /// `b`, when `b` equals `rest | (^neg_atom) atom` (`is_or`) or
+    /// `rest & (^neg_atom) atom` (`!is_or`).
+    pub fn peel(&self, b: Bool) -> Option<(Atom, bool, bool, Bool)> {
+        self.peels.get(&b).copied().flatten()
+    }
+
+    /// The negation of `b`, when both `b` and `!b` exist in this [`Bools`].
+    pub fn not_cached(&self, b: Bool) -> Option<Bool> {
+        self.nots.get(&b).copied()
     }
 
     /// The atom tested at the top of `b` and the results when it is false
@@ -388,6 +404,107 @@ impl Bools {
             }
         }
         b
+    }
+
+    fn find_not(&self, b: Bool, memo: &mut Map<Bool, Option<Bool>>) -> Option<Bool> {
+        if b == Bool::FALSE {
+            return Some(Bool::TRUE);
+        }
+        if b == Bool::TRUE {
+            return Some(Bool::FALSE);
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        let r = match (self.find_not(lo, memo), self.find_not(hi, memo)) {
+            (Some(nlo), Some(nhi)) => self.unique.get(&(v, nlo, nhi)).copied(),
+            _ => None,
+        };
+        memo.insert(b, r);
+        r
+    }
+
+    fn restrict_both(
+        &mut self,
+        b: Bool,
+        v: u32,
+        memo: &mut Map<(u32, Bool), (Bool, Bool)>,
+    ) -> (Bool, Bool) {
+        let (bv, lo, hi) = self.nodes[b.0 as usize];
+        if bv == TERMINAL || bv > v {
+            return (b, b);
+        }
+        if bv == v {
+            return (lo, hi);
+        }
+        if let Some(&r) = memo.get(&(v, b)) {
+            return r;
+        }
+        let (l0, l1) = self.restrict_both(lo, v, memo);
+        let (h0, h1) = self.restrict_both(hi, v, memo);
+        let r = (self.mk(bv, l0, h0), self.mk(bv, l1, h1));
+        if memo.len() < (1 << 18) {
+            memo.insert((v, b), r);
+        }
+        r
+    }
+
+    fn prepare_peels(&mut self, roots: impl IntoIterator<Item = Bool>) {
+        let mut max_var = vec![0u32; 2];
+        let sync_max = |nodes: &[(u32, Bool, Bool)], max_var: &mut Vec<u32>| {
+            for id in max_var.len()..nodes.len() {
+                let (v, lo, hi) = nodes[id];
+                let mut mv = v;
+                if lo.0 > 1 {
+                    mv = mv.max(max_var[lo.0 as usize]);
+                }
+                if hi.0 > 1 {
+                    mv = mv.max(max_var[hi.0 as usize]);
+                }
+                max_var.push(mv);
+            }
+        };
+        let mut stack: Vec<Bool> = roots.into_iter().collect();
+        let mut cof_memo: Map<(u32, Bool), (Bool, Bool)> = Map::default();
+        while let Some(b) = stack.pop() {
+            if b.0 <= 1 || self.peels.contains_key(&b) {
+                continue;
+            }
+            sync_max(&self.nodes, &mut max_var);
+            let (top_v, lo, hi) = self.nodes[b.0 as usize];
+            let mv = max_var[b.0 as usize];
+            let peel = if top_v < mv && self.nodes.len() < MAX_NODES / 2 {
+                let (b0, b1) = self.restrict_both(b, mv, &mut cof_memo);
+                let atom = self.atoms[mv as usize];
+                if b0 == Bool::FALSE {
+                    Some((atom, false, false, b1))
+                } else if b1 == Bool::FALSE {
+                    Some((atom, false, true, b0))
+                } else if b1 == Bool::TRUE {
+                    Some((atom, true, false, b0))
+                } else if b0 == Bool::TRUE {
+                    Some((atom, true, true, b1))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.peels.insert(b, peel);
+            match peel {
+                Some((_, _, _, rest)) => stack.push(rest),
+                None => stack.extend([lo, hi]),
+            }
+        }
+        let mut not_memo: Map<Bool, Option<Bool>> = Map::default();
+        let visited: Vec<Bool> = self.peels.keys().copied().collect();
+        for b in visited {
+            if let Some(nb) = self.find_not(b, &mut not_memo) {
+                self.nots.insert(b, nb);
+                self.nots.insert(nb, b);
+            }
+        }
     }
 }
 
@@ -800,7 +917,7 @@ impl<'a> Lanes<'a> {
         }
         let blocks = &self.p.blocks;
         let b = &mut self.b;
-        let guards = blocks
+        let guards: Vec<Vec<Option<Bool>>> = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| {
@@ -830,7 +947,7 @@ impl<'a> Lanes<'a> {
                     .collect()
             })
             .collect();
-        let exits = blocks
+        let exits: Vec<LaneExit> = blocks
             .iter()
             .enumerate()
             .map(|(n, block)| match block.exit {
@@ -861,6 +978,19 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let peel_roots: Vec<Bool> = self
+            .masks
+            .values()
+            .copied()
+            .chain(self.scc_lane.values().copied())
+            .chain(phi_masks.values().flatten().copied())
+            .chain(exits.iter().filter_map(|e| match *e {
+                LaneExit::Branch { when, .. } => Some(when),
+                _ => None,
+            }))
+            .chain(guards.iter().flatten().flatten().copied())
+            .collect();
+        self.b.prepare_peels(peel_roots);
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self

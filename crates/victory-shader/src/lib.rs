@@ -23,7 +23,7 @@ pub mod structure;
 /// cached translation (`victory-gpu`'s `shader_cache`): bump it with any
 /// change that alters the translation of a shader (its DXIL or what the
 /// host binds for it) so stale cached entries rebuild automatically.
-pub const TRANSLATOR_VERSION: u32 = 25; // 25: speed passes (hoist, narrow_barrier, bounded_loops), SLOT_REMAP CSE/LICM, SafeSingleWave
+pub const TRANSLATOR_VERSION: u32 = 26; // 26: ROBDD youngest-var peel + not cache, forward_guards, bounded float bits/phis/dots, two_valued_float
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

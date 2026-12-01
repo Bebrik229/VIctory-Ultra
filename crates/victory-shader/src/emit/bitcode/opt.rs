@@ -466,6 +466,9 @@ impl Module {
                 if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
                     changed |= self.merge(passes);
                 }
+                if passes & (FOLD | FACTS) == (FOLD | FACTS) {
+                    changed |= self.forward_guards();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -685,6 +688,53 @@ impl Module {
         }
     }
 
+    /// Whether `v` is an `f32` instruction that is non-negative (`>= -0.0`)
+    /// whenever it is not NaN.
+    fn is_nonneg_f32(&self, v: V) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k >= 0.0;
+        }
+        let V::Inst(i) = v else { return false };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Bin(Bin::Mul, a, b) => a == b,
+            Op::Call(_, args) => match (self.int_k(*args.first().unwrap_or(&V::Const(0))), &args[1..]) {
+                (Some((_, 6 | 7)), [_]) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// For a 32-bit integer `v` whose bits hold a finite, non-NaN `f32` on
+    /// every path: a power of two that float's magnitude does not pass.
+    fn bounded_float_bits(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some((32, bits)) = self.int_k(v) {
+            let k = f32::from_bits(bits as u32);
+            return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y)
+                if matches!(self.types[self.type_of(*y).0 as usize], TypeDef::Float) =>
+            {
+                self.bounded(*y, depth)
+            }
+            Op::Select(_, a, b) => {
+                Some(self.bounded_float_bits(*a, depth)?.max(self.bounded_float_bits(*b, depth)?))
+            }
+            Op::Phi(inc) if !inc.is_empty() => {
+                let mut hi = f32::NEG_INFINITY;
+                for &(arg, _) in inc {
+                    hi = hi.max(self.bounded_float_bits(arg, depth)?);
+                }
+                (hi < 126.0).then_some(hi)
+            }
+            _ => None,
+        }
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
@@ -698,41 +748,93 @@ impl Module {
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+            Op::Cast(Cast::Bitcast, x) => {
+                if matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float)
+                    && self.int_bits(self.type_of(*x)) == Some(32)
+                {
+                    return self.bounded_float_bits(*x, depth);
+                }
+                match *x {
+                    V::Inst(j) => match self.insts[j as usize].op {
+                        Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            },
+                }
+            }
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
             Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
             Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+            Op::Phi(inc) if !inc.is_empty() => {
+                let mut hi = f32::NEG_INFINITY;
+                for &(arg, _) in inc {
+                    hi = hi.max(of(arg)?);
+                }
+                held(hi)
+            }
             Op::Call(_, args) => {
                 let (_, code) = self.int_k(*args.first()?)?;
                 match (code, &args[1..]) {
-                    // Saturated, a fraction, a cosine or sine (of a number).
+                    // Saturated, a fraction, a cosine, sine, tanh or atan (of a number).
                     (7, [_]) => Some(0.0),
                     (6, [x]) => of(*x),
-                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
+                    (22 | 12 | 13 | 16, [x]) => of(*x).map(|_| 0.0),
+                    (17, [x]) => of(*x).map(|_| 1.0),
+                    (21, [x]) => {
+                        let b = of(*x)?;
+                        (b <= 6.0).then(|| 2.0f32.powf(b).ceil())
+                    }
                     (26..=29, [x]) => held(of(*x)? + 1.0),
-                    // Of two numbers; or one of them the other way round: the
-                    // minimum (36) of a constant and a maximum of another.
+                    // Of two numbers; or clamped on both sides by bounded
+                    // endpoints; or FMin of a non-negative value with a bound.
                     (35 | 36, [a, b]) => match (of(*a), of(*b)) {
                         (Some(x), Some(y)) => Some(x.max(y)),
-                        _ => {
+                        (ba, bb) => {
+                            if code == 36 {
+                                if let Some(ub) = bb
+                                    && self.is_nonneg_f32(*a)
+                                {
+                                    return Some(ub.max(0.0));
+                                }
+                                if let Some(ua) = ba
+                                    && self.is_nonneg_f32(*b)
+                                {
+                                    return Some(ua.max(0.0));
+                                }
+                            }
                             let other = if code == 35 { 36 } else { 35 };
-                            let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
-                            let k = self.float_k(k).and_then(|_| of(k))?;
+                            let (inner, k_bound) = match (ba, bb) {
+                                (None, Some(kb)) => (*a, kb),
+                                (Some(ka), None) => (*b, ka),
+                                _ => return None,
+                            };
                             let V::Inst(j) = inner else { return None };
-                            let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
-                            let (_, code) = self.int_k(*inner.first()?)?;
-                            let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
-                            (code == other).then_some(())?;
-                            Some(k.max(of(*low)?))
+                            let Op::Call(_, inner) = &self.insts[j as usize].op else {
+                                return None;
+                            };
+                            let (_, inner_code) = self.int_k(*inner.first()?)?;
+                            (inner_code == other).then_some(())?;
+                            let low = inner[1..].iter().find_map(|x| of(*x))?;
+                            Some(k_bound.max(low))
                         }
                     },
                     (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    (54, [ax, ay, bx, by]) => {
+                        held((of(*ax)? + of(*bx)?).max(of(*ay)? + of(*by)?) + 1.0)
+                    }
+                    (55, [ax, ay, az, bx, by, bz]) => held(
+                        (of(*ax)? + of(*bx)?)
+                            .max(of(*ay)? + of(*by)?)
+                            .max(of(*az)? + of(*bz)?)
+                            + 2.0,
+                    ),
+                    (56, [ax, ay, az, aw, bx, by, bz, bw]) => held(
+                        (of(*ax)? + of(*bx)?)
+                            .max(of(*ay)? + of(*by)?)
+                            .max(of(*az)? + of(*bz)?)
+                            .max(of(*aw)? + of(*bw)?)
+                            + 2.0,
+                    ),
                     _ => None,
                 }
             }
@@ -843,6 +945,20 @@ impl Module {
             }
             Op::Cast(Cast::SExt, b) if self.int_bits(self.type_of(b)) == Some(1) => {
                 Some((b, mask(bits), 0))
+            }
+            _ => None,
+        }
+    }
+
+    /// If `v` is a two-valued `f32` driven by an `i1` condition `c` (directly
+    /// or via `bitcast` of an `i32` `select`), returns `(c, f_true, f_false)`.
+    fn two_valued_float(&self, v: V) -> Option<(V, f32, f32)> {
+        let V::Inst(j) = v else { return None };
+        match self.insts[j as usize].op {
+            Op::Select(c, t, f) => Some((c, self.float_k(t)?, self.float_k(f)?)),
+            Op::Cast(Cast::Bitcast, src) => {
+                let (c, k1, k2) = self.two_valued_int(src, 32)?;
+                Some((c, f32::from_bits(k1 as u32), f32::from_bits(k2 as u32)))
             }
             _ => None,
         }
@@ -1166,26 +1282,36 @@ impl Module {
                 if p == pred::TRUE {
                     return Some(self.bool(true));
                 }
-                // Two float constants compare one way (`v_mul_legacy` asks
-                // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
+                let holds = |x: f32, y: f32| {
+                    if x.is_nan() || y.is_nan() {
+                        p & 8 != 0
+                    } else {
+                        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    }
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
+                if let (Some(x), Some(y)) = (self.float_k(a), self.float_k(b)) {
+                    return Some(self.bool(holds(x, y)));
+                }
+                let reduced = if let Some(y) = self.float_k(b)
+                    && let Some((c, x1, x2)) = self.two_valued_float(a)
+                {
+                    Some((c, holds(x1, y), holds(x2, y)))
+                } else if let Some(x) = self.float_k(a)
+                    && let Some((c, y1, y2)) = self.two_valued_float(b)
+                {
+                    Some((c, holds(x, y1), holds(x, y2)))
                 } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    None
                 };
-                Some(self.bool(holds))
+                if let Some((c, wt, wf)) = reduced {
+                    return match (wt, wf) {
+                        (true, true) => Some(self.bool(true)),
+                        (false, false) => Some(self.bool(false)),
+                        (true, false) => Some(c),
+                        (false, true) => self.negate_bool_in_place(i, c, changed),
+                    };
+                }
+                None
             }
             Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -1296,6 +1422,42 @@ impl Module {
                         *changed = true;
                         return None;
                     }
+                    if let (Some(0), _) = (kt, kf)
+                        && let Some(nc) = self.is_bool_not(c)
+                    {
+                        self.insts[i as usize].op = Op::Bin(Bin::And, nc, f);
+                        *changed = true;
+                        return None;
+                    }
+                    if let (_, Some(1)) = (kt, kf)
+                        && let Some(nc) = self.is_bool_not(c)
+                    {
+                        self.insts[i as usize].op = Op::Bin(Bin::Or, nc, t);
+                        *changed = true;
+                        return None;
+                    }
+                }
+                if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                    && self.float_k(t).is_some_and(|k| k.to_bits() == 0)
+                    && let V::Inst(mi) = f
+                    && let Op::Bin(Bin::Mul, ma, mb) = self.insts[mi as usize].op
+                    && let V::Inst(ci) = c
+                    && let Op::Cmp(pred::OEQ, ca, cb) = self.insts[ci as usize].op
+                {
+                    let asked = if self.float_k(cb) == Some(0.0) {
+                        Some(ca)
+                    } else if self.float_k(ca) == Some(0.0) {
+                        Some(cb)
+                    } else {
+                        None
+                    };
+                    if let Some(asked) = asked
+                        && self.is_legacy_mul_zero_guard(asked, ma, mb)
+                        && (ma == mb
+                            || (self.bounded(ma, 12).is_some() && self.bounded(mb, 12).is_some()))
+                    {
+                        return Some(f);
+                    }
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -1359,6 +1521,251 @@ impl Module {
             }
             _ => None,
         }
+    }
+
+    /// Whether `asked == 0.0` implies at least one factor of `ma * mb` is zero.
+    fn is_legacy_mul_zero_guard(&self, asked: V, ma: V, mb: V) -> bool {
+        let strip_abs = |v: V| -> V {
+            if let V::Inst(i) = v
+                && let Op::Call(_, args) = &self.insts[i as usize].op
+                && let [op, x] = args.as_slice()
+                && self.int_k(*op) == Some((32, 6))
+            {
+                return *x;
+            }
+            v
+        };
+        let s = strip_abs(asked);
+        if s == ma || s == mb {
+            return true;
+        }
+        if let V::Inst(i) = asked
+            && let Op::Call(_, args) = &self.insts[i as usize].op
+            && let [op, x, y] = args.as_slice()
+            && self.int_k(*op) == Some((32, 36))
+        {
+            let (sx, sy) = (strip_abs(*x), strip_abs(*y));
+            return (sx == ma && sy == mb) || (sx == mb && sy == ma);
+        }
+        false
+    }
+
+    /// Whether `i` is a pure, per-lane, non-trapping scalar instruction whose
+    /// inputs on lanes outside a guard cannot fault, trap, or cross lanes.
+    fn is_lane_pure(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        match &inst.op {
+            Op::Bin(op, _, _) => {
+                if matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double) {
+                    true
+                } else {
+                    matches!(
+                        op,
+                        Bin::Add
+                            | Bin::Sub
+                            | Bin::Mul
+                            | Bin::And
+                            | Bin::Or
+                            | Bin::Xor
+                            | Bin::Shl
+                            | Bin::LShr
+                            | Bin::AShr
+                    )
+                }
+            }
+            Op::Cast(
+                Cast::Bitcast
+                | Cast::ZExt
+                | Cast::SExt
+                | Cast::Trunc
+                | Cast::UiToFp
+                | Cast::SiToFp
+                | Cast::FpExt,
+                _,
+            ) => true,
+            Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => {
+                let fn_def = &self.funcs[*f as usize];
+                if fn_def.attr != Some(Attr::ReadNone) {
+                    return false;
+                }
+                let n = fn_def.name.strip_prefix("dx.op.").unwrap_or(&fn_def.name);
+                let stem = n.split('.').next().unwrap_or(n);
+                matches!(
+                    stem,
+                    "unary"
+                        | "binary"
+                        | "tertiary"
+                        | "quaternary"
+                        | "unaryBits"
+                        | "dot2"
+                        | "dot3"
+                        | "dot4"
+                        | "isSpecialFloat"
+                        | "legacyF32ToF16"
+                        | "legacyF16ToF32"
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Simplifies `v` when evaluated only on lanes where `g == pol`.
+    fn under_guard(&self, mut v: V, g: V, pol: bool, yes: V, no: V) -> V {
+        for _ in 0..16 {
+            if v == g {
+                return if pol { yes } else { no };
+            }
+            if self.is_bool_not(v) == Some(g) {
+                return if pol { no } else { yes };
+            }
+            if let V::Inst(j) = v
+                && let Op::Select(c, t, f) = self.insts[j as usize].op
+            {
+                if c == g {
+                    v = if pol { t } else { f };
+                    continue;
+                }
+                if self.is_bool_not(c) == Some(g) {
+                    v = if pol { f } else { t };
+                    continue;
+                }
+            }
+            break;
+        }
+        v
+    }
+
+    /// Propagates lane-select conditions backward across single-guard pure
+    /// per-lane chains so intermediate guarded register writes (`select(g, new, old)`
+    /// and their `bitcast`s) collapse when every consumer is masked by `g`.
+    fn forward_guards(&mut self) -> bool {
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.insts.len();
+        // 0: unused so far; 1: every seen use is under `req[x]`; 2: unconditional or mixed.
+        let mut state = vec![0u8; n];
+        let mut req = vec![(V::Const(0), false); n];
+        let note = |state: &mut [u8], req: &mut [(V, bool)], v: V, g: Option<(V, bool)>| {
+            let V::Inst(x) = v else { return };
+            let x = x as usize;
+            match (state[x], g) {
+                (_, None) => state[x] = 2,
+                (0, Some(r)) => {
+                    state[x] = 1;
+                    req[x] = r;
+                }
+                (1, Some(r)) => {
+                    if req[x] != r {
+                        state[x] = 2;
+                    }
+                }
+                _ => {}
+            }
+        };
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    note(&mut state, &mut req, v, None);
+                });
+            }
+            if let Some(Term::CondBr(c, _, _)) = blk.term {
+                note(&mut state, &mut req, c, None);
+            }
+        }
+        for &b in tree.order.iter().rev() {
+            for &i in self.blocks[b].body.iter().rev() {
+                let my_guard =
+                    (state[i as usize] == 1 && self.is_lane_pure(i)).then(|| req[i as usize]);
+                match self.insts[i as usize].op {
+                    Op::Select(c, t, f) => {
+                        note(&mut state, &mut req, c, my_guard);
+                        let (tg, fg) = match my_guard {
+                            Some((g, pol)) if g != c && self.is_bool_not(c) != Some(g) => {
+                                (Some((g, pol)), Some((g, pol)))
+                            }
+                            _ => (Some((c, true)), Some((c, false))),
+                        };
+                        note(&mut state, &mut req, t, tg);
+                        note(&mut state, &mut req, f, fg);
+                    }
+                    Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, a, s)
+                        if my_guard.is_some()
+                            && self.int_bits(self.insts[i as usize].ty).is_some() =>
+                    {
+                        note(&mut state, &mut req, a, my_guard);
+                        note(&mut state, &mut req, s, None);
+                    }
+                    _ if my_guard.is_some() => {
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            note(&mut state, &mut req, v, my_guard);
+                        });
+                    }
+                    _ => {
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            note(&mut state, &mut req, v, None);
+                        });
+                    }
+                }
+            }
+        }
+        let (yes, no) = (self.bool(true), self.bool(false));
+        let mut changed = false;
+        for &b in &tree.order {
+            for idx in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[idx];
+                let my_guard =
+                    (state[i as usize] == 1 && self.is_lane_pure(i)).then(|| req[i as usize]);
+                match self.insts[i as usize].op {
+                    Op::Select(mut c, mut t, mut f) => {
+                        let ( c0, t0, f0) = (c, t, f);
+                        t = self.under_guard(t, c, true, yes, no);
+                        f = self.under_guard(f, c, false, yes, no);
+                        if let Some((g, pol)) = my_guard {
+                            c = self.under_guard(c, g, pol, yes, no);
+                            t = self.under_guard(t, g, pol, yes, no);
+                            f = self.under_guard(f, g, pol, yes, no);
+                        }
+                        if (c, t, f) != (c0, t0, f0) {
+                            self.insts[i as usize].op = Op::Select(c, t, f);
+                            changed = true;
+                        }
+                    }
+                    Op::Bin(op @ (Bin::Shl | Bin::LShr | Bin::AShr), a, s)
+                        if my_guard.is_some()
+                            && self.int_bits(self.insts[i as usize].ty).is_some() =>
+                    {
+                        let (g, pol) = my_guard.expect("checked");
+                        let na = self.under_guard(a, g, pol, yes, no);
+                        if na != a {
+                            self.insts[i as usize].op = Op::Bin(op, na, s);
+                            changed = true;
+                        }
+                    }
+                    _ if my_guard.is_some() => {
+                        let (g, pol) = my_guard.expect("checked");
+                        let mut op = self.insts[i as usize].op.clone();
+                        let mut local = false;
+                        map_operands(&mut op, |v| {
+                            let nv = self.under_guard(v, g, pol, yes, no);
+                            if nv != v {
+                                local = true;
+                            }
+                            nv
+                        });
+                        if local {
+                            self.insts[i as usize].op = op;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        changed
     }
 
     /// Whether `ty` is an indivisible scalar leaf (never a struct/array aggregate).
@@ -7005,6 +7412,60 @@ mod tests {
         assert!(
             k.blocks[entry].body.contains(&r1_id),
             "deduplicated SLOT_REMAP load must hoist to loop preheader"
+        );
+    }
+
+    #[test]
+    fn w11_forward_guards_and_two_valued_float_fold_cleanly() {
+        let mut k = Module::default();
+        let (i32t, i8t, f32t, void) = (k.int(32), k.int(8), k.float(), k.void());
+        let out_ty = k.func_ty(void, vec![i32t, i32t, i32t, i8t, i32t]);
+        let out_fn = k.function("dx.op.storeOutput.i32", out_ty, Some(Attr::NoUnwind), false);
+        let b = k.new_block();
+        let (k0, k1, k4, pos1, neg1, f0, f2) = (
+            k.i32(0),
+            k.i32(1),
+            k.i32(4),
+            k.i32(1.0f32.to_bits()),
+            k.i32((-1.0f32).to_bits()),
+            k.f32(0),
+            k.f32(2.0f32.to_bits()),
+        );
+        let b0 = k.i8(0);
+        // Dynamic condition `g` from a non-constant read.
+        let load_ty = k.func_ty(i32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        let load_fn = k.function("dx.op.loadInput.i32", load_ty, Some(Attr::ReadNone), false);
+        let in0 = k.call(b, load_fn, vec![k4, k0, k0, b0, k0]);
+        let g = k.cmp(b, pred::NE, in0, k0);
+        let fin = k.cast(b, Cast::UiToFp, in0, f32t);
+        // Guarded step 1 -> step 2 under same guard `g`.
+        let add1 = k.bin(b, Bin::Add, fin, f2);
+        let bc1 = k.cast(b, Cast::Bitcast, add1, i32t);
+        let sel1 = k.select(b, g, bc1, k0);
+        let f_back = k.cast(b, Cast::Bitcast, sel1, f32t);
+        let mul2 = k.bin(b, Bin::Mul, f_back, f2);
+        // Multiply by two-valued non-zero sign `select(g, +1.0, -1.0)` with legacy zero test.
+        let sign_i = k.select(b, g, pos1, neg1);
+        let sign_f = k.cast(b, Cast::Bitcast, sign_i, f32t);
+        let prod = k.bin(b, Bin::Mul, mul2, sign_f);
+        let is_z = k.cmp(b, pred::OEQ, sign_f, f0);
+        let leg = k.select(b, is_z, f0, prod);
+        let bc_out = k.cast(b, Cast::Bitcast, leg, i32t);
+        let final_sel = k.select(b, g, bc_out, k1);
+        let k5 = k.i32(5);
+        k.call(b, out_fn, vec![k5, k0, k0, b0, final_sel]);
+        k.terminate(b, Term::Ret);
+
+        k.optimise(ALL);
+        let V::Inst(sel1_id) = sel1 else { unreachable!() };
+        let V::Inst(leg_id) = leg else { unreachable!() };
+        assert!(
+            !k.blocks[b].body.contains(&sel1_id),
+            "intermediate same-guard select must be eliminated"
+        );
+        assert!(
+            !k.blocks[b].body.contains(&leg_id),
+            "legacy_mul zero select on +-1.0 sign must fold to plain mul"
         );
     }
 }
