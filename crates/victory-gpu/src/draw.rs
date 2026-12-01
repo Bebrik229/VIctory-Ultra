@@ -852,6 +852,11 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, heap identity, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Per-recorder slab of reserved dynamic slots
+    /// `(title_heap, heap_id, bank, first, len, used)` (`VICTORY_DYNAMIC_SLAB`)
+    /// to avoid per-table mutex contention on `HeapBank::next`
+    /// (provenance: ToLIManl/VIctory-Hydra d831214bd & 81386fcf5, ToLIManl, GPL-3.0-or-later).
+    slab: Option<(usize, u64, usize, u32, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -1225,8 +1230,18 @@ pub(crate) fn bind_same_line(frames: f64) {
 
 pub(crate) static PROBE_EMPTY: AtomicU64 = AtomicU64::new(0);
 
+/// Whether each command-list recorder reserves dynamic descriptor slots in a
+/// local slab (`VICTORY_DYNAMIC_SLAB`, on by default; `0`: one locked call per table).
+fn dynamic_slab_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_SLAB").is_none_or(|v| v != "0"))
+}
+
+const DYNAMIC_SLAB: u32 = 256;
+
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_slab();
         for &(heap, id, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
@@ -1234,6 +1249,55 @@ impl Drop for State {
 }
 
 impl State {
+    /// Commits the used prefix of any active per-recorder dynamic slot slab to
+    /// `self.dynamic` and immediately returns its unused tail to the heap.
+    pub(crate) fn flush_slab(&mut self) {
+        if let Some((heap, id, _bank, first, len, used)) = self.slab.take() {
+            if used > 0 {
+                self.dynamic.push((heap, id, first, used));
+            }
+            if used < len {
+                crate::descriptor::release_dynamic(heap, id, first + used, len - used);
+            }
+        }
+    }
+
+    /// Reserves `n` consecutive dynamic slots in `bank` of `host`, serving from
+    /// this recorder's local slab when enabled (`VICTORY_DYNAMIC_SLAB`) and
+    /// `n <= DYNAMIC_SLAB` (provenance: ToLIManl/VIctory-Hydra d831214bd & 81386fcf5, ToLIManl, GPL-3.0-or-later).
+    fn alloc_dynamic(
+        &mut self,
+        heap: usize,
+        host_id: u64,
+        bank: usize,
+        host: &crate::descriptor::host::HostHeap,
+        n: u32,
+    ) -> Option<u32> {
+        if dynamic_slab_on() && n > 0 && n <= DYNAMIC_SLAB {
+            if let Some((h, id, b, first, len, used)) = &mut self.slab
+                && *h == heap
+                && *id == host_id
+                && *b == bank
+                && used.checked_add(n).is_some_and(|end| end <= *len)
+            {
+                let out = *first + *used;
+                *used += n;
+                return Some(out);
+            }
+            self.flush_slab();
+            let (first, got) = host
+                .dynamic_slab_in(bank, n, DYNAMIC_SLAB)
+                .or_else(|| crate::host::wait_for_slots(|| host.dynamic_slab_in(bank, n, DYNAMIC_SLAB)))?;
+            self.slab = Some((heap, host_id, bank, first, got, n));
+            return Some(first);
+        }
+        let first = host
+            .dynamic_in(bank, n)
+            .or_else(|| crate::host::wait_for_slots(|| host.dynamic_in(bank, n)))?;
+        self.dynamic.push((heap, host_id, first, n));
+        Some(first)
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -1242,6 +1306,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.flush_slab();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1889,6 +1954,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, next_pipeline: This) {
+        self.flush_slab();
         let State {
             cache_gen,
             direct_srv,
@@ -1926,6 +1992,7 @@ impl State {
             view_bank,
             fresh_tables,
             dynamic,
+            slab: _,
             root_srv_slots,
             root_uav_slots,
             tables_gone,
@@ -3035,7 +3102,10 @@ impl State {
                     list.twins_written();
                     return true;
                 }
-                let (copies, dynamic) = (list.deferred_steps(), self.dynamic.len());
+                let (copies, dynamic) = (
+                    list.deferred_steps(),
+                    (self.dynamic.len(), self.slab.map(|s| (s.3, s.5))),
+                );
                 ROOT_DIFFS.set(0);
                 let done = self.bind_rest(list, p, compute);
                 if list.epoch() != k.epoch {
@@ -3044,7 +3114,7 @@ impl State {
                 if list.deferred_steps() != copies {
                     same_count(3);
                 }
-                if self.dynamic.len() != dynamic {
+                if (self.dynamic.len(), self.slab.map(|s| (s.3, s.5))) != dynamic {
                     same_count(4);
                 }
                 if ROOT_DIFFS.get() != 0 {
@@ -3622,13 +3692,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host
-                    .dynamic_in(bank, 1)
-                    .or_else(|| crate::host::wait_for_slots(|| host.dynamic_in(bank, 1)))
-                else {
+                let Some(index) = self.alloc_dynamic(key.0, heap.id, bank, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, heap.id, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -3700,13 +3766,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host
-                    .dynamic_in(bank, 1)
-                    .or_else(|| crate::host::wait_for_slots(|| host.dynamic_in(bank, 1)))
-                else {
+                let Some(index) = self.alloc_dynamic(key.0, heap.id, bank, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, heap.id, index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -6291,11 +6353,9 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let bank = self.view_bank_for(std::ptr::from_ref(heap) as usize);
-            let Some(first) = host
-                .dynamic_in(bank, n)
-                .or_else(|| crate::host::wait_for_slots(|| host.dynamic_in(bank, n)))
-            else {
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let bank = self.view_bank_for(heap_ptr);
+            let Some(first) = self.alloc_dynamic(heap_ptr, heap.id, bank, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -6324,8 +6384,6 @@ impl State {
                 _ => None,
             };
             named_count(7, 1);
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, heap.id, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + own_count <= host.count());
@@ -8306,6 +8364,7 @@ mod shared_table_tests {
         let p = state.tables_with_extents(&list, &ps, false, &extents);
         assert_eq!(&*v, &*p);
         assert_ne!(v[0].1, u32::MAX);
+        state.flush_slab();
         assert_eq!(state.dynamic.len(), 1);
         assert_eq!(state.dynamic[0].3, 128);
 

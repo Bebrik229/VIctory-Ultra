@@ -66,6 +66,11 @@ pub(super) trait Work: Send {
     fn folded(&self) -> bool {
         false
     }
+    /// Whether a present must wait for this entry rather than forcing past it
+    /// (folded recordings or in-flight [`super::maps_aside`] page mappings).
+    fn unforceable(&self) -> bool {
+        self.folded()
+    }
     fn unfold(self) -> Vec<Self>
     where
         Self: Sized,
@@ -270,9 +275,9 @@ impl<W: Work> Lane<W> {
     /// Waits until everything in the line that is free to run has been done
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
-        let folded: Vec<W::Ask> =
-            self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
-        folded.iter().for_each(W::settle);
+        let unforceable: Vec<W::Ask> =
+            self.lock().items.iter().filter(|e| e.what.unforceable()).filter_map(|e| e.what.ask()).collect();
+        unforceable.iter().for_each(W::settle);
         let mut state = self.lock();
         if state.items.is_empty() && state.running.is_empty() {
             return;
@@ -364,14 +369,15 @@ impl<W: Work> Lane<W> {
     fn step(&self, limit: u64) -> bool {
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        // Whether one of them stands for others not known yet.
-        let mut folded = false;
+        // Whether one of them stands for our own background work (thin list
+        // recordings or page mappings made aside) that a present must not force past.
+        let mut unforceable = false;
         {
             let state = self.lock();
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
-                    folded |= e.what.folded();
+                    unforceable |= e.what.unforceable();
                 }
             }
         }
@@ -388,9 +394,9 @@ impl<W: Work> Lane<W> {
             None => {
                 // Nothing is free to run. With a present in the line the
                 // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
-                if folded {
+                // frames (`super::present`). (Not while our own background
+                // translation or page-mapping work is still under way.)
+                if unforceable {
                     return false;
                 }
                 let state = self.lock();
@@ -587,6 +593,14 @@ impl Work for Job {
         matches!(self, Job::Lists(..))
     }
 
+    fn unforceable(&self) -> bool {
+        match self {
+            Job::Lists(..) => true,
+            Job::Value(wait) => wait.place().0 == super::maps_aside::done_at() as usize,
+            _ => false,
+        }
+    }
+
     fn unfold(self) -> Vec<Self> {
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
@@ -602,8 +616,12 @@ impl Work for Job {
     }
 
     fn settle(ask: &Ask) {
-        if let Ask::Lists(recordings) = ask {
-            recordings.iter().for_each(|r| r.wait());
+        match ask {
+            Ask::Lists(recordings) => recordings.iter().for_each(|r| r.wait()),
+            Ask::Value(wait) if wait.place().0 == super::maps_aside::done_at() as usize => {
+                super::maps_aside::settled();
+            }
+            _ => {}
         }
     }
 
@@ -1035,6 +1053,14 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
 pub(super) fn wait(this: This, fence: This, value: u64) {
     let always = crate::fence::completed(fence) < value;
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
+}
+
+// provenance: Biskwit/VIctory-reloaded ba4528a6d, Biskwit, GPL-3.0-or-later
+/// Queue `this` stands until `wait` is met (page mappings a thread of ours
+/// makes, `super::maps_aside`): nothing if it has nothing in the line and the
+/// wait is met already.
+pub(super) fn value_wait(this: This, wait: crate::list::ValueWait) {
+    LANE.push_behind(this as usize, !wait.met(), Job::Value(wait), || {});
 }
 
 /// A present on queue `this` of `texture`, in the state the lists recorded so

@@ -1178,14 +1178,16 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+// provenance: Biskwit/VIctory-reloaded ba4528a6d, Biskwit, GPL-3.0-or-later
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// one constant page or of unmapped pages). With `VICTORY_PAGE_MAP_ASIDE`
+/// (on unless `=0`), mapped by a thread of ours ([`maps_aside`]); otherwise
+/// done at once.
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -1203,15 +1205,30 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    #[cfg(windows)]
+    let aside = !this.is_null() && behind::on() && maps_aside::on();
+    #[cfg(not(windows))]
+    let aside = {
+        let _ = this;
+        false
+    };
+    // Mapped here: after those still on their way aside (switched off
+    // since, `crate::ab`).
+    #[cfg(windows)]
+    if !aside {
+        maps_aside::settled();
+    }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
+    let gather = many.is_some() || aside;
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
+    let mut map = |to: u64, from: u64, len: u64| {
+        if gather {
             gathered.push((to, from, len));
             true
+        } else {
+            map(to, from, len)
         }
-        None => map(to, from, len),
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1234,6 +1251,21 @@ extern "system" fn copy_page_mappings(
             at += len;
         }
     }
+    #[cfg(windows)]
+    if aside {
+        if !ok {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    pool = format_args!("{pool:#x}"),
+                    "a page mapping asked for pages outside its pool"
+                )
+            });
+        }
+        let done = maps_aside::send(gathered);
+        behind::value_wait(this, crate::list::ValueWait::at_least(maps_aside::done_at(), done));
+        return S_OK;
+    }
     if let Some(many) = many {
         ok &= many(&gathered);
     }
@@ -1242,6 +1274,160 @@ extern "system" fn copy_page_mappings(
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+// provenance: Biskwit/VIctory-reloaded ba4528a6d, Biskwit, GPL-3.0-or-later
+/// `VICTORY_PAGE_MAP_ASIDE` (on by default, `=0` disables; diagnostics builds
+/// can switch it with `VICTORY_AB`): the title's `CopyPageMappingsBatchX`
+/// returns at once and a thread of ours maps the pages, batch after batch in
+/// the order asked. The queue's line stands behind the batch until it is done
+/// (a wait for [`DONE`] put behind what the queue has in the line): a signal
+/// the title makes after it, and every later submission of that queue, comes
+/// after the pages are there, as the console's queue does a page mapping in
+/// turn with its work. A fault on title memory that is not there while batches
+/// are on their way waits for them ([`settled`]).
+///
+/// Why: while the camera turns, the title asks for about 1,100 page unmaps
+/// and 1,100 maps a second, each 2-4 ms queued for the address space's lock;
+/// its main thread waited 3-40 ms for them inside this call in slow frames
+/// (stab-asap-rep1's timelines).
+#[cfg(windows)]
+mod maps_aside {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    /// Batches to map, by number.
+    static BATCHES: Mutex<VecDeque<(u64, Vec<(u64, u64, u64)>)>> = Mutex::new(VecDeque::new());
+    static MORE: Condvar = Condvar::new();
+    /// The last batch asked for, and the last one mapped.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static MAPPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn on() -> bool {
+        #[cfg(feature = "diagnostics")]
+        if let Some(on) = crate::ab::pick("VICTORY_PAGE_MAP_ASIDE") {
+            return on && started();
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_MAP_ASIDE").is_none_or(|v| v != "0"))
+            && started()
+    }
+
+    /// Starts the thread, once: whether there is one.
+    fn started() -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| {
+            let ok = std::thread::Builder::new()
+                .name("victory-page-maps".into())
+                .spawn(work)
+                .is_ok();
+            tracing::info!(
+                ok,
+                "page mappings are made by a thread of ours (VICTORY_PAGE_MAP_ASIDE)"
+            );
+            ok
+        })
+    }
+
+    struct DoneGuard(u64);
+
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            DONE.store(self.0, Ordering::Release);
+            super::behind::wake();
+        }
+    }
+
+    fn work() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        super::no_drain_here();
+        MAPPER.set(true);
+        loop {
+            let (number, ranges) = {
+                let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    match batches.pop_front() {
+                        Some(batch) => break batch,
+                        None => batches = MORE.wait(batches).unwrap_or_else(|e| e.into_inner()),
+                    }
+                }
+            };
+            let _done = DoneGuard(number);
+            let ok = match (crate::resource::many_page_mapper(), crate::resource::page_mapper()) {
+                (Some(many), _) => many(&ranges),
+                (None, Some(map)) => ranges.iter().all(|&(to, from, len)| map(to, from, len)),
+                (None, None) => false,
+            };
+            if !ok {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("a page mapping failed (VICTORY_PAGE_MAP_ASIDE)"));
+            }
+        }
+    }
+
+    /// Hands `ranges` (`to`, `from`, bytes; `from` 0 unmaps) to the thread:
+    /// the number [`DONE`] reaches once they are mapped.
+    pub(super) fn send(ranges: Vec<(u64, u64, u64)>) -> u64 {
+        let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let number = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+        batches.push_back((number, ranges));
+        MORE.notify_one();
+        number
+    }
+
+    /// Where [`DONE`] is, for the line's wait.
+    pub(super) fn done_at() -> u64 {
+        DONE.as_ptr() as u64
+    }
+
+    pub(super) fn done() -> u64 {
+        DONE.load(Ordering::Acquire)
+    }
+
+    /// Waits (half a second at most, not on the thread itself) until the
+    /// batches asked for so far are mapped: whether any was on its way.
+    /// Allocates nothing and takes no lock: called from the fault handler.
+    pub(crate) fn settled() -> bool {
+        let asked = ASKED.load(Ordering::Acquire);
+        if DONE.load(Ordering::Acquire) >= asked || MAPPER.get() {
+            return false;
+        }
+        let began = std::time::Instant::now();
+        while DONE.load(Ordering::Acquire) < asked
+            && began.elapsed() < std::time::Duration::from_millis(500)
+        {
+            std::thread::yield_now();
+        }
+        true
+    }
+}
+
+/// [`maps_aside::settled`], for the fault handler (`crate::watch`).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn maps_settled() -> bool {
+    maps_aside::settled()
+}
+
+/// Address of [`maps_aside`]'s completion counter, for [`crate::list::ValueWait`].
+#[cfg(windows)]
+pub(crate) fn maps_done_at() -> u64 {
+    maps_aside::done_at()
+}
+
+/// Current value of [`maps_aside`]'s completion counter.
+#[cfg(windows)]
+pub(crate) fn maps_done() -> u64 {
+    maps_aside::done()
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

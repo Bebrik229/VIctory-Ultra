@@ -598,14 +598,42 @@ struct RecordedStep {
     fill: Option<FillTo>,
 }
 
+// provenance: DoubleGhosty/cool_fox b2c0275a7, fabian-wolf09, GPL-3.0-or-later
+/// [`does_of`]'s lists. Their memory goes back to the thread when they are
+/// dropped and is used again by the next: a submission has tens of thousands
+/// of steps, and lists that large come from the system and go back to it,
+/// each growth and release a call that waits for the process's
+/// address-space lock (which the title's page mapping waits for too).
+struct Lists {
+    does: Vec<Does>,
+    steps: Vec<RecordedStep>,
+}
+
+thread_local! {
+    static KEPT_LISTS: std::cell::Cell<(Vec<Does>, Vec<RecordedStep>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+impl Drop for Lists {
+    fn drop(&mut self) {
+        let (mut does, mut steps) = (std::mem::take(&mut self.does), std::mem::take(&mut self.steps));
+        does.clear();
+        steps.clear();
+        KEPT_LISTS.set((does, steps));
+    }
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList], clone_fills: bool) -> (Vec<Does>, Vec<RecordedStep>) {
+fn does_of(written: &[(usize, usize)], runs: &[&HostList], clone_fills: bool) -> Lists {
     let cap: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
-    let mut does = Vec::with_capacity(cap);
-    // Which step each is. One list's lock at a time: a submission may
-    // name a list twice.
-    let mut steps = Vec::with_capacity(cap);
+    let (mut does, mut steps) = KEPT_LISTS.take();
+    does.clear();
+    steps.clear();
+    does.reserve(cap);
+    // `steps`: which step each is. One list's lock at a time: a submission
+    // may name a list twice.
+    steps.reserve(cap);
     for list in runs {
         let list_address = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
@@ -654,7 +682,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList], clone_fills: bool) ->
             steps.push(RecordedStep { place: (list_address, i), fill });
         }
     }
-    (does, steps)
+    Lists { does, steps }
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -672,7 +700,8 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs, false);
+    let lists = does_of(&written, runs, false);
+    let (does, steps) = (&lists.does, &lists.steps);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) == Err(BEHIND_PLACED)
         && let Some((placed, reader)) = behind
@@ -931,7 +960,8 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (does, mut steps) = does_of(written, runs, true);
+        let mut lists = does_of(written, runs, true);
+        let (does, steps) = (&lists.does, &mut lists.steps);
         let by_order = placed_order();
         let chosen = plan(&does, stage(), by_order, &mut None);
         if does.iter().any(|d| matches!(d, Does::Placed { .. })) {

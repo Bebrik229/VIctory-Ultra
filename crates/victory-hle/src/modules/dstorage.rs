@@ -350,7 +350,10 @@ impl Files {
         };
         let other = match self.others.len() {
             0 => None,
-            n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
+            n => match worker_index() {
+                Some(idx) => self.others[idx % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
+                None => None,
+            },
         };
         match (other, self.io) {
             (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
@@ -360,13 +363,16 @@ impl Files {
     }
 }
 
-/// A number for this thread: 0 for the first that asks, and so on.
-fn this_thread() -> usize {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    thread_local! {
-        static NUMBER: usize = NEXT.fetch_add(1, Ordering::Relaxed) as usize;
-    }
-    NUMBER.with(|n| *n)
+// provenance: ToLIManl/VIctory-Hydra b29f9ea58, ToLIManl, GPL-3.0-or-later
+thread_local! {
+    static WORKER_INDEX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Returns this DirectStorage worker's explicit index (`0..workers`), or `None`
+/// on non-worker threads (which fall back to `self.first` so they never shift
+/// worker-to-handle mapping and serialize two workers onto one handle).
+fn worker_index() -> Option<usize> {
+    WORKER_INDEX.with(|c| c.get())
 }
 
 /// Another handle to `file`, for reading; `None` if the host gives none
@@ -644,10 +650,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(0, |p| p.clamp(-2, 2));
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
+                        WORKER_INDEX.with(|c| c.set(Some(i)));
                         #[cfg(windows)]
                         if priority != 0 {
                             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};

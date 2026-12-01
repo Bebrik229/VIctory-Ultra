@@ -4630,7 +4630,7 @@ fn dynamic_wait() -> bool {
 static DYNAMIC_WAITS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-pub(crate) fn wait_for_slots(mut take: impl FnMut() -> Option<u32>) -> Option<u32> {
+pub(crate) fn wait_for_slots<T>(mut take: impl FnMut() -> Option<T>) -> Option<T> {
     let began = std::time::Instant::now();
     DYNAMIC_WAITS[0].fetch_add(1, Ordering::Relaxed);
     let mut found = None;
@@ -4718,6 +4718,13 @@ fn land() {
 /// How many of `landed` flights, oldest first, are past the newest `lag`.
 fn landed_past_lag(landed: usize, lag: usize) -> usize {
     landed.saturating_sub(lag)
+}
+
+/// Whether `victory-late-wait` resets landed host lists asynchronously when
+/// [`relay`] is active (`VICTORY_ASYNC_RECYCLE=0` disables; on by default).
+fn async_recycle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_RECYCLE").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -6985,7 +6992,27 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        if !apart {
+        // provenance: ToLIManl/VIctory-Hydra b29f9ea58, ToLIManl, GPL-3.0-or-later
+        // With the relay active, `victory-late-wait` resets landed lists off the
+        // submitting thread when poked by `relay_land`. `land()` always retains
+        // `bury_lag()` entries (64 on >18 GB RAM, 16 on limited RAM), so the
+        // backpressure ceiling must sit `64` above `bury_lag()` rather than at
+        // a raw `64` (which previously forced inline `land()` on every submit).
+        let recycle_inline = !relay() || !async_recycle_on() || {
+            let lag = bury_lag() as usize;
+            let cap = lag.saturating_add(64);
+            let mut l = line();
+            let pending = l.landed.len();
+            if pending > lag && pending <= cap {
+                l.poke = true;
+                drop(l);
+                LINE_MOVED.notify_one();
+                false
+            } else {
+                pending > cap
+            }
+        };
+        if recycle_inline {
             let _landing = crate::timeline::span("landed lists reset and given back");
             land();
         }
@@ -10637,6 +10664,15 @@ enum Touch {
     Part,
 }
 
+// provenance: DoubleGhosty/cool_fox b2c0275a7, fabian-wolf09, GPL-3.0-or-later
+// The list of touches is used again by the next submission: some 20,000 steps,
+// a megabyte, which the system gives and takes back each time otherwise, every
+// growth and release a call that waits for the process's address-space lock
+// (the title's page mapping waits for it too).
+thread_local! {
+    static KEPT_TOUCHES: std::cell::Cell<Vec<Touch>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// Of `steps`, up to the first that writes title memory: the copies given to
 /// shaders, each with the range its refreshes before that cover.
 fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
@@ -11076,7 +11112,9 @@ impl Batch {
         }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
             ByCopy::with_capacity_and_hasher(64, Default::default());
-        let mut touches = Vec::with_capacity(steps + parts.len());
+        let mut touches = KEPT_TOUCHES.take();
+        touches.clear();
+        touches.reserve(steps + parts.len());
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 touches.push(Touch::Part);
@@ -11103,10 +11141,11 @@ impl Batch {
             }
         }
         planning.next("refreshes in front: the spans");
-        let spans: Vec<_> = front_spans(touches.into_iter())
+        let spans: Vec<_> = front_spans(touches.drain(..))
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
+        KEPT_TOUCHES.set(touches);
         self.refresh_spans(spans, due, planning);
     }
 
@@ -11228,7 +11267,9 @@ impl Batch {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
             ByCopy::with_capacity_and_hasher(64, Default::default());
         let cap: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
-        let mut touches = Vec::with_capacity(cap);
+        let mut touches = KEPT_TOUCHES.take();
+        touches.clear();
+        touches.reserve(cap);
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
@@ -11244,10 +11285,11 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let due: Vec<_> = written_spans(touches.drain(..))
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        KEPT_TOUCHES.set(touches);
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }

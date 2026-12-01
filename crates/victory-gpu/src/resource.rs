@@ -1812,7 +1812,7 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
-    /// A texture of [`PLACED_TEXTURES`].
+    /// A texture of [`placed_textures_map`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
     /// ([`want_level`]; `u32::MAX`: none said).
@@ -2541,7 +2541,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = placed_textures_map().read().unwrap_or_else(|e| e.into_inner());
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
@@ -3381,7 +3381,7 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    placed_textures_map().read().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -4141,10 +4141,21 @@ pub(crate) extern "system" fn create_at_address(
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address);
 /// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
+/// ([`let_go_idle`]) and made again on the next use
+/// (provenance: ToLIManl/VIctory-Hydra#23 01d93eaa1, justadudeinbulgaria, GPL-3.0-or-later).
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+type PlacedTextureMap = std::collections::HashMap<
+    (u64, [u32; 14]),
+    usize,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
+#[cfg(windows)]
+fn placed_textures_map() -> &'static std::sync::RwLock<PlacedTextureMap> {
+    static MAP: std::sync::OnceLock<std::sync::RwLock<PlacedTextureMap>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::RwLock::new(PlacedTextureMap::default()))
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -4240,7 +4251,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = placed_textures_map().read().unwrap_or_else(|e| e.into_inner());
     let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
     Some(*found as This)
 }
@@ -4313,7 +4324,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             return Some(object);
         }
     }
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
     // that feature this whole block -- its mutex, its set, and its O(seen
@@ -4334,7 +4344,26 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    // Fast read-lock O(1) hit path (unconditional across diagnostics and release):
+    // avoids exclusive lock contention on placed-texture lookups once created
+    // (provenance: ToLIManl/VIctory-Hydra#23 01d93eaa1, justadudeinbulgaria, GPL-3.0-or-later).
+    {
+        let map = placed_textures_map().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, *desc)) {
+            drop(map);
+            RECENT.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let arr = borrow.get_or_insert_with(|| {
+                    vec![(0u64, [0u32; 14], 0usize); RECENT_CAP].into_boxed_slice()
+                });
+                arr[recent_slot] = (address, *desc, r);
+            });
+            return Some(r as This);
+        }
+    }
+    let mut map = placed_textures_map().write().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
+        drop(map);
         RECENT.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let arr = borrow.get_or_insert_with(|| {

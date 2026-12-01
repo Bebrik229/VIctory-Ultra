@@ -314,6 +314,11 @@ pub(crate) struct HostHeap {
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
     /// The host resource each title physical slot views, held while the slot does.
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Lock-free mirror of each dynamic slot's raw COM pointer (updated under
+    /// `banks[bank].kept[local]`), letting single-owner dynamic slots (`index >= count`)
+    /// skip the per-slot mutex lock completely when the same resource is bound again
+    /// (provenance: ToLIManl/VIctory-Hydra#23 01d93eaa1, justadudeinbulgaria, GPL-3.0-or-later).
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     strides: Option<super::card_tables::CardTable>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
@@ -2163,6 +2168,9 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..title_cap).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..banks_n * dyn_per_bank as usize)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
             strides,
             buffers: Slots::new(virt_count as usize),
             changed: Slots::new(virt_count as usize),
@@ -2264,7 +2272,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 fn make_slot_words(cap: u32) -> Vec<u64> {
     let cap = cap as usize;
-    let mut words = vec![0u64; cap.div_ceil(64)];
+    let mut words = vec![0u64; bits::words(cap)];
     let rem = cap % 64;
     if rem != 0
         && let Some(last) = words.last_mut()
@@ -2274,72 +2282,175 @@ fn make_slot_words(cap: u32) -> Vec<u64> {
     words
 }
 
-/// Finds the first contiguous run of `n` zero bits in `[lo, hi)` across `words_len` words.
-fn find_free_run_with(
-    words_len: usize,
-    mut word_at: impl FnMut(usize) -> u64,
-    lo: usize,
-    hi: usize,
-    n: usize,
-) -> Option<usize> {
-    if n == 0 || lo >= hi || hi - lo < n || words_len == 0 {
-        return None;
+/// Packed-`u64` two-ended dynamic descriptor slot bitmap primitives
+/// (provenance: ToLIManl/VIctory-Hydra#23 81386fcf5, ToLIManl, GPL-3.0-or-later).
+mod bits {
+    pub(super) fn words(slots: usize) -> usize {
+        slots.div_ceil(64)
     }
-    let first_word = lo / 64;
-    let last_word = ((hi - 1) / 64).min(words_len - 1);
-    if first_word > last_word {
-        return None;
-    }
-    let lo_bit = lo % 64;
-    let hi_bit = hi % 64;
-    let mut run = 0usize;
-    for w in first_word..=last_word {
-        let mut taken = word_at(w);
-        if w == first_word && lo_bit != 0 {
-            taken |= (1u64 << lo_bit) - 1;
+
+    pub(super) fn fill(bits: &mut [u64], first: usize, end: usize, set: bool) {
+        if first >= end {
+            return;
         }
-        if w == last_word && hi_bit != 0 {
-            taken |= !0u64 << hi_bit;
-        }
-        if taken == u64::MAX {
-            run = 0;
-            continue;
-        }
-        if taken == 0 {
-            if n <= 64 {
-                return Some(w * 64 - run);
-            }
-            run += 64;
-            if run >= n {
-                return Some((w + 1) * 64 - run);
-            }
-            continue;
-        }
-        let mut free = !taken;
-        if run > 0 {
-            let prefix = taken.trailing_zeros() as usize;
-            if run + prefix >= n {
-                return Some(w * 64 - run);
-            }
-            if prefix > 0 {
-                free &= !((1u64 << prefix) - 1);
-            }
-            run = 0;
-        }
-        while free != 0 {
-            let b = free.trailing_zeros() as usize;
-            let len = (free >> b).trailing_ones() as usize;
-            if len >= n {
-                return Some(w * 64 + b);
-            }
-            if b + len == 64 {
-                run = len;
-                break;
-            }
-            free &= !(((1u64 << len) - 1) << b);
+        if set {
+            super::set_bits(bits, first, end - first);
+        } else {
+            let _ = super::clear_and_count_bits(bits, first, end);
         }
     }
-    None
+
+    #[cfg(test)]
+    pub(super) fn count(bits: &[u64], start: usize, end: usize) -> usize {
+        if start >= end {
+            return 0;
+        }
+        let first_word = start / 64;
+        let last_word = (end - 1) / 64;
+        let lo_mask = !0u64 << (start % 64);
+        let hi_bit = end % 64;
+        let hi_mask = if hi_bit == 0 { !0u64 } else { (1u64 << hi_bit) - 1 };
+        if first_word == last_word {
+            return (bits[first_word] & lo_mask & hi_mask).count_ones() as usize;
+        }
+        let mut n = (bits[first_word] & lo_mask).count_ones() as usize;
+        for &w in &bits[first_word + 1..last_word] {
+            n += w.count_ones() as usize;
+        }
+        n + (bits[last_word] & hi_mask).count_ones() as usize
+    }
+
+    /// The first slot of `[from, to)` that is taken (`set`) or free, else `to`.
+    pub(super) fn next(bits: &[u64], from: usize, to: usize, set: bool) -> usize {
+        next_with(bits.len(), |w| bits[w], from, to, set)
+    }
+
+    pub(super) fn next_with(
+        words_len: usize,
+        mut word_at: impl FnMut(usize) -> u64,
+        from: usize,
+        to: usize,
+        set: bool,
+    ) -> usize {
+        let mut at = from;
+        while at < to {
+            let (word, low) = (at / 64, at % 64);
+            if word >= words_len {
+                return to;
+            }
+            let raw = word_at(word);
+            let w = (if set { raw } else { !raw }) >> low;
+            if w != 0 {
+                return (word * 64 + low + w.trailing_zeros() as usize).min(to);
+            }
+            at = (word + 1) * 64;
+        }
+        to
+    }
+
+    /// One past the highest slot of `[0, to)` that is taken (`set`) or free, else `0`.
+    #[allow(dead_code)]
+    fn prev_end(bits: &[u64], to: usize, set: bool) -> usize {
+        prev_end_with(|w| bits[w], to, set)
+    }
+
+    fn prev_end_with(mut word_at: impl FnMut(usize) -> u64, to: usize, set: bool) -> usize {
+        let mut at = to;
+        while at > 0 {
+            let word = (at - 1) / 64;
+            let high = at - word * 64;
+            let mask = if high == 64 { u64::MAX } else { (1u64 << high) - 1 };
+            let raw = word_at(word);
+            let w = (if set { raw } else { !raw }) & mask;
+            if w != 0 {
+                return word * 64 + (64 - w.leading_zeros() as usize);
+            }
+            at = word * 64;
+        }
+        0
+    }
+
+    /// The first slot at or past `from` that starts `n` free slots all below `to`.
+    pub(super) fn first_run(bits: &[u64], from: usize, to: usize, n: usize) -> Option<usize> {
+        first_run_with(bits.len(), |w| bits[w], from, to, n)
+    }
+
+    pub(super) fn first_run_with(
+        words_len: usize,
+        mut word_at: impl FnMut(usize) -> u64,
+        from: usize,
+        to: usize,
+        n: usize,
+    ) -> Option<usize> {
+        let mut at = from;
+        while at + n <= to {
+            let free = next_with(words_len, &mut word_at, at, to, false);
+            if free + n > to {
+                return None;
+            }
+            let taken = next_with(words_len, &mut word_at, free, free + n, true);
+            if taken - free >= n {
+                return Some(free);
+            }
+            at = taken + 1;
+        }
+        None
+    }
+
+    /// The highest slot below `end` that starts `n` free slots all below `end`.
+    /// Large allocations (> `LARGE_DYNAMIC`) take from the top down so small slab
+    /// tails cannot fragment the upper region needed by >256-slot tables.
+    pub(super) fn last_run(bits: &[u64], end: usize, n: usize) -> Option<usize> {
+        last_run_with(|w| bits[w], end, n)
+    }
+
+    pub(super) fn last_run_with(
+        mut word_at: impl FnMut(usize) -> u64,
+        end: usize,
+        n: usize,
+    ) -> Option<usize> {
+        let mut at = end;
+        while at >= n {
+            let free_end = prev_end_with(&mut word_at, at, false);
+            if free_end < n {
+                return None;
+            }
+            let taken_end = prev_end_with(&mut word_at, free_end, true);
+            if free_end - taken_end >= n {
+                return Some(free_end - n);
+            }
+            at = taken_end;
+        }
+        None
+    }
+
+    /// Threshold above which dynamic descriptor tables allocate top-down instead of bottom-up.
+    pub(super) const LARGE_DYNAMIC: usize = 256;
+
+    /// Two-ended allocator search: `<= LARGE_DYNAMIC` searches bottom-up from the lowest-free
+    /// hint `low` (exact first-fit over `[0, end)`), while `> LARGE_DYNAMIC` searches top-down
+    /// via [`last_run`] over `[0, end)`.
+    pub(super) fn two_ended_run(bits: &[u64], low: usize, end: usize, n: usize) -> Option<usize> {
+        if n > LARGE_DYNAMIC {
+            last_run(bits, end, n)
+        } else {
+            first_run(bits, low, end, n)
+        }
+    }
+
+    pub(super) fn two_ended_run_with(
+        words_len: usize,
+        word_at: impl FnMut(usize) -> u64,
+        low: usize,
+        end: usize,
+        n: usize,
+    ) -> Option<usize> {
+        if n > LARGE_DYNAMIC {
+            last_run_with(word_at, end, n)
+        } else {
+            first_run_with(words_len, word_at, low, end, n)
+        }
+    }
 }
 
 fn set_bits(words: &mut [u64], first: usize, n: usize) {
@@ -2423,11 +2534,9 @@ fn alloc_bank(bank: &HeapBank, n: u32) -> Option<u32> {
     if !enough {
         return None;
     }
-    let cursor = (*next as usize) % end;
-    let second_end = cursor.saturating_add(n_usize.saturating_sub(1)).min(end);
-    let words_len = taken.len();
-    let found = find_free_run_with(words_len, |w| taken[w], cursor, end, n_usize)
-        .or_else(|| find_free_run_with(words_len, |w| taken[w], 0, second_end, n_usize));
+    // Two-ended search: small (<= 256) bottom-up from lowest-free hint `next`,
+    // large (> 256) top-down (`bits::two_ended_run`) to prevent slab fragmentation.
+    let found = bits::two_ended_run(taken, *next as usize, end, n_usize);
     let Some(first) = found else {
         bank.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
         DYNAMIC_LOW[0].fetch_min(
@@ -2437,15 +2546,69 @@ fn alloc_bank(bank: &HeapBank, n: u32) -> Option<u32> {
         DYNAMIC_LOW[1].store(bank.cap, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
-    set_bits(taken, first, n_usize);
+    bits::fill(taken, first, first + n_usize, true);
     let free = bank
         .free
         .fetch_sub(n, std::sync::atomic::Ordering::Relaxed)
         .saturating_sub(n);
     DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
     DYNAMIC_LOW[1].store(bank.cap, std::sync::atomic::Ordering::Relaxed);
-    *next = ((first + n_usize) % end) as u32;
+    if first <= *next as usize {
+        *next = bits::next(taken, *next as usize, end, false) as u32;
+    }
     Some(first as u32)
+}
+
+fn alloc_bank_slab(bank: &HeapBank, want: u32, slab: u32) -> Option<(u32, u32)> {
+    let end = bank.cap as usize;
+    if want == 0 || want as usize > end {
+        return None;
+    }
+    if bank.free.load(std::sync::atomic::Ordering::Relaxed) < want
+        || want >= bank.too_long.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let target = want.max(slab).min(bank.cap);
+    let mut guard = bank.next.lock().unwrap_or_else(|e| e.into_inner());
+    let (next, taken) = &mut *guard;
+    let free = bank.free.load(std::sync::atomic::Ordering::Relaxed);
+    let too_long = bank.too_long.load(std::sync::atomic::Ordering::Relaxed);
+    let try_alloc = |n: u32, taken: &[u64], low: usize| -> Option<usize> {
+        if free >= n && n < too_long {
+            bits::two_ended_run(taken, low, end, n as usize)
+        } else {
+            None
+        }
+    };
+    let (first, got) = if let Some(first) = try_alloc(target, taken, *next as usize) {
+        (first, target)
+    } else if target > want
+        && let Some(first) = try_alloc(want, taken, *next as usize)
+    {
+        if free >= target && target < too_long {
+            bank.too_long.fetch_min(target, std::sync::atomic::Ordering::Relaxed);
+        }
+        (first, want)
+    } else {
+        if free >= want && want < too_long {
+            bank.too_long.fetch_min(want, std::sync::atomic::Ordering::Relaxed);
+        }
+        DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
+        DYNAMIC_LOW[1].store(bank.cap, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
+    bits::fill(taken, first, first + got as usize, true);
+    let rem_free = bank
+        .free
+        .fetch_sub(got, std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(got);
+    DYNAMIC_LOW[0].fetch_min(rem_free, std::sync::atomic::Ordering::Relaxed);
+    DYNAMIC_LOW[1].store(bank.cap, std::sync::atomic::Ordering::Relaxed);
+    if first <= *next as usize {
+        *next = bits::next(taken, *next as usize, end, false) as u32;
+    }
+    Some((first as u32, got))
 }
 
 fn free_bank(bank: &HeapBank, at: u32, n: u32) {
@@ -2458,6 +2621,9 @@ fn free_bank(bank: &HeapBank, at: u32, n: u32) {
     let given = clear_and_count_bits(&mut guard.1, start, end);
     bank.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
     bank.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+    if given > 0 {
+        guard.0 = guard.0.min(at);
+    }
 }
 
 impl HostHeap {
@@ -2587,24 +2753,14 @@ impl HostHeap {
             return None;
         }
         let words_len = guards[0].1.len();
-        let cursor = (guards[0].0 as usize) % end;
-        let second_end = cursor.saturating_add(n_usize.saturating_sub(1)).min(end);
-        let found = find_free_run_with(
+        let low = guards.iter().map(|g| g.0 as usize).max().unwrap_or(0).min(end);
+        let found = bits::two_ended_run_with(
             words_len,
             |w| guards.iter().fold(0u64, |acc, g| acc | g.1[w]),
-            cursor,
+            low,
             end,
             n_usize,
-        )
-        .or_else(|| {
-            find_free_run_with(
-                words_len,
-                |w| guards.iter().fold(0u64, |acc, g| acc | g.1[w]),
-                0,
-                second_end,
-                n_usize,
-            )
-        });
+        );
         let Some(first) = found else {
             #[cfg(feature = "diagnostics")]
             {
@@ -2614,10 +2770,11 @@ impl HostHeap {
             }
             return None;
         };
-        let next_cursor = ((first + n_usize) % end) as u32;
         for (b_idx, g) in guards.iter_mut().enumerate() {
-            set_bits(&mut g.1, first, n_usize);
-            g.0 = next_cursor;
+            bits::fill(&mut g.1, first, first + n_usize, true);
+            if first <= g.0 as usize {
+                g.0 = bits::next(&g.1, g.0 as usize, end, false) as u32;
+            }
             self.banks[b_idx].free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         }
         for s in &r.shared_dyn[first..first + n_usize] {
@@ -2626,6 +2783,141 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         Some(r.dyn_virt_base + first as u32)
+    }
+
+    /// Reserves up to `want.max(slab)` consecutive free dynamic slots in `bank`
+    /// in a single lock acquisition, falling back to `want` if the larger slab
+    /// does not fit (provenance: ToLIManl/VIctory-Hydra d831214bd & 81386fcf5, ToLIManl, GPL-3.0-or-later).
+    pub(crate) fn dynamic_slab_in(&self, bank: usize, want: u32, slab: u32) -> Option<(u32, u32)> {
+        if self.sampler || want == 0 || want > self.dynamic {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        let b = bank.min(self.banks.len() - 1);
+        let Some((first, got)) = alloc_bank_slab(&self.banks[b], want, slab) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let bk = &self.banks[b];
+                let (_, taken) = &*bk.next.lock().unwrap_or_else(|e| e.into_inner());
+                let largest_free = largest_free_run(taken, bk.cap);
+                tracing::warn!(
+                    bank = b,
+                    n = want,
+                    largest_free,
+                    free = bk.free.load(std::sync::atomic::Ordering::Relaxed),
+                    capacity = self.dynamic,
+                    "no free dynamic descriptor slots: a table is not made"
+                );
+            });
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            }
+            return None;
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        Some((self.dyn_virt_base() + b as u32 * self.dyn_per_bank() + first, got))
+    }
+
+    /// Reserves up to `want.max(slab)` consecutive free dynamic slots across
+    /// the heap (mirrored across banks when multi-bank), falling back to `want`.
+    #[allow(dead_code)]
+    pub(crate) fn dynamic_slab(&self, want: u32, slab: u32) -> Option<(u32, u32)> {
+        if self.sampler || want == 0 || want > self.dynamic {
+            return None;
+        }
+        let Some(r) = &self.remap else {
+            return self.dynamic_slab_in(0, want, slab);
+        };
+        if self.banks.len() <= 1 {
+            return self.dynamic_slab_in(0, want, slab);
+        }
+        let end = r.dyn_per_bank as usize;
+        if end == 0 || want as usize > end {
+            return None;
+        }
+        let target = want.max(slab).min(r.dyn_per_bank);
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        if self
+            .banks
+            .iter()
+            .any(|b| b.free.load(std::sync::atomic::Ordering::Relaxed) < want)
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            }
+            return None;
+        }
+        let mut guards: Vec<_> = self
+            .banks
+            .iter()
+            .map(|b| b.next.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        if self
+            .banks
+            .iter()
+            .any(|b| b.free.load(std::sync::atomic::Ordering::Relaxed) < want)
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            }
+            return None;
+        }
+        let words_len = guards[0].1.len();
+        let low = guards.iter().map(|g| g.0 as usize).max().unwrap_or(0).min(end);
+        let try_shared = |n: u32| -> Option<usize> {
+            bits::two_ended_run_with(
+                words_len,
+                |w| guards.iter().fold(0u64, |acc, g| acc | g.1[w]),
+                low,
+                end,
+                n as usize,
+            )
+        };
+        let (first, got) = if let Some(first) = try_shared(target) {
+            (first, target)
+        } else if target > want
+            && let Some(first) = try_shared(want)
+        {
+            (first, want)
+        } else {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::DynamicRefused, 1);
+                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
+            }
+            return None;
+        };
+        let got_usize = got as usize;
+        for (b_idx, g) in guards.iter_mut().enumerate() {
+            bits::fill(&mut g.1, first, first + got_usize, true);
+            if first <= g.0 as usize {
+                g.0 = bits::next(&g.1, g.0 as usize, end, false) as u32;
+            }
+            self.banks[b_idx].free.fetch_sub(got, std::sync::atomic::Ordering::Relaxed);
+        }
+        for s in &r.shared_dyn[first..first + got_usize] {
+            s.store(true, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+        Some((r.dyn_virt_base + first as u32, got))
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3939,12 +4231,12 @@ impl HostHeap {
                 ptr: start + i as usize * inc,
             }
         };
-        let wkey = ListViews::key(words);
+        let wkey = listed_key(words);
         let (at, cold_idx, listed) = match views.made.entry(wkey) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let made = e.into_mut();
                 match batch.as_deref_mut() {
-                    None => self.keep(index, made.kept.clone()),
+                    None => self.keep_ref(index, made.kept.as_ref()),
                     Some(batch) => {
                         let _ = batch.now;
                         if !made.list_kept {
@@ -3987,7 +4279,7 @@ impl HostHeap {
                 views.cold.push(view);
                 let mut list_kept = false;
                 match batch.as_deref_mut() {
-                    None => self.keep(index, kept.clone()),
+                    None => self.keep_ref(index, kept.as_ref()),
                     Some(batch) => {
                         let _ = batch.now;
                         list_kept = true;
@@ -4477,29 +4769,46 @@ impl HostHeap {
     }
 
     fn keep_with(&self, index: u32, resource: Option<ID3D12Resource>, retire: Option<&mut Vec<ID3D12Resource>>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
         let Some(target) = self.resolve_for_read(index) else {
             if index < self.count {
                 self.made.set_has_kept(index, false);
             }
             return;
         };
-        let is_title = matches!(target, SlotTarget::Title { .. });
-        let slot = match target {
-            SlotTarget::Title { phys } => self.kept.get(phys as usize),
-            SlotTarget::Dyn { bank, local, .. } => self.banks[bank].kept.get(local as usize),
+        let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
+        let (is_title, slot, raw_slot) = match target {
+            SlotTarget::Title { phys } => (true, self.kept.get(phys as usize), None),
+            SlotTarget::Dyn { bank, local, .. } => {
+                let raw_idx = bank * self.dyn_per_bank() as usize + local as usize;
+                let raw_slot = self.kept_raw.get(raw_idx);
+                if index >= self.count
+                    && let Some(rs) = raw_slot
+                    && rs.load(Relaxed) == raw
+                {
+                    return;
+                }
+                (false, self.banks[bank].kept.get(local as usize), raw_slot)
+            }
         };
         let Some(slot) = slot else {
             return;
         };
         let has_res = resource.is_some();
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().map_or(0, |r| r.as_raw() as usize) == raw {
+                if let Some(rs) = raw_slot {
+                    rs.store(raw, Relaxed);
+                }
                 if is_title {
                     self.made.set_has_kept(index, has_res);
                 }
                 return;
+            }
+            if let Some(rs) = raw_slot {
+                rs.store(raw, Relaxed);
             }
             std::mem::replace(&mut *slot, resource)
         };
@@ -4511,6 +4820,61 @@ impl HostHeap {
                 Some(buf) => buf.push(old),
                 None => crate::host::retire_resource(old),
             }
+        }
+    }
+
+    /// Like [`HostHeap::keep`], borrowing `resource` so hits on single-owner
+    /// dynamic slots avoid COM `AddRef`/`Release` and the per-slot mutex
+    /// (provenance: ToLIManl/VIctory-Hydra#23 01d93eaa1, justadudeinbulgaria, GPL-3.0-or-later).
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        let Some(target) = self.resolve_for_read(index) else {
+            if index < self.count {
+                self.made.set_has_kept(index, false);
+            }
+            return;
+        };
+        let raw = resource.map_or(0, |r| r.as_raw() as usize);
+        let (is_title, slot, raw_slot) = match target {
+            SlotTarget::Title { phys } => (true, self.kept.get(phys as usize), None),
+            SlotTarget::Dyn { bank, local, .. } => {
+                let raw_idx = bank * self.dyn_per_bank() as usize + local as usize;
+                let raw_slot = self.kept_raw.get(raw_idx);
+                if index >= self.count
+                    && let Some(rs) = raw_slot
+                    && rs.load(Relaxed) == raw
+                {
+                    return;
+                }
+                (false, self.banks[bank].kept.get(local as usize), raw_slot)
+            }
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        let has_res = resource.is_some();
+        let old = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map_or(0, |r| r.as_raw() as usize) == raw {
+                if let Some(rs) = raw_slot {
+                    rs.store(raw, Relaxed);
+                }
+                if is_title {
+                    self.made.set_has_kept(index, has_res);
+                }
+                return;
+            }
+            if let Some(rs) = raw_slot {
+                rs.store(raw, Relaxed);
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        if is_title {
+            self.made.set_has_kept(index, has_res);
+        }
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
         }
     }
 
@@ -4554,7 +4918,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -4599,7 +4963,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -4712,7 +5076,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -4760,7 +5124,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
         true
     }
 
@@ -8126,14 +8490,16 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
+        let base = heap.dyn_virt_base();
+        // Large (> 256) allocates top-down; small (<= 256) allocates bottom-up.
         let a = heap.dynamic(heap.dynamic - 100).unwrap();
         let b = heap.dynamic(60).unwrap();
-        assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
-        // 40 left at the end: 50 do not fit until something is given back.
+        assert_eq!((a, b), (base + 100, base));
+        // 40 left at [60..100): 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
         heap.release(a, 50);
-        assert_eq!(heap.dynamic(50), Some(4));
-        assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+        assert_eq!(heap.dynamic(50), Some(base + 60));
+        assert_eq!(heap.dynamic(40), Some(base + 110));
     }
 
     #[test]
@@ -8142,13 +8508,14 @@ mod tests {
             eprintln!("no host descriptor heap; skipped");
             return;
         };
+        let base = heap.dyn_virt_base();
         let first = heap.dynamic(1).unwrap();
         let left = heap.dynamic(2).unwrap();
         let right = heap.dynamic(2).unwrap();
         let rest = heap.dynamic(heap.dynamic - 5).unwrap();
-        assert_eq!((first, left, right, rest), (4, 5, 7, 9));
+        assert_eq!((first, left, right, rest), (base, base + 1, base + 3, base + 5));
 
-        // Reallocating the left half puts the cursor back in the middle.
+        // Releasing and reallocating merges adjacent holes and packs from the low end.
         heap.release(left, 2);
         assert_eq!(heap.dynamic(2), Some(left));
         heap.release(left, 2);
@@ -8161,6 +8528,206 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn dynamic_slab_reserves_chunk_and_falls_back_to_exact_want() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let base = heap.dyn_virt_base();
+        let (first, got) = heap.dynamic_slab(3, 256).unwrap();
+        assert_eq!((first, got), (base, 256.min(heap.dynamic)));
+        // Returning the unused tail frees it immediately for subsequent allocations.
+        heap.release(first + 3, got - 3);
+        let used = heap.dynamic(heap.dynamic - 20).unwrap();
+        // Large (> 256) allocates from the top down: [20..heap.dynamic).
+        assert_eq!(used, base + 20);
+        // Only 17 slots remain at [3..20): asking for 8 with slab=256 falls back to exact 8.
+        let (fallback_first, fallback_got) = heap.dynamic_slab(8, 256).unwrap();
+        assert_eq!((fallback_first, fallback_got), (first + 3, 8));
+        heap.release(first, 3);
+        heap.release(used, heap.dynamic - 20);
+        heap.release(fallback_first, fallback_got);
+    }
+
+    #[test]
+    fn large_dynamic_allocations_stay_isolated_from_small_slab_fragmentation() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let base = heap.dyn_virt_base();
+        // Churn many small slabs and leave odd-numbered 3-slot prefixes pinned while freeing tails.
+        let mut pinned = Vec::new();
+        for _ in 0..400 {
+            let (first, got) = heap.dynamic_slab(3, 256).unwrap();
+            heap.release(first + 3, got - 3);
+            pinned.push((first, 3));
+        }
+        // Large >256 tables (like the 258-slot table seen in logs) still get contiguous space at the top.
+        let big1 = heap.dynamic(258).unwrap();
+        let big2 = heap.dynamic(300).unwrap();
+        assert_eq!(big1, base + heap.dynamic - 258);
+        assert_eq!(big2, base + heap.dynamic - 258 - 300);
+        heap.release(big1, 258);
+        heap.release(big2, 300);
+        for (first, n) in pinned {
+            heap.release(first, n);
+        }
+    }
+
+    /// What `HostHeap::dynamic` and `release` do with one `bool` for each slot: the model the
+    /// packed bits are held to, step for step (two-ended: <= LARGE_DYNAMIC bottom-up first-fit,
+    /// > LARGE_DYNAMIC top-down).
+    struct Reference {
+        next: usize,
+        taken: Vec<bool>,
+        free: u32,
+        too_long: u32,
+    }
+
+    impl Reference {
+        fn new(slots: usize) -> Self {
+            Self {
+                next: 0,
+                taken: vec![false; slots],
+                free: slots as u32,
+                too_long: u32::MAX,
+            }
+        }
+
+        fn alloc(&mut self, n: usize) -> Option<usize> {
+            let end = self.taken.len();
+            if n == 0 || n > end {
+                return None;
+            }
+            let enough = self.free as usize >= n && n < self.too_long as usize;
+            let found = if !enough {
+                None
+            } else if n > bits::LARGE_DYNAMIC {
+                let (mut run, mut res) = (0, None);
+                for at in (0..end).rev() {
+                    run = if self.taken[at] { 0 } else { run + 1 };
+                    if run == n {
+                        res = Some(at);
+                        break;
+                    }
+                }
+                res
+            } else {
+                let (mut run, mut res) = (0, None);
+                for at in self.next..end {
+                    run = if self.taken[at] { 0 } else { run + 1 };
+                    if run == n {
+                        res = Some(at + 1 - n);
+                        break;
+                    }
+                }
+                res
+            };
+            let Some(first) = found else {
+                if enough {
+                    self.too_long = self.too_long.min(n as u32);
+                }
+                return None;
+            };
+            self.taken[first..first + n].fill(true);
+            self.free -= n as u32;
+            if first <= self.next {
+                self.next = (self.next..end).find(|&i| !self.taken[i]).unwrap_or(end);
+            }
+            Some(first)
+        }
+
+        fn release(&mut self, at: usize, n: usize) {
+            let end = (at + n).min(self.taken.len());
+            if let Some(slots) = self.taken.get_mut(at..end) {
+                let given = slots.iter().filter(|t| **t).count() as u32;
+                self.free += given;
+                self.too_long = u32::MAX;
+                slots.fill(false);
+                if given > 0 {
+                    self.next = self.next.min(at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_ended_packed_bits_match_bool_reference() {
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        let mut below = |limit: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as usize) % limit
+        };
+        for slots in [64, 130, 513, 1024] {
+            let mut reference = Reference::new(slots);
+            let mut bits_taken = make_slot_words(slots as u32);
+            let mut next = 0u32;
+            let mut free = slots as u32;
+            let mut too_long = u32::MAX;
+            let mut live: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..800 {
+                if !live.is_empty() && below(3) == 0 {
+                    let (at, n) = live.swap_remove(below(live.len()));
+                    reference.release(at, n);
+                    let end = (at + n).min(slots);
+                    if at <= end {
+                        let given = bits::count(&bits_taken, at, end) as u32;
+                        free += given;
+                        too_long = u32::MAX;
+                        bits::fill(&mut bits_taken, at, end, false);
+                        if given > 0 {
+                            next = next.min(at as u32);
+                        }
+                    }
+                } else {
+                    let big = below(10) == 0;
+                    let n = if big {
+                        bits::LARGE_DYNAMIC + 1 + below(128)
+                    } else {
+                        1 + below(48)
+                    };
+                    let got = if n == 0 || n > slots {
+                        None
+                    } else {
+                        let enough = free as usize >= n && n < too_long as usize;
+                        let found = if enough {
+                            bits::two_ended_run(&bits_taken, next as usize, slots, n)
+                        } else {
+                            None
+                        };
+                        match found {
+                            Some(first) => {
+                                bits::fill(&mut bits_taken, first, first + n, true);
+                                free -= n as u32;
+                                if first <= next as usize {
+                                    next = bits::next(&bits_taken, next as usize, slots, false) as u32;
+                                }
+                                Some(first)
+                            }
+                            None => {
+                                if enough {
+                                    too_long = too_long.min(n as u32);
+                                }
+                                None
+                            }
+                        }
+                    };
+                    assert_eq!(got, reference.alloc(n));
+                    if let Some(first) = got {
+                        live.push((first, n));
+                    }
+                }
+                assert_eq!(free, reference.free);
+                assert_eq!(too_long, reference.too_long);
+                assert_eq!(next as usize, reference.next);
+            }
+        }
     }
 
     #[test]
@@ -8263,8 +8830,9 @@ mod tests {
         let d1 = heap.dynamic_in(1, 360_000).expect("bank 1 360k dynamic");
         assert!(d0 >= remap.dyn_virt_base && d0 < remap.dyn_virt_base + remap.dyn_per_bank);
         assert!(d1 >= remap.dyn_virt_base + remap.dyn_per_bank);
-        assert_eq!(read_remap(d0), remap.dyn_phys_base);
-        assert_eq!(read_remap(d1), remap.dyn_phys_base);
+        let expected_top = remap.dyn_phys_base + remap.dyn_per_bank - 360_000;
+        assert_eq!(read_remap(d0), expected_top);
+        assert_eq!(read_remap(d1), expected_top);
         assert_ne!(heap.gpu_handle_in(0, d0).ptr, heap.gpu_handle_in(1, d1).ptr);
 
         heap.release(d0, 360_000);
@@ -8397,6 +8965,14 @@ pub(crate) fn list_hold() -> bool {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
+/// Packs a descriptor record's `(words[1], words[2])` into a single `u64` hash
+/// key (`words[0]` is only the view-record marker and constant for all records
+/// kept in [`ListViews`]; provenance: ToLIManl/VIctory-Hydra#23 01d93eaa1, justadudeinbulgaria, GPL-3.0-or-later).
+#[inline]
+fn listed_key(words: [u32; 3]) -> u64 {
+    (u64::from(words[2]) << 32) | u64::from(words[1])
+}
+
 pub(crate) struct ListViews {
     recording: u64,
     has_twins: bool,
@@ -8412,7 +8988,7 @@ impl ListViews {
 
     #[inline]
     pub(crate) fn key(words: [u32; 3]) -> u64 {
-        u64::from(words[2]) << 32 | u64::from(words[1])
+        listed_key(words)
     }
 
     #[inline]
@@ -8728,8 +9304,8 @@ mod bake_flip_tests {
                     let second = cursor.saturating_add(n.saturating_sub(1)).min(cap);
                     let want = ref_scan(&bools[bank..=bank], cursor, cap, n)
                         .or_else(|| ref_scan(&bools[bank..=bank], 0, second, n));
-                    let got = find_free_run_with(words[bank].len(), |w| words[bank][w], cursor, cap, n)
-                        .or_else(|| find_free_run_with(words[bank].len(), |w| words[bank][w], 0, second, n));
+                    let got = bits::first_run_with(words[bank].len(), |w| words[bank][w], cursor, cap, n)
+                        .or_else(|| bits::first_run_with(words[bank].len(), |w| words[bank][w], 0, second, n));
                     assert_eq!(got, want, "single-bank cap={cap} step={step} cursor={cursor} n={n}");
                     if let Some(first) = got {
                         bools[bank][first..first + n].fill(true);
@@ -8742,8 +9318,8 @@ mod bake_flip_tests {
                     let want = ref_scan(&bools, cursor, cap, n)
                         .or_else(|| ref_scan(&bools, 0, second, n));
                     let wlen = words[0].len();
-                    let got = find_free_run_with(wlen, |w| words[0][w] | words[1][w] | words[2][w], cursor, cap, n)
-                        .or_else(|| find_free_run_with(wlen, |w| words[0][w] | words[1][w] | words[2][w], 0, second, n));
+                    let got = bits::first_run_with(wlen, |w| words[0][w] | words[1][w] | words[2][w], cursor, cap, n)
+                        .or_else(|| bits::first_run_with(wlen, |w| words[0][w] | words[1][w] | words[2][w], 0, second, n));
                     assert_eq!(got, want, "3-bank cap={cap} step={step} cursor={cursor} n={n}");
                     if let Some(first) = got {
                         for b in 0..3 {

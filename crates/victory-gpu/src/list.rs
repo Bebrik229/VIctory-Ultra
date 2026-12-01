@@ -830,6 +830,11 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
+    if !this.is_null() {
+        // SAFETY: `this` is a live `List` passed to `Close`.
+        unsafe { (*this.cast::<List>()).state.lock().unwrap_or_else(|e| e.into_inner()).flush_slab() };
+    }
+    #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
     }
@@ -2412,6 +2417,14 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    // provenance: Biskwit/VIctory-reloaded ba4528a6d, Biskwit, GPL-3.0-or-later
+    /// A wait for the 64-bit value at `address` (memory of ours) to reach
+    /// `value` (`crate::queue`'s page mappings made aside).
+    #[cfg(windows)]
+    pub(crate) fn at_least(address: u64, value: u64) -> ValueWait {
+        ValueWait { address, comparison: 7, reference: value, wide: true }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -2446,6 +2459,10 @@ impl ValueWait {
         let bytes = if self.wide { 8 } else { 4 };
         if self.address == 0 {
             return true;
+        }
+        #[cfg(windows)]
+        if self.address == crate::queue::maps_done_at() {
+            return self.holds_for(crate::queue::maps_done());
         }
         static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
