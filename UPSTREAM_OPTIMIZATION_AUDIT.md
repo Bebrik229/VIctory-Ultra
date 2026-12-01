@@ -169,3 +169,34 @@ All **12 high-priority upstream & cross-fork candidates (`U-01`..`U-12`)** acros
    - Hardened `OPT_MESH_COUNTS` + `OPT_MESH_UNIFORM` with full `workgroup_uniform` verification across multi-wave 128-thread mesh shaders; gated `VICTORY_MS_EXCHANGE=0` (curing `13.2s` GPU TDR `0x887A0006`) and `VICTORY_MESH_AMPLIFY=0` (`+4.2 FPS` over `as_6_5` amplification on RTX 5070 while preserving `WaitKind::ComputeOnly` indirect barriers).
    - Enabled bit-exact `VICTORY_LEGACY_SHORT` (`(a*b)+0.0`), zero-LDS intra-half `ds_bpermute_b32`, 64-bit constant funnel shifts (`INT64` flag elimination), dead-LDS barrier elision, dynamic CBV row coalescing, `firstBitHi` normalization, `Bfi` half packing, PS `QuadOp`, and bounded root-table `SLOT_REMAP` bypass (`gpu_busy` relieved from `98%` down to `91%–95%`).
 
+
+---
+
+## 9. Batch P5a (2026-12-01) — Hydra `94d147a43` / xcl `b2b1f109d` triage + live-play findings
+
+| Candidate | Source | Local status | Result |
+|---|---|---|---|
+| Lock-free `resting: Blocks` filter in `Guards::rests/opened` | ToLIManl/VIctory-Hydra `94d147a43` (`watch.rs`, GPL-3.0-or-later) | **Ported** (`watch.rs`); `watch::tests` 37/37 ok, `xtask policy` 342 ok, release build ok | `p5a-watch-rest-ab1`: **23.2–24.8 fps**, p50 39.2–40.9 ms vs P4 `p4-smart-codetable-ab6` 22.7–24.9 fps → **neutral (within noise)**; `faults opened under the shared lock` lock-wait 0.04–1.03 ms/f was never the bottleneck. Kept (strictly cheaper, no behaviour change). PNG lossless OK. |
+| `shared_tight_for` (early reclaim of upload pools on ≤32 GiB hosts) | Hydra `94d147a43` (`residency.rs`) | **Not applicable**: local tree has no `shared_tight`/`SHARED_TIGHT` path at all (pool reclaim keyed on `pressured()`/`host_room_low()` in `pool.rs:55`) | Deferred to P5b spill redesign. |
+| `SetResidencyPriority(HIGH)` on RT/depth/window heaps | xcl `b2b1f109d` | **Already exists locally** (`host.rs:377 prioritize()` — buffers + RT/DS = HIGH, rest NORMAL, `VICTORY_RESIDENCY_PRIORITY`) | Duplicate, not ported. |
+| Dedicated submit core (`plan_cores`) | Hydra `94d147a43` (`cores.rs`) | **Already exists locally** (`cores.rs:418 lane_core()`, on for ≥8 physical cores) | Duplicate, not ported. |
+| `VICTORY_THIN_GATE` recording parking | Hydra `94d147a43` (`list/thin.rs`) | Not ported: needs `descriptor::host::dynamic_room()` + `queue::presents()` which local tree lacks; gate targets descriptor exhaustion, not observed here | Rejected for now. |
+| Wave32 `v_writelane` spill fix | xcl `493dbd3dd` | Not applicable (xcl HLSL recompiler path; local emits DXIL directly) | — |
+
+### Hot-shader DXIL census (Wave32, `examples/dump_hot.rs`, dxc 10.0.26100 `-dumpbin`)
+
+| Shader | p4 GPU ms/f | lines | phi | rawBufferLoad (all mask=1 scalar) | sample/tex | notes |
+|---|---|---|---|---|---|---|
+| `mesh 0a2ea81ca59d6510` | 4.31 | 2913 | 87 | 111 (99×mask1; consecutive const offsets 0,4,8,12 / 96..124 on one handle) | 0 | **dword-scalarised loads of contiguous structs → vec4 coalescing candidate** |
+| `pixel 19acd330dacc8f32` | (pair) | 13285 | 691 | 304, all mask=1 | 31 | same pattern, 121 loads on one handle |
+| `pixel 2af15279e972b948` | 1.5–2.1 | 14476 | 697 | 326, all mask=1 | 37 | same |
+| `compute be6ce5d849d51127` | 0.72–1.46 | 60134 | 5046 | 134 (101 const offsets 8..80 contiguous) | 582 | 360× `waveAllTrue` uniform-branch guards |
+| `compute e30970f1727063fd` | 0.23 (×325 calls) | 758 | 5 | 16 | 0 | dispatch-count bound, not ALU |
+
+**P5b-shader candidate (lossless):** coalesce adjacent `rawBufferLoad.f32` mask=1 on the same handle with constant/adjacent byte offsets into mask=3/7/15 vector loads (bit-identical results; NVIDIA LDG.128 vs 4× LDG.32). Needs alignment proof (offset % 16 known) or fall back to mask≤3 at 8-byte alignment.
+
+### Live play session (Sam, DLSS FG 3x, 1440p, PID 47368)
+
+- 0 shader translations / pipeline compiles in the last 10 min (`compiling=0.0 q=0`) → warmed cache `cache-audit-sh` (3580/3580, `warm --used`) works.
+- Freezes = 120–218 ms spikes (`prep_ms` up to 159 ms) driven by **memory pressure**: `shared=9567 MB` (vs 7.4 GB without FG), host **free RAM 1.1 GB / 32 GB**, `victory` WS 15.8 GB, `tex_wait=43036`, `gpu_busy=65–68%` (`CPU-SUBMIT-STARVING-GPU`). Each >100 ms frame resets the DLSS-FG frame timer (streamline `dlfgPresent.cpp:1323`).
+- Confirms P5b priority: shrinking the 7–9.6 GB `shared` spill is the #1 lever for both native FPS and stutter.

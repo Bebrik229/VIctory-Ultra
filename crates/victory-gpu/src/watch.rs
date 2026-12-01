@@ -3324,6 +3324,9 @@ struct Guards {
     /// is ([`hot_rest`]). Behind a lock of its own: faults note in it holding
     /// [`GUARDS`] shared.
     opened: Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>,
+    /// Lock-free atomic filter for `opened`: `rests()` skips acquiring `opened`
+    /// completely for the vast majority of blocks that are not currently resting.
+    resting: Blocks,
 }
 
 /// When a write fault opened a block, and how often it had been written again
@@ -3382,18 +3385,22 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        if rest.is_zero() {
+        if rest.is_zero() || !self.resting.contains(block) {
             return false;
         }
         let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        opened.get(&block).is_some_and(|o| {
+        let still = opened.get(&block).is_some_and(|o| {
             let elapsed = o.at.elapsed();
             let longer = o.rest(rest);
             if elapsed >= rest && elapsed < longer {
                 port6_count(P6_RESTED_HOT, 1);
             }
             elapsed < longer
-        })
+        });
+        if !still {
+            self.resting.remove(block);
+        }
+        still
     }
 
     /// A write fault opened `block`.
@@ -3403,8 +3410,17 @@ impl Guards {
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
             let keep = std::time::Duration::from_millis(50).max(hot_rest() + std::time::Duration::from_millis(50));
-            opened.retain(|_, o| o.at.elapsed() < keep);
+            opened.retain(|&b, o| {
+                let alive = o.at.elapsed() < keep;
+                if !alive {
+                    self.resting.remove(b);
+                }
+                alive
+            });
             if opened.len() >= MANY {
+                for &b in opened.keys() {
+                    self.resting.remove(b);
+                }
                 opened.clear();
             }
         }
@@ -3419,6 +3435,7 @@ impl Guards {
             _ => 0,
         };
         opened.insert(block, Opened { at: now, hot });
+        self.resting.insert(block);
     }
 }
 
@@ -3434,6 +3451,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     changing: Vec::new(),
     aliased: Blocks::new(),
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
+    resting: Blocks::new(),
 });
 
 /// The guards, alone.
