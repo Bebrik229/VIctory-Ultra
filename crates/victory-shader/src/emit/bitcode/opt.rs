@@ -124,17 +124,17 @@ enum Key {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
     /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
-    idom: Vec<usize>,
+    pub(super) idom: Vec<usize>,
 }
 
 /// Whether block `a` dominates block `b` in the dominator tree `idom`.
-fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
+pub(super) fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
     if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
         return false;
     }
@@ -152,7 +152,7 @@ fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
-fn opposite(p: u8) -> u8 {
+pub(super) fn opposite(p: u8) -> u8 {
     match p {
         0..=15 => 15 - p,
         pred::EQ => pred::NE,
@@ -172,7 +172,7 @@ fn opposite(p: u8) -> u8 {
 /// order operands `a <= b`, and greater-than predicates flip to less-than by
 /// swapping `(a, b)`. Preserves IEEE-754 NaN semantics for every float
 /// predicate (ordered stays ordered, unordered stays unordered).
-fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
+pub(super) fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
     match p {
         pred::EQ
         | pred::NE
@@ -457,7 +457,7 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
-        self.optimise_inner(passes, None, false, false);
+        self.optimise_inner(passes, None, false, false, false, false, false);
     }
 
     /// Runs the clean-up passes named in `passes` plus the bit-exact 64-bit
@@ -469,6 +469,9 @@ impl Module {
             threads,
             crate::emit::opt_narrow64_bits_on(),
             crate::emit::opt_dead_lds_barriers_on(),
+            crate::emit::opt_mesh_hoist_on(),
+            crate::emit::opt_sink_inputs_on(),
+            crate::emit::opt_p6b_on(),
         );
     }
 
@@ -478,6 +481,9 @@ impl Module {
         threads: Option<[u32; 3]>,
         narrow64_bits: bool,
         dead_lds_barriers: bool,
+        mesh_hoist: bool,
+        sink_inputs: bool,
+        opt_p6b: bool,
     ) {
         if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
             if narrow64_bits && passes & DEAD != 0 {
@@ -494,6 +500,14 @@ impl Module {
                 }
                 if narrow64_bits && passes & FOLD != 0 && self.narrow64_truncs() {
                     changed = true;
+                }
+                if mesh_hoist && passes & FOLD != 0 && self.fold_mesh_count_ranges(threads) {
+                    changed = true;
+                }
+                if opt_p6b && passes & FOLD != 0 {
+                    changed |= self.p6b_peepholes();
+                    changed |= self.simplify_legacy_mul_guards();
+                    changed |= self.fuse_same_cond_diamonds();
                 }
                 if passes & (FOLD | FACTS) == (FOLD | FACTS) {
                     changed |= self.forward_guards();
@@ -512,6 +526,14 @@ impl Module {
                 }
             }
         }
+        if mesh_hoist && self.hoist_mesh_outputs() {
+            if passes & FOLD != 0 {
+                self.prune();
+            }
+            if passes & DEAD != 0 {
+                self.drop_dead_insts();
+            }
+        }
         if passes & DEAD != 0 {
             self.drop_dead_insts();
             if dead_lds_barriers {
@@ -526,6 +548,12 @@ impl Module {
             }
             self.drop_unused_functions();
             self.drop_unused_tables();
+        }
+        if sink_inputs {
+            self.sink_shader_inputs();
+        }
+        if opt_p6b {
+            self.sink_handles();
         }
     }
 
@@ -553,7 +581,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -694,11 +722,27 @@ impl Module {
         }
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
         }
+    }
+
+    /// Whether `v` is `dx.op.binary.i32(40 /* UMin */, lhs, rhs_const)`.
+    pub(crate) fn is_umin_const(&self, v: V, lhs: V, rhs_const: u64) -> bool {
+        matches!(
+            v,
+            V::Inst(bi) if matches!(
+                &self.insts[bi as usize].op,
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && args.len() == 3
+                        && self.int_k(args[0]) == Some((32, 40))
+                        && args[1] == lhs
+                        && self.int_k(args[2]) == Some((32, rhs_const))
+            )
+        )
     }
 
     /// An integer constant's width and value (the bits of that width).
@@ -774,7 +818,7 @@ impl Module {
 
     /// Whether `v` is an `f32` instruction that is non-negative (`>= -0.0`)
     /// whenever it is not NaN.
-    fn is_nonneg_f32(&self, v: V) -> bool {
+    pub(super) fn is_nonneg_f32(&self, v: V) -> bool {
         if let Some(k) = self.float_k(v) {
             return k >= 0.0;
         }
@@ -1608,7 +1652,7 @@ impl Module {
     }
 
     /// Whether `asked == 0.0` implies at least one factor of `ma * mb` is zero.
-    fn is_legacy_mul_zero_guard(&self, asked: V, ma: V, mb: V) -> bool {
+    pub(super) fn is_legacy_mul_zero_guard(&self, asked: V, ma: V, mb: V) -> bool {
         let strip_abs = |v: V| -> V {
             if let V::Inst(i) = v
                 && let Op::Call(_, args) = &self.insts[i as usize].op
@@ -7744,6 +7788,13 @@ mod tests {
             let _one = crate::emit::valu_tests::ONE_AT_A_TIME
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            struct ResetNarrow64(Option<bool>);
+            impl Drop for ResetNarrow64 {
+                fn drop(&mut self) {
+                    crate::emit::TEST_OPT_NARROW64_BITS.set(self.0);
+                }
+            }
+            let _n64 = ResetNarrow64(crate::emit::TEST_OPT_NARROW64_BITS.replace(Some(false)));
 
             let dump_lds_pattern = |container: &[u8]| -> Option<String> {
                 let dxc = match std::env::var_os("VICTORY_PC_DXC") {
@@ -8569,7 +8620,7 @@ mod tests {
             m.call(b, store_f, vec![k1, sh32]);
             m.terminate(b, Term::Ret);
             let inputs = vec![vec![7, 13, 0x1234_5678, 0x9ABC_DEF0]];
-            m.optimise_inner(ALL, None, narrow, false);
+            m.optimise_inner(ALL, None, narrow, false, false, false, false);
             (m, inputs)
         };
         let (off, inputs) = build(false);
@@ -8632,7 +8683,7 @@ mod tests {
         for inp in &inputs {
             expected.push(run(&m, inp));
         }
-        m.optimise_inner(ALL, None, true, false);
+        m.optimise_inner(ALL, None, true, false, false, false, false);
         let has_umin = m.blocks[b]
             .body
             .iter()
@@ -8703,7 +8754,7 @@ mod tests {
             k.m.call(k.b, k.writes, vec![cross, k0]);
             k.m.terminate(k.b, Term::Ret);
 
-            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on);
+            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false);
             count(&k.m)
         };
 
@@ -8753,7 +8804,7 @@ mod tests {
         let cond = lk.m.cmp(hdr, pred::IULT, iv_next, k9);
         lk.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
         lk.m.terminate(exit, Term::Ret);
-        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true);
+        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false);
         let (st_loop, bar_loop) = count(&lk.m);
         assert_eq!(st_loop, 1);
         assert_eq!(bar_loop, 2, "loop WAR barrier must be preserved");

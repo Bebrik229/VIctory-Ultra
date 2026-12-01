@@ -270,4 +270,50 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
    - Our passes: `2.07–2.70 ms` (`alias-copy 0.89`, `card-compare 0.44`, `card-send 0.35`, `ambient-resolve 0.35`).
    - **RTX 5070 runs at only `140 W` (56% TDP) / `13–15%` GDDR7 bandwidth even with barriers disabled and PCIe halved:** primary remaining GPU wall is **SM occupancy / register pressure / Wave32 shader lowering** (`mesh` 128-thread 15-vec4 outputs + `pixel`/`compute` register spills) plus the **`4.1 ms` global barriers** and **`2.7 ms` our passes**.
 
+---
+
+## 12. Batch P6a + P6b (2026-12-02) — Blackwell DXIL Register-Pressure Passes, Targeted Buffer Barriers & Active GDDR7 Window Rebalancing
+
+### Implemented in Batch P6a + P6b (Original Architectural Implementations, GPL-3.0-or-later)
+- `crates/victory-shader/src/emit/bitcode/mesh_hoist.rs`, `bitcode.rs`, `opt.rs`, `lower.rs`, `emit/mod.rs`:
+  1. **P6a (`VICTORY_OPT_MESH_HOIST`, default ON unless `0`):** unsigned interval propagation (`fold_mesh_count_ranges`), early `SetMeshOutputCounts` hoisting to earliest dominating uniform block (`hoist_mesh_outputs`), and immediate `StoreVertexOutput` hoisting directly into the vertex-computing spine after producers (eliminates 42–56% of live-out PHI registers in GTA VI mesh shaders).
+  2. **P6a (`VICTORY_OPT_SINK_INPUTS`, default ON unless `0`):** sinks `dx.op.attributeAtVertex.*` / `dx.op.loadInput.*` down to `LCA(uses)` outside deeper loops while preserving quad/wave post-dominance (`pixel_2af15279`: `104 -> 47` entry inputs, `pixel_19acd330`: `75 -> 27`).
+  3. **P6b (`VICTORY_OPT_P6B`, default ON unless `0`):**
+     - `v_mbcnt_lo(-1, b)` / `v_mbcnt_hi(-1, b)` fast path + paired `v_mbcnt_hi(-1, UMin(lane, 32)) -> lane` (`lower.rs`).
+     - Wave32 `WaveActiveBallot` high-word zero fast path (`half_tree`, `first_live_lane`, `v_permlane16/x16`).
+     - `p6b_peepholes`: `Bfrev`/`Countbits`/`FirstbitLo`/`FirstbitHi` constant folding, disjoint-mask `((x & M1) | y) & M2 -> y & M2`, nested same/opposite-condition `select` collapse.
+     - `simplify_legacy_mul_guards`: post-SSA simplification of `rdna::LEGACY` `FMin(FAbs(a), FAbs(b)) == 0.0` (drops guard for proven finite non-zero factors; narrows one-sided bounded factors to 2-inst `fcmp oeq finite, 0.0` without mutating shared `Cmp`).
+     - `fuse_same_cond_diamonds`: iteratively fuses consecutive simple diamonds sharing `bool_equiv` condition, exposing duplicate SRV loads to CSE (eliminated `-13` redundant `rawBufferLoad`s in all 3 top GTA VI mesh shaders).
+     - `sink_handles`: sinks uniform `AnnotateHandle` + single-use `CreateHandleFromHeap`/`Binding` + index chain down to `LCA(uses)`.
+- `crates/victory-gpu/src/shader_cache.rs`: keys shader cache on boolean state of `opt_mesh_hoist_on`, `opt_sink_inputs_on`, `opt_p6b_on` (so unset and `=1` share identical keys).
+- `crates/victory-gpu/src/list.rs` & `shadow.rs`: promoted `VICTORY_TARGETED_BUFFER_BARRIERS` and `VICTORY_ACTIVE_CARD_WINDOWS` to default ON unless `"0"` after controlled A/B wins (`2.71M` targeted `D3D12_BUFFER_BARRIER`s vs `36.7k` global fallbacks; `390 MB` cold boot `LOOSE` windows evicted from GDDR7).
+
+### Offline Verification & `dxil.dll` Hardware Validation (All 9 Real GTA VI Hot Shaders: 9/9 VALID)
+- Unit tests: `mesh_hoist::` **6/6 ok**, `p4_tests::` **11/11 ok**, RTX 5070 hardware GPU bit-exact parity (`dxil_opt_hw_gpu_bit_exact_parity_and_validation`, `the_passes_compute_what_they_did_without_them_on_the_card`): **2/2 ok (`0.95 s`)**.
+- Real GTA VI DXIL reductions (`.base.ll -> .p6b.ll`, 9/9 `dxil.dll` VALID, 3668/3668 `victory warm --used` 0 errors):
+  - `mesh_fd08d25a8c755b78`: lines `3,048 -> 2,813`, **`phi 91 -> 40 (-56%)`**, **`rawBufferLoad 112 -> 99 (-13)`**
+  - `mesh_0a2ea81ca59d6510`: lines `2,913 -> 2,685`, **`phi 87 -> 40 (-54%)`**, **`rawBufferLoad 112 -> 99 (-13)`**
+  - `mesh_18bbb989c875c8fb`: lines `3,702 -> 3,471`, **`phi 121 -> 70 (-42%)`**, **`rawBufferLoad 136 -> 123 (-13)`**
+  - `pixel_19acd330dacc8f32`: lines `13,285 -> 13,090`, **`phi 691 -> 625 (-66)`**, `FAbs/FMin 876 -> 843`
+  - `pixel_2af15279e972b948`: lines `14,476 -> 14,310`, **`phi 697 -> 650 (-47)`**, `FAbs/FMin 980 -> 941`
+  - `compute_be6ce5d849d51127`: lines `60,134 -> 59,502 (-632)`, **`FAbs/FMin 3,295 -> 2,985 (-310)`**
+  - `compute_df11dcd012cd7382`: lines `3,279 -> 3,103 (-176)`
+
+### Controlled Native 1440p Lossless A/B & Per-Shader GPU Timer Verification (RTX 5070 12 GB, `Scale=1.0`, `Settle=35, Measure=45`, `qmax=0`, `exit=0`, `rustc_max=0`, ALL PNGs visually verified 100% lossless)
+| Run | Config | FPS avg (min–max) | p50 ms | 1% low | draws/f | prep ms | pwr / mem% | fb / sh MB | rx PCIe MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `p6-ctrl-pt7` | Baseline + `passtime=7` | 22.43 (20.70–23.60) | 43.0 | 9.6 | 5,861 | 15.5 | 132 W / 12.4% | 11,050 / 6,823 | 6,546 |
+| `p6-prof-pt7` | **P6a+P6b** + `passtime=7` | **23.30 (21.90–24.50)** | **41.4** | 9.6 | 6,023 | 15.6 | 131 W / 11.6% | 11,127 / 6,605 | 6,936 |
+| `p6-combo-ctrl` | P5b-2 baseline (`cache-p6-ctrl`) | 25.64 (24.70–26.60) | 37.5 | 10.9 | 6,063 | 17.4 | 141 W / 14.8% | 10,892 / 6,395 | 7,656 |
+| `p6-sw-tbuf-ab1` | P6a+P6b + `TARGETED_BUFFER_BARRIERS=1` | **27.03 (25.90–28.30)** | **36.2** | **12.5** | 6,067 | 18.2 | 142 W / 13.2% | 11,035 / 5,867 | 8,618 |
+| `p6-sw-activewin-ab1` | P6a+P6b + `ACTIVE_CARD_WINDOWS=1` | 26.57 (24.80–27.30) | 36.9 | **13.2** | 5,983 | 19.8 | 143 W / 14.7% | 10,859 / 6,045 | 7,677 |
+| `p6-sw-cpuguard-ab1` | P6a+P6b + `GUARD_HOT=200;BIND_SAME=1;LANE_CORE=1` | 25.83 (23.20–27.30) | 36.9 | 12.6 | 6,175 | 20.9 | 143 W / 14.8% | 10,829 / 6,738 | 9,145 |
+| `p6-combo-fold` | P6a+P6b + `TBUF=1;ACTIVEWIN=1;FOLD_SYNC=1;BINDLESS=1` | **26.69 (26.20–27.30)** | **36.0** | **12.4** | 6,086 | 18.3 | 144 W / 15.0% | 10,849 / 5,820 | 8,739 |
+| **`p6-combo-win`** | **P6a+P6b + `TBUF=1;ACTIVEWIN=1`** | **27.80 (26.80–29.10)** | **35.1** | **12.4** | **5,629** | 19.4 | **147 W / 15.5%** | **10,770 / 5,704** | 8,027 |
+
+- **Per-shader GPU timer wins (`p6-ctrl-pt7 -> p6-prof-pt7`):** total draw GPU time `19.22 -> 18.23 ms` (`-1.00 ms`, **`-8.7%` us/draw** despite `+227` more draws: `fd08d25a+2af15279 -5.5%`, `18bbb989+2af15279 -10.4%`, `0a2ea81c+4b3d2c8f -43.9%`, `8c8f0165+4cde9067 -26.8%`, `c98d45f9 -10.6%`, `4adfa13b -11.0%`), compute `8bbcbda6 -16.4%`, `3b471c12 -25.0%`, `e30970f1 -8.6%`, `df11dcd0 -3.8%`.
+- **Rejected switch:** `VICTORY_BIND_SAME=1` had `0.0%` hit rate (`5 / 39,131` binds) and added CPU overhead (`prep +2.7 ms`); stays default OFF.
+- **Note for `run-bench.ps1`:** `run-bench.ps1` explicitly defaults `VICTORY_ACTIVE_CARD_WINDOWS=0` if unset; standalone `victory.exe` and future benchmarks with `VICTORY_ACTIVE_CARD_WINDOWS=1` get both `TARGETED_BUFFER_BARRIERS` and `ACTIVE_CARD_WINDOWS` enabled.
+
+
 

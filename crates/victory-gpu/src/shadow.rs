@@ -606,7 +606,7 @@ pub(crate) fn active_card_windows() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ACTIVE_CARD_WINDOWS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ACTIVE_CARD_WINDOWS").is_none_or(|v| v != "0"))
 }
 
 fn join_dirty_gap() -> bool {

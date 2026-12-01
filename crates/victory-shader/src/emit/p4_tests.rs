@@ -14,7 +14,8 @@ use super::container::SigElement;
 use super::{
     HostShader, MESH_PAYLOAD, SLOT_CODE_TABLE, TEST_LEGACY_SHORT, TEST_MS_EXCHANGE,
     TEST_OPT_CBV_DYNAMIC_ROWS, TEST_OPT_DEAD_LDS_BARRIERS, TEST_OPT_MESH_COUNTS,
-    TEST_OPT_MESH_EXCHANGE, TEST_OPT_MESH_UNIFORM, TEST_OPT_NARROW64_BITS, TEST_OPT_NORM_FIRST_BIT,
+    TEST_OPT_MESH_EXCHANGE, TEST_OPT_MESH_HOIST, TEST_OPT_MESH_UNIFORM, TEST_OPT_NARROW64_BITS,
+    TEST_OPT_NORM_FIRST_BIT, TEST_OPT_P6B,
     lower, validator,
 };
 use crate::fold::{Asm, Src, int, sgpr, vgpr};
@@ -435,6 +436,8 @@ fn u11_mesh_exchange_coalesces_consecutive_readfirstlanes() {
 fn u11_mesh_counts_hoists_dynamic_counts_and_proves_prim_coverage() {
     let _wave = ScopedCell::set(&lower::TEST_HOST_WAVE, Some(32));
     let _ms_ex = ScopedCell::set(&TEST_MS_EXCHANGE, Some(true));
+    let _mh = ScopedCell::set(&TEST_OPT_MESH_HOIST, Some(false));
+    let _p6b = ScopedCell::set(&TEST_OPT_P6B, Some(false));
 
     // Console `GS_ALLOC_REQ` wave64 MS pattern (provenance: SixPort b5bfbcdb7):
     // group 0 exports (3 verts, 1 prim, color 77.0), group 1 takes `empty_b` -> `SetMeshOutputCounts(0, 0)`.
@@ -1115,6 +1118,7 @@ fn u12_bfi_packs_pkrtz_pack_f16_and_d16_loads() {
 fn u12_lds_atomic_sub_and_negated_add_emit_single_block_wave_read_lane_first() {
     let _wave = ScopedCell::set(&lower::TEST_HOST_WAVE, Some(32));
     let _dead = ScopedCell::set(&TEST_OPT_DEAD_LDS_BARRIERS, Some(true));
+    let _mh = ScopedCell::set(&TEST_OPT_MESH_HOIST, Some(false));
     let (layout, used) = default_uav_layout();
 
     for negated_add in [false, true] {

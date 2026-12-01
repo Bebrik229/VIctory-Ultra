@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 pub mod census;
+mod mesh_hoist;
 pub mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

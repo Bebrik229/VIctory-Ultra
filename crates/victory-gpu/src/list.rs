@@ -2734,7 +2734,7 @@ pub(crate) fn native_elide() -> bool {
 }
 
 /// Whether targeted enhanced `D3D12_BUFFER_BARRIER`s are enabled
-/// (`VICTORY_AB` override first, else `VICTORY_TARGETED_BUFFER_BARRIERS == "1"`).
+/// (`VICTORY_AB` override first, else default on unless `VICTORY_TARGETED_BUFFER_BARRIERS == "0"`).
 #[cfg(windows)]
 pub(crate) fn targeted_buffer_barriers() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_TARGETED_BUFFER_BARRIERS") {
@@ -2742,7 +2742,7 @@ pub(crate) fn targeted_buffer_barriers() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_TARGETED_BUFFER_BARRIERS").is_some_and(|v| v == "1")
+        std::env::var_os("VICTORY_TARGETED_BUFFER_BARRIERS").is_none_or(|v| v != "0")
     })
 }
 

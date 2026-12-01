@@ -2679,12 +2679,16 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
         // the lanes that are here, when not all are
+        let wave32_only = super::opt_p6b_on() && (self.s.wave_size == Some(32) || host_max_wave() == 32);
         let here = (!every).then(|| {
             self.s.flags |= flags::WAVE_OPS;
             let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
             let yes = self.s.m.bool(true);
             let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
-            (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1))
+            (
+                self.s.m.extract(c, r, 0),
+                if wave32_only { zero } else { self.s.m.extract(c, r, 1) },
+            )
         });
         // `v` of the first lane here of the `n` (a power of two) lanes from `base`: +0 of none
         let first_of = |l: &mut Self, v: V, base: V, n: u32| {
@@ -2692,8 +2696,12 @@ impl<'a> Lower<'a> {
                 return l.read_lane(v, base);
             };
             let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
-            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
-            let word = l.s.m.select(c, lower, lo, hi);
+            let word = if wave32_only {
+                lo
+            } else {
+                let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+                l.s.m.select(c, lower, lo, hi)
+            };
             let shift = l.s.m.bin(c, Bin::And, base, k31);
             let word = l.s.m.bin(c, Bin::LShr, word, shift);
             let run = l.s.m.i32(u32::MAX >> (32 - n));
@@ -5733,16 +5741,22 @@ impl<'a> Lower<'a> {
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
-        // FirstbitLo (dx.op 32): the lowest set bit
+        let lo = self.s.m.extract(c, r, 0);
+        let z = self.s.m.i32(0);
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
-        let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
-        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
         let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
-        let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
-        let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
-        let lane = self.s.m.select(c, in_lo, flo, fhi);
+        let (any, lane) = if super::opt_p6b_on() && (self.s.wave_size == Some(32) || host_max_wave() == 32) {
+            (in_lo, flo)
+        } else {
+            let hi = self.s.m.extract(c, r, 1);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
+            let lane = self.s.m.select(c, in_lo, flo, fhi);
+            (any, lane)
+        };
         // no lane in EXEC: read this lane (one that is here); the read is not used
         let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let lane = self.s.m.select(c, any, lane, me);
@@ -10149,9 +10163,15 @@ impl<'a> Lower<'a> {
                         c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[enabled],
                     );
                     let lo = self.s.m.extract(c, mask, 0);
-                    let hi = self.s.m.extract(c, mask, 1);
-                    let lower = self.s.m.cmp(c, pred::IULT, src, k32);
-                    let word = self.s.m.select(c, lower, lo, hi);
+                    let word = if super::opt_p6b_on()
+                        && (self.s.wave_size == Some(32) || host_max_wave() == 32)
+                    {
+                        lo
+                    } else {
+                        let hi = self.s.m.extract(c, mask, 1);
+                        let lower = self.s.m.cmp(c, pred::IULT, src, k32);
+                        self.s.m.select(c, lower, lo, hi)
+                    };
                     let bit = self.s.m.bin(c, Bin::And, src, k31);
                     let bit = self.s.m.bin(c, Bin::LShr, word, bit);
                     let bit = self.s.m.bin(c, Bin::And, bit, one);
@@ -11470,26 +11490,55 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
-                let below = if name == "v_mbcnt_lo_u32_b32" {
-                    lane
+                if super::opt_p6b_on() && self.s.m.int_k(a) == Some((32, u64::from(u32::MAX))) {
+                    let k32 = k(self, 32);
+                    let b_zero = self.s.m.int_k(b) == Some((32, 0));
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let n = self.s.op(
+                            c,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            self.s.t.i32,
+                            40,
+                            &[lane, k32],
+                        );
+                        if b_zero { n } else { self.s.m.bin(c, Bin::Add, n, b) }
+                    } else {
+                        // `v_mbcnt_hi(-1, v_mbcnt_lo(-1, 0))` == `min(lane, 32) + max(lane, 32) - 32` == `lane`
+                        // since `console_lane()` is always in `0..64`.
+                        let is_paired_lo = self.s.m.is_umin_const(b, lane, 32);
+                        if is_paired_lo {
+                            lane
+                        } else {
+                            let z = k(self, 0);
+                            let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                            let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                            let below = self.s.m.select(c, low, z, t);
+                            if b_zero { below } else { self.s.m.bin(c, Bin::Add, below, b) }
+                        }
+                    }
                 } else {
-                    let (k32, z) = (k(self, 32), k(self, 0));
-                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
-                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
-                    self.s.m.select(c, low, z, t)
-                };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
-                self.s.m.bin(c, Bin::Add, n, b)
+                    let below = if name == "v_mbcnt_lo_u32_b32" {
+                        lane
+                    } else {
+                        let (k32, z) = (k(self, 32), k(self, 0));
+                        let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                        let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                        self.s.m.select(c, low, z, t)
+                    };
+                    // (1 << below) - 1, all ones from 32 on.
+                    let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
+                    let sh = m31(self, below);
+                    let m = self.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let full = self.s.m.cmp(c, pred::IUGE, below, k32);
+                    let m = self.s.m.select(c, full, ones, m);
+                    let x = self.s.m.bin(c, Bin::And, a, m);
+                    let n = self
+                        .s
+                        .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                    self.s.m.bin(c, Bin::Add, n, b)
+                }
             }
             _ => return Err(name),
         })

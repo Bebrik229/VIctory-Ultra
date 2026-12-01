@@ -115,6 +115,23 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // P6a/P6b shader passes (default on unless `0`): hash boolean state so unset and `=1`
+        // share the exact same shader cache key.
+        bytes.extend_from_slice(if victory_shader::emit::opt_mesh_hoist_on() {
+            b"VICTORY_OPT_MESH_HOIST=1\0"
+        } else {
+            b"VICTORY_OPT_MESH_HOIST=0\0"
+        });
+        bytes.extend_from_slice(if victory_shader::emit::opt_sink_inputs_on() {
+            b"VICTORY_OPT_SINK_INPUTS=1\0"
+        } else {
+            b"VICTORY_OPT_SINK_INPUTS=0\0"
+        });
+        bytes.extend_from_slice(if victory_shader::emit::opt_p6b_on() {
+            b"VICTORY_OPT_P6B=1\0"
+        } else {
+            b"VICTORY_OPT_P6B=0\0"
+        });
         // NaN/infinity scrub (`VICTORY_NAN_SCRUB`, on unless `0`): hashed by
         // its boolean decision so unset and `=1` share the same cache key.
         bytes.extend_from_slice(

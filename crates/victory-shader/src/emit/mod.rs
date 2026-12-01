@@ -504,9 +504,49 @@ pub fn translation_fingerprint() -> Vec<u8> {
         | (u16::from(opt_mesh_exchange_on()) << 5)
         | (u16::from(opt_mesh_counts_on()) << 6)
         | (u16::from(legacy_short_on()) << 7)
-        | (u16::from(ms_exchange_on()) << 8);
+        | (u16::from(ms_exchange_on()) << 8)
+        | (u16::from(opt_mesh_hoist_on()) << 9)
+        | (u16::from(opt_sink_inputs_on()) << 10)
+        | (u16::from(opt_p6b_on()) << 11);
     out.extend_from_slice(&p4_bits.to_le_bytes());
     out
+}
+
+/// `VICTORY_OPT_MESH_HOIST` (default on unless `0`): unsigned mesh-count range
+/// folding, early `SetMeshOutputCounts` hoisting, and immediate `StoreVertexOutput`
+/// placement inside the vertex body to eliminate live-out PHI register pressure.
+pub fn opt_mesh_hoist_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_MESH_HOIST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_MESH_HOIST").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_SINK_INPUTS` (default on unless `0`): sinks `AttributeAtVertex`
+/// and `LoadInput` reads down to their lowest common dominator right before first
+/// consumer to shorten live ranges in large pixel shaders.
+pub fn opt_sink_inputs_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_SINK_INPUTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_SINK_INPUTS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_P6B` (default on unless `0`): bit-exact Blackwell shader compiler
+/// passes (`v_mbcnt(-1)` fast path, Wave32 `WaveActiveBallot` high-word zero fold,
+/// one-sided/non-zero `legacy_mul` simplification, pure handle sinking, consecutive
+/// same-condition diamond fusion, and disjoint-mask/bitrev constant folds).
+pub fn opt_p6b_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_P6B.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P6B").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -520,6 +560,9 @@ thread_local! {
     pub(crate) static TEST_OPT_MESH_COUNTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_LEGACY_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_MS_EXCHANGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_MESH_HOIST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_SINK_INPUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_P6B: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant
