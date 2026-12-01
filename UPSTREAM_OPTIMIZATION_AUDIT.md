@@ -193,7 +193,20 @@ All **12 high-priority upstream & cross-fork candidates (`U-01`..`U-12`)** acros
 | `compute be6ce5d849d51127` | 0.72–1.46 | 60134 | 5046 | 134 (101 const offsets 8..80 contiguous) | 582 | 360× `waveAllTrue` uniform-branch guards |
 | `compute e30970f1727063fd` | 0.23 (×325 calls) | 758 | 5 | 16 | 0 | dispatch-count bound, not ALU |
 
-**P5b-shader candidate (lossless):** coalesce adjacent `rawBufferLoad.f32` mask=1 on the same handle with constant/adjacent byte offsets into mask=3/7/15 vector loads (bit-identical results; NVIDIA LDG.128 vs 4× LDG.32). Needs alignment proof (offset % 16 known) or fall back to mask≤3 at 8-byte alignment.
+**Existing local pass found:** `bitcode::opt::WIDE` (`VICTORY_SHADER_OPT=511`, from fxceless/victory-fork `c36971b2`, GPL-3.0-or-later) already reads multi-dword console loads by one call per 4 dwords (same bytes → lossless). It is **off by default only because it was measured on RX 7900 XTX** (18.47→18.45 ms, AMD driver joins loads itself); **never measured on NVIDIA**. Offline DXIL effect (Wave32): `mesh 0a2ea81c` loads 111→63 (34 vector), `mesh 18bbb989` 135→87, `mesh fd08d25a` 111→63, `pixel 19acd330` 304→236, `pixel 2af15279` 326→255, `compute be6ce5d8` 134→77. A/B script ready: `E:\victory-perf\bench\p5b-wide-ab.ps1` (separate cache `cache-wide`, Sam's `cache-audit-sh` untouched) — pending until the host is idle.
+
+**P5b-W first A/B (2026-12-01 20:00) — INVALID, rerun queued:** `p5b-wide-ab1` 24.9–26.7 fps (gpu 76–83 %) vs `p5b-base-ab2` 25.6–26.2 fps (gpu 96–98 %, shared 6.75–6.81 GB). The WIDE run is not comparable: the fresh `cache-wide` library was incomplete (`making_queue=2072–2088`, **`drops_compiling=748–764/f`**, draws 2.8–4.6 k vs 5.8 k), and the backbuffer misses the player and has blown-out ground — missing pipelines, not a WIDE miscompile yet. Rerun `p5b-wide-ab2` (settle 60 s, library now holds the pipelines made in ab1) queued for the next idle host.
+
+**P5b-W matched A/B (both settle 480 s, queue drained `q=0`, lossless PNGs OK) — REJECTED:**
+
+| run | fps avg (min–max) | p50 ms | 1% low | gpu | prep ms | shared MB | draws/f |
+|---|---|---|---|---|---|---|---|
+| `p5b-base-ab3` (DEFAULT) | **27.11** (26.55–27.64) | 36.0 | 12.8 | 95.8 % | 20.7 | 7 610 | 5 524 |
+| `p5b-wide-ab3` (`VICTORY_SHADER_OPT=511`) | 26.49 (26.12–26.76) | 36.6 | 11.2 | 95.7 % | 21.2 | 7 750 | 5 649 |
+
+WIDE is **−0.6 fps (−2.3 %)** on RTX 5070 despite 22–43 % fewer DXIL load calls: like AMD, the NVIDIA DXIL→SASS compiler already merges adjacent scalar `rawBufferLoad`s into wide `LDG`s, so the DXIL-level vectorisation only adds register pressure. `DEFAULT = ALL & !WIDE` stays; the "P5b-shader coalescing" follow-up below is therefore **dropped** (same mechanism). Also note: short-settle runs (35 s) under-read native fps by ~1 fps vs 480 s settle (25.9 → 27.1) — future A/Bs must use matched settle.
+
+**P5b-shader follow-up (lossless):** coalesce adjacent `rawBufferLoad.f32` mask=1 on the same handle with constant/adjacent byte offsets into mask=3/7/15 vector loads (bit-identical results; NVIDIA LDG.128 vs 4× LDG.32). Needs alignment proof (offset % 16 known) or fall back to mask≤3 at 8-byte alignment.
 
 ### Live play session (Sam, DLSS FG 3x, 1440p, PID 47368)
 
