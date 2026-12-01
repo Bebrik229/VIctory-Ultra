@@ -95,14 +95,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
+            // Preserve 3D mesh group grids whose product fits `65,535`
+            // (provenance: Marvisak/VIctory#3871 d57725820, CQ187901, GPL-3.0).
             if (record[0] > 65535u) {
                 record[0] = 0;
                 record[1] = 0;
                 record[2] = 0;
+            } else {
+                bool whole = record[1] != 0 && record[2] != 0
+                    && record[0] <= 65535u / record[1]
+                    && record[0] * record[1] <= 65535u / record[2];
+                record[0] = whole ? (record[0] * record[1] * record[2]) : record[0];
+                record[1] = min(record[1], 1u);
+                record[2] = min(record[2], 1u);
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;

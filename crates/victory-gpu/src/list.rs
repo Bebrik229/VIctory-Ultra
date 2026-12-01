@@ -1078,8 +1078,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-            if targeted_buffer_barriers_active() {
-                let mut items = [ThinBufferBarrier::default(); 8];
+            if collect_buffer_barriers_active() {
+                let mut items = [ThinBufferBarrier::default(); MAX_THIN_BUF_BARRIERS];
                 let mut n = 0usize;
                 let mut overflow = false;
                 for b in barriers.iter().filter(|b| legacy_buf_sync(b)) {
@@ -1096,10 +1096,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 if overflow {
                     count_buf_barrier_fallback_global(1);
                     host.push(UAV_BARRIER);
-                } else if n > 0 {
-                    if !try_emit_targeted_buffer_barriers(list, &items[..n]) {
-                        host.push(UAV_BARRIER);
-                    }
+                } else if n > 0
+                    && !try_handle_buffer_barriers(
+                        list,
+                        &items[..n],
+                        crate::host::narrow::WaitKind::GraphicsAll,
+                    )
+                {
+                    host.push(UAV_BARRIER);
                 }
             } else {
                 host.push(UAV_BARRIER);
@@ -1126,6 +1130,30 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     if !list.is_uav_dirty() {
                         host.retain(|h| !(h.kind == 2 && !h.first.is_null()));
                         count_barrier_elided(1);
+                    } else if defer_texture_uav_barriers_active()
+                        && !barriers.iter().any(|b| {
+                            b.kind == 2
+                                && !b.first.is_null()
+                                && crate::resource::is_castable_e5_resource(b.first)
+                        })
+                    {
+                        let mut named = crate::host::hazard::ResourceSet::empty();
+                        for h in host.as_slice() {
+                            if h.kind == 2 && !h.first.is_null() {
+                                named.insert_tex(h.first as usize);
+                            }
+                        }
+                        if !named.any_opaque() {
+                            host.retain(|h| !(h.kind == 2 && !h.first.is_null()));
+                            count_tex_barrier_latched(targeted);
+                            list.list.title_wait_buffers(
+                                crate::host::narrow::WaitKind::GraphicsUav,
+                                &named,
+                                &named,
+                            );
+                        } else {
+                            count_barrier_targeted(targeted);
+                        }
                     } else {
                         count_barrier_targeted(targeted);
                     }
@@ -2167,16 +2195,28 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
-        } else {
-            items(handles, count).to_vec()
-        };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        let n = count as usize;
+        // Stack fast-path avoiding per-OMSetRenderTargets heap allocation
+        // (provenance: aleksesipenko/VIctory-RTX 5279cf082, GPL-3.0).
+        if one_range != 0 && !handles.is_null() {
+            // SAFETY: the title passes the first handle.
+            let first = unsafe { *handles };
+            if n <= 8 {
+                let mut buf = [0u64; 8];
+                for (i, slot) in buf[..n].iter_mut().enumerate() {
+                    *slot = first + 128 * (i as u64);
+                }
+                with_state(this, |list, s| s.set_targets(list, &buf[..n], depth));
+            } else {
+                let vec: Vec<u64> = (0..u64::from(count)).map(|i| first + 128 * i).collect();
+                with_state(this, |list, s| s.set_targets(list, &vec, depth));
+            }
+        } else {
+            let slice = items(handles, count);
+            with_state(this, |list, s| s.set_targets(list, slice, depth));
+        }
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2695,11 +2735,44 @@ fn targeted_buffer_barriers_active() -> bool {
 }
 
 #[cfg(windows)]
+pub(super) const MAX_THIN_BUF_BARRIERS: usize = 32;
+
+#[cfg(windows)]
+fn named_buffer_hazard_active() -> bool {
+    native_barriers()
+        && crate::host::narrow::kept()
+        && crate::host::hazard::defer_dispatch_barriers_active()
+}
+
+#[cfg(windows)]
+pub(crate) fn defer_texture_uav_barriers() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_DEFER_TEXTURE_UAV_BARRIERS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_DEFER_TEXTURE_UAV_BARRIERS").is_none_or(|v| v != "0")
+    })
+}
+
+#[cfg(windows)]
+fn defer_texture_uav_barriers_active() -> bool {
+    defer_texture_uav_barriers() && named_buffer_hazard_active()
+}
+
+#[cfg(windows)]
+fn collect_buffer_barriers_active() -> bool {
+    targeted_buffer_barriers_active() || named_buffer_hazard_active()
+}
+
+#[cfg(windows)]
 static BARRIERS_EMITTED_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static BARRIERS_ELIDED_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static BARRIERS_TARGETED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static TEX_BARRIERS_LATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static BARRIER_GROUPS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
@@ -2736,12 +2809,19 @@ fn maybe_log_native_barriers() {
         emitted_global = BARRIERS_EMITTED_GLOBAL.load(Ordering::Relaxed),
         elided_global = BARRIERS_ELIDED_GLOBAL.load(Ordering::Relaxed),
         targeted = BARRIERS_TARGETED.load(Ordering::Relaxed),
+        tex_latched = TEX_BARRIERS_LATCHED.load(Ordering::Relaxed),
         group_skipped = BARRIER_GROUPS_SKIPPED.load(Ordering::Relaxed),
         buf_targeted = BUF_BARRIERS_TARGETED.load(Ordering::Relaxed),
         buf_empty = BUF_BARRIERS_EMPTY.load(Ordering::Relaxed),
         buf_fallback_global = BUF_BARRIERS_FALLBACK_GLOBAL.load(Ordering::Relaxed),
         "native barriers"
     );
+}
+
+#[cfg(windows)]
+fn count_tex_barrier_latched(n: u64) {
+    TEX_BARRIERS_LATCHED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    maybe_log_native_barriers();
 }
 
 #[cfg(windows)]
@@ -2924,7 +3004,7 @@ mod enhanced_barrier {
         Targeted {
             textures: Vec<ID3D12Resource>,
             buf_len: u8,
-            buffers: [ThinBufferBarrier; 8],
+            buffers: [ThinBufferBarrier; super::MAX_THIN_BUF_BARRIERS],
         },
     }
 
@@ -3128,6 +3208,11 @@ mod enhanced_barrier {
                 || (b.access_after & ACCESS_UNORDERED_ACCESS) != 0)
     }
 
+    #[inline]
+    pub(super) fn access_may_write_buffer(access: u32) -> bool {
+        access == ACCESS_COMMON || (access & BUF_WRITE_ACCESS) != 0
+    }
+
     /// 0 = non-UAV/skip (`ensure_state` already emits transitions for RTV/DSV/Copy/SRV and SRV->UAV),
     /// 1 = targeted texture UAV barrier on `b.resource`.
     fn texture_sync_kind(b: &TextureBarrier) -> u8 {
@@ -3177,7 +3262,7 @@ mod enhanced_barrier {
 
     /// Stack-only scan for `thin::barrier_groups` on the title thread: avoids heap
     /// allocation, resource-table locks, and COM refcounting while preserving up to
-    /// 16 distinct targeted UAV texture handles and up to 8 buffer barrier items
+    /// 16 distinct targeted UAV texture handles and up to 32 buffer barrier items
     /// inline in the `thin` stream, plus the aggregated [`crate::host::narrow::WaitKind`].
     pub(super) fn scan_thin_scoped_with(
         count: u32,
@@ -3193,7 +3278,7 @@ mod enhanced_barrier {
         }
         let mut handles = [0u64; 16];
         let mut len = 0usize;
-        let mut buffers = [ThinBufferBarrier::default(); 8];
+        let mut buffers = [ThinBufferBarrier::default(); super::MAX_THIN_BUF_BARRIERS];
         let mut buf_len = 0usize;
         let mut need_global = false;
         let mut wait_kind = WaitKind::ComputeOnly;
@@ -3329,7 +3414,7 @@ mod enhanced_barrier {
         count: u32,
         groups: *const u8,
     ) -> (super::ThinBarrierSync, crate::host::narrow::WaitKind) {
-        scan_thin_scoped_with(count, groups, super::targeted_buffer_barriers_active())
+        scan_thin_scoped_with(count, groups, super::collect_buffer_barriers_active())
     }
 
     /// Reads `EnhancedBarrierGroup` array and determines the host UAV sync needed.
@@ -3351,7 +3436,7 @@ mod enhanced_barrier {
         }
         let mut textures: Vec<ID3D12Resource> = Vec::new();
         let mut saw_texture = false;
-        let mut buffers = [ThinBufferBarrier::default(); 8];
+        let mut buffers = [ThinBufferBarrier::default(); super::MAX_THIN_BUF_BARRIERS];
         let mut buf_len = 0usize;
         let mut need_global = false;
         let mut wait_kind = WaitKind::ComputeOnly;
@@ -3482,7 +3567,7 @@ mod enhanced_barrier {
             count,
             groups,
             true,
-            super::targeted_buffer_barriers_active(),
+            super::collect_buffer_barriers_active(),
         )
     }
 
@@ -3552,7 +3637,7 @@ pub(super) enum ThinBarrierSync {
         tex_len: u8,
         textures: [u64; 16],
         buf_len: u8,
-        buffers: [ThinBufferBarrier; 8],
+        buffers: [ThinBufferBarrier; MAX_THIN_BUF_BARRIERS],
     },
 }
 
@@ -3616,8 +3701,8 @@ fn try_emit_targeted_buffer_barriers(
     let drawn = list.list.drawn_since_wait();
     let mut resolved: [Option<ResolvedBufBarrier>; 64] = [const { None }; 64];
     let mut resolved_len = 0usize;
-    let mut overlap: [Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 8] =
-        [const { None }; 8];
+    let mut overlap: [Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 64] =
+        [const { None }; 64];
     for item in items {
         let Some((ptr, buf_size)) = crate::resource::buffer_bytes(item.raw_resource as This) else {
             count_buf_barrier_fallback_global(1);
@@ -3692,6 +3777,151 @@ fn try_emit_targeted_buffer_barriers(
         crate::host::rec::emit_buffer_barriers(list7, slice);
     }
     count_buf_barrier_targeted(resolved_len as u64);
+    true
+}
+
+/// Resolves `items` to host `Shadow` buffer raw pointers and latches them into
+/// `HazardState` (`title_wait_buffers`) without clearing `list.uav_dirty`
+/// (preserving `uav_dirty` for subsequent targeted barriers on other resources).
+#[cfg(windows)]
+fn try_latch_named_buffer_barriers(
+    list: &crate::host::HostList,
+    items: &[ThinBufferBarrier],
+    kind: crate::host::narrow::WaitKind,
+) -> bool {
+    let mut named_reads = crate::host::hazard::ResourceSet::empty();
+    let mut named_writes = crate::host::hazard::ResourceSet::empty();
+    let mut overlap = [0usize; 64];
+    for item in items {
+        let Some((ptr, buf_size)) = crate::resource::buffer_bytes(item.raw_resource as This) else {
+            count_buf_barrier_fallback_global(1);
+            return false;
+        };
+        let base = ptr as u64;
+        let span = item.size.min(buf_size.saturating_sub(item.offset));
+        let start = base.saturating_add(item.offset.min(buf_size));
+        let end = start.saturating_add(span);
+        let Some(hit_count) = crate::shadow::overlapping_host_buffer_raws(start, end, &mut overlap)
+        else {
+            count_buf_barrier_fallback_global(1);
+            return false;
+        };
+        if hit_count == 0 {
+            continue;
+        }
+        let writes_before = enhanced_barrier::access_may_write_buffer(item.access_before);
+        let writes_after = enhanced_barrier::access_may_write_buffer(item.access_after);
+        for &raw in &overlap[..hit_count] {
+            if writes_before {
+                named_writes.insert_buf(raw);
+            }
+            if writes_after {
+                named_reads.insert_buf(raw);
+            }
+            if named_reads.any_opaque() || named_writes.any_opaque() {
+                count_buf_barrier_fallback_global(1);
+                return false;
+            }
+        }
+    }
+    if named_reads.is_empty() && named_writes.is_empty() {
+        count_buf_barrier_empty(1);
+        return true;
+    }
+    if native_elide() && !list.is_uav_dirty() {
+        count_barrier_elided(1);
+        return true;
+    }
+    list.list.title_wait_buffers(kind, &named_reads, &named_writes);
+    true
+}
+
+#[cfg(windows)]
+fn try_handle_buffer_barriers(
+    list: &crate::host::HostList,
+    items: &[ThinBufferBarrier],
+    kind: crate::host::narrow::WaitKind,
+) -> bool {
+    if targeted_buffer_barriers_active() {
+        try_emit_targeted_buffer_barriers(list, items)
+    } else if named_buffer_hazard_active() {
+        try_latch_named_buffer_barriers(list, items, kind)
+    } else {
+        false
+    }
+}
+
+/// Latches title texture handles into `HazardState` (`title_wait_buffers`)
+/// without emitting eager synchronous `D3D12_RESOURCE_BARRIER_TYPE_UAV` drains
+/// and without clearing `list.uav_dirty`.
+#[cfg(windows)]
+fn try_latch_named_texture_handles(
+    list: &crate::host::HostList,
+    handles: &[u64],
+    kind: crate::host::narrow::WaitKind,
+) -> bool {
+    use crate::resource::UavHazardTex;
+    let mut named = crate::host::hazard::ResourceSet::empty();
+    let mut count = 0u64;
+    for &raw in handles {
+        match crate::resource::uav_hazard_texture_raws(raw as This) {
+            UavHazardTex::SkipReadOnly => continue,
+            UavHazardTex::NeedGlobal => return false,
+            UavHazardTex::Raws {
+                primary,
+                plane,
+                alias_primary,
+                alias_plane,
+            } => {
+                count += 1;
+                for p in [primary, plane, alias_primary, alias_plane] {
+                    if p != 0 {
+                        named.insert_tex(p);
+                    }
+                }
+                if named.any_opaque() {
+                    return false;
+                }
+            }
+        }
+    }
+    if named.is_empty() {
+        count_barrier_elided(1);
+        return true;
+    }
+    if native_elide() && !list.is_uav_dirty() {
+        count_barrier_elided(1);
+        return true;
+    }
+    count_tex_barrier_latched(count);
+    list.list.title_wait_buffers(kind, &named, &named);
+    true
+}
+
+#[cfg(windows)]
+fn try_latch_resolved_textures(
+    list: &crate::host::HostList,
+    texs: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource],
+    kind: crate::host::narrow::WaitKind,
+) -> bool {
+    use windows::core::Interface;
+    let mut named = crate::host::hazard::ResourceSet::empty();
+    for t in texs {
+        named.insert_tex(t.as_raw() as usize);
+        if named.any_opaque() {
+            return false;
+        }
+    }
+    if named.is_empty() {
+        count_barrier_elided(1);
+        return true;
+    }
+    if native_elide() && !list.is_uav_dirty() {
+        count_barrier_elided(1);
+        return true;
+    }
+    count_tex_barrier_latched(texs.len() as u64);
+    list.list.title_wait_buffers(kind, &named, &named);
     true
 }
 
@@ -3794,6 +4024,13 @@ pub(super) fn barrier_groups_textures(
             count_barrier_elided(1);
             return;
         }
+        if defer_texture_uav_barriers_active() {
+            if !try_latch_named_texture_handles(list, handles, kind) {
+                with_state(this, |_, state| state.synced());
+                emit_global_barrier_group(list, kind);
+            }
+            return;
+        }
         let mut texs = Vec::with_capacity(handles.len());
         for &raw in handles {
             let r = raw as This;
@@ -3834,9 +4071,20 @@ pub(super) fn barrier_groups_targeted(
         if !buf_items.is_empty() {
             with_state(this, |_, state| state.synced());
         }
-        if !targeted_buffer_barriers_active() || (tex_handles.is_empty() && buf_items.is_empty()) {
+        if !collect_buffer_barriers_active() || (tex_handles.is_empty() && buf_items.is_empty()) {
             with_state(this, |_, state| state.synced());
             emit_global_barrier_group(list, kind);
+            return;
+        }
+        if defer_texture_uav_barriers_active() {
+            if !buf_items.is_empty() && !try_handle_buffer_barriers(list, buf_items, kind) {
+                emit_global_barrier_group(list, kind);
+                return;
+            }
+            if !tex_handles.is_empty() && !try_latch_named_texture_handles(list, tex_handles, kind) {
+                with_state(this, |_, state| state.synced());
+                emit_global_barrier_group(list, kind);
+            }
             return;
         }
         let mut texs = Vec::with_capacity(tex_handles.len());
@@ -3853,7 +4101,7 @@ pub(super) fn barrier_groups_targeted(
                 texs.push(host_tex);
             }
         }
-        if !buf_items.is_empty() && !try_emit_targeted_buffer_barriers(list, buf_items) {
+        if !buf_items.is_empty() && !try_handle_buffer_barriers(list, buf_items, kind) {
             emit_global_barrier_group(list, kind);
             return;
         }
@@ -3905,6 +4153,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     count_barrier_elided(1);
                     return;
                 }
+                if defer_texture_uav_barriers_active() {
+                    if !try_latch_resolved_textures(list, &texs, kind) {
+                        with_state(this, |_, state| state.synced());
+                        emit_global_barrier_group(list, kind);
+                    }
+                    return;
+                }
                 count_barrier_targeted(texs.len() as u64);
                 emit_targeted_uav_barriers(list, &texs);
             }
@@ -3914,13 +4169,19 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 buffers,
             } => {
                 with_state(this, |_, state| state.synced());
-                if !try_emit_targeted_buffer_barriers(list, &buffers[..usize::from(buf_len)]) {
+                if !try_handle_buffer_barriers(list, &buffers[..usize::from(buf_len)], kind) {
                     emit_global_barrier_group(list, kind);
                     return;
                 }
                 if !textures.is_empty() {
                     if native_elide() && !list.is_uav_dirty() {
                         count_barrier_elided(1);
+                        return;
+                    }
+                    if defer_texture_uav_barriers_active() {
+                        if !try_latch_resolved_textures(list, &textures, kind) {
+                            emit_global_barrier_group(list, kind);
+                        }
                         return;
                     }
                     count_barrier_targeted(textures.len() as u64);

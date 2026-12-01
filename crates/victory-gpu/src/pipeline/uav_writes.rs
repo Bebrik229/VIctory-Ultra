@@ -152,26 +152,46 @@ impl UavWritePlan {
     }
 }
 
-/// Whether any program in `programs` actually accesses a descriptor from
+/// Returns `(uses_heap_buffers, uses_heap_textures)` indicating whether any
+/// program in `programs` actually accesses buffer or image descriptors from
 /// `RootType::ResourceHeap` (`ResourceDescriptorHeap`), rather than merely
 /// inheriting an unused `ResourceHeap` entry in a shared root signature.
-/// Returns `true` conservatively when `programs` is empty or analysis falls back.
-pub(crate) fn programs_access_resource_heap(programs: &[NativeProgram]) -> bool {
-    programs.is_empty() || programs.iter().any(program_accesses_resource_heap)
+/// Returns `(true, true)` conservatively when `programs` is empty or analysis falls back.
+pub(crate) fn programs_resource_heap_usage(programs: &[NativeProgram]) -> (bool, bool) {
+    if programs.is_empty() {
+        return (true, true);
+    }
+    let mut bufs = false;
+    let mut texs = false;
+    for prog in programs {
+        let (b, t) = program_resource_heap_usage(prog);
+        bufs |= b;
+        texs |= t;
+        if bufs && texs {
+            return (true, true);
+        }
+    }
+    (bufs, texs)
 }
 
-fn program_accesses_resource_heap(native: &NativeProgram) -> bool {
+#[cfg(test)]
+pub(crate) fn programs_access_resource_heap(programs: &[NativeProgram]) -> bool {
+    let (b, t) = programs_resource_heap_usage(programs);
+    b || t
+}
+
+fn program_resource_heap_usage(native: &NativeProgram) -> (bool, bool) {
     if !native.layout.iter().any(|rp| rp.root == RootType::ResourceHeap) {
-        return false;
+        return (false, false);
     }
     if !matches!(native.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms) {
-        return true;
+        return (true, true);
     }
     let Ok(p) = victory_shader::spill::build(native) else {
-        return true;
+        return (true, true);
     };
     if p.blocks.iter().any(|b| matches!(b.exit, Exit::Indirect)) {
-        return true;
+        return (true, true);
     }
     let plain = victory_shader::resource::track(&p, &native.layout, native.stage, None);
     let res = plain.or_else(|_| {
@@ -179,36 +199,52 @@ fn program_accesses_resource_heap(native: &NativeProgram) -> bool {
         victory_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
     });
     let Ok(res) = res else {
-        return true;
+        return (true, true);
     };
-    res.descriptors
-        .iter()
-        .filter(|d| d.role == Role::Resource)
-        .any(|d| {
-            let leaves = d.source.leaves();
-            leaves.is_empty()
-                || leaves.into_iter().any(|leaf| match leaf {
-                    Source::Loaded { load, .. } | Source::Fetched { load, .. } => res
-                        .scalar
-                        .iter()
-                        .find(|(s, _)| s == load)
-                        .is_none_or(|(_, a)| {
-                            native
-                                .layout
-                                .get(a.param)
-                                .is_none_or(|rp| rp.root == RootType::ResourceHeap)
-                        }),
-                    Source::Built { address, .. } => native
-                        .layout
-                        .get(address.param)
-                        .is_none_or(|rp| rp.root == RootType::ResourceHeap),
-                    Source::Constant(_) => false,
-                    Source::Phi { .. }
-                    | Source::Select { .. }
-                    | Source::Lanes { .. }
-                    | Source::LanePhi { .. } => true,
-                })
-        })
+    let mut bufs = false;
+    let mut texs = false;
+    for d in res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+        let leaves = d.source.leaves();
+        let from_heap = leaves.is_empty()
+            || leaves.into_iter().any(|leaf| match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => res
+                    .scalar
+                    .iter()
+                    .find(|(s, _)| s == load)
+                    .is_none_or(|(_, a)| {
+                        native
+                            .layout
+                            .get(a.param)
+                            .is_none_or(|rp| rp.root == RootType::ResourceHeap)
+                    }),
+                Source::Built { address, .. } => native
+                    .layout
+                    .get(address.param)
+                    .is_none_or(|rp| rp.root == RootType::ResourceHeap),
+                Source::Constant(_) => false,
+                Source::Phi { .. }
+                | Source::Select { .. }
+                | Source::Lanes { .. }
+                | Source::LanePhi { .. } => true,
+            });
+        if !from_heap {
+            continue;
+        }
+        let is_image = p
+            .blocks
+            .get(d.site.0)
+            .and_then(|blk| blk.insts.get(d.site.1))
+            .is_some_and(|inst| matches!(inst.fields, Fields::Image { .. }));
+        if is_image {
+            texs = true;
+        } else {
+            bufs = true;
+        }
+        if bufs && texs {
+            break;
+        }
+    }
+    (bufs, texs)
 }
 
 /// Analyzes all native programs of a container when `stores == true`.

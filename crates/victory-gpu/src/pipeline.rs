@@ -262,9 +262,10 @@ pub(crate) struct Translated {
     pub(crate) picks: std::sync::atomic::AtomicU8,
     /// Static per-UAV buffer write attribution (`VICTORY_UAV_WRITE_MASK`).
     pub(crate) uav_writes: uav_writes::UavWritePlan,
-    /// Whether any program in the container declares `RootType::ResourceHeap`
-    /// (bindless `ResourceDescriptorHeap` access; true when programs are unknown).
-    pub(crate) uses_resource_heap: bool,
+    /// Whether any program accesses buffer descriptors from `ResourceDescriptorHeap`.
+    pub(crate) uses_heap_buffers: bool,
+    /// Whether any program accesses image/texture descriptors from `ResourceDescriptorHeap`.
+    pub(crate) uses_heap_textures: bool,
 }
 
 #[cfg(windows)]
@@ -404,7 +405,7 @@ fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let uses_resource_heap = uav_writes::programs_access_resource_heap(&programs);
+    let (uses_heap_buffers, uses_heap_textures) = uav_writes::programs_resource_heap_usage(&programs);
     let uav_writes = if stores {
         uav_writes::analyze_programs(&programs)
     } else {
@@ -436,7 +437,8 @@ fn translate_as(container: &[u8], clamped: bool) -> Result<Translated, String> {
         stores_by_address,
         picks: Default::default(),
         uav_writes,
-        uses_resource_heap,
+        uses_heap_buffers,
+        uses_heap_textures,
     })
 }
 

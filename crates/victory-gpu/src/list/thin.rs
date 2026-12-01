@@ -738,7 +738,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         } => {
             let tn = usize::from(tex_len);
             let bn = usize::from(buf_len);
-            let mut words = [0u64; 1 + 16 + 8 * 5];
+            let mut words = [0u64; 1 + 16 + super::MAX_THIN_BUF_BARRIERS * 5];
             words[0] = pack_barrier_groups_targeted_scoped(count, tex_len, buf_len, kind);
             words[1..1 + tn].copy_from_slice(&textures[..tn]);
             for (i, item) in buffers[..bn].iter().enumerate() {
@@ -931,8 +931,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 if let Some((tex_len, buf_len)) = unpack_barrier_groups_targeted(tag) {
                     let kind = wait_kind_from_bits(tag >> 24);
                     let needed = 1 + tex_len + buf_len * 5;
-                    if tex_len <= 16 && buf_len <= 8 && w.len() >= needed {
-                        let mut bufs = [super::ThinBufferBarrier::default(); 8];
+                    if tex_len <= 16
+                        && buf_len <= super::MAX_THIN_BUF_BARRIERS
+                        && w.len() >= needed
+                    {
+                        let mut bufs =
+                            [super::ThinBufferBarrier::default(); super::MAX_THIN_BUF_BARRIERS];
                         for (i, slot) in bufs[..buf_len].iter_mut().enumerate() {
                             let from = 1 + tex_len + i * 5;
                             *slot = decode_thin_buffer_barrier(&w[from..from + 5]);

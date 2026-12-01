@@ -7166,11 +7166,11 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Distinct `Shadow.buffer` handles overlapping `[start, end)`.
 /// Returns `Some(0)` if no `Shadow` exists yet for `[start, end)`, or `None`
-/// if more than 8 distinct host buffers overlap.
+/// if more than `out.len()` distinct host buffers overlap.
 pub(crate) fn overlapping_host_buffers(
     start: u64,
     end: u64,
-    out: &mut [Option<ID3D12Resource>; 8],
+    out: &mut [Option<ID3D12Resource>],
 ) -> Option<usize> {
     use windows::core::Interface;
     for slot in out.iter_mut() {
@@ -7235,6 +7235,68 @@ pub(crate) fn overlapping_host_buffers(
                 for slot in out[..len].iter_mut() {
                     *slot = None;
                 }
+                return None;
+            }
+        }
+    }
+    Some(len)
+}
+
+/// Distinct `Shadow.buffer` raw pointers (`as_raw() as usize`) overlapping `[start, end)`
+/// without COM `AddRef`/`Release` traffic (for `HazardState` named-buffer latching).
+pub(crate) fn overlapping_host_buffer_raws(
+    start: u64,
+    end: u64,
+    out: &mut [usize],
+) -> Option<usize> {
+    use windows::core::Interface;
+    if start >= end {
+        return Some(0);
+    }
+    let mut len = 0usize;
+    let mut push = |buf: &ID3D12Resource| -> bool {
+        let raw = buf.as_raw() as usize;
+        if out[..len].contains(&raw) {
+            return true;
+        }
+        if len >= out.len() {
+            return false;
+        }
+        out[len] = raw;
+        len += 1;
+        true
+    };
+    {
+        let map = buffers_read();
+        let floor = start.saturating_sub(MAX_BUFFER_LEN.load(Ordering::Relaxed));
+        for (_, entry) in map.range((floor, 0)..(end, 0)) {
+            if entry.end > start
+                && let Some(shadow) = &entry.shadow
+                && !push(&shadow.buffer)
+            {
+                return None;
+            }
+        }
+    }
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if !loose.is_empty() {
+            let floor = start.saturating_sub(WINDOW);
+            for (&(w_start, w_len), shadow) in loose.range((floor, 0)..(end, 0)) {
+                if w_start.saturating_add(w_len) > start && !push(&shadow.buffer) {
+                    return None;
+                }
+            }
+        }
+    }
+    if OWN_MADE.load(Ordering::Relaxed) != 0
+        && let Some(exact) = &EXACT.lock().unwrap_or_else(|e| e.into_inner()).1
+    {
+        for (&(e_start, e_len), (shadow, _, _)) in exact {
+            if e_start < end
+                && e_start.saturating_add(e_len) > start
+                && !push(&shadow.buffer)
+            {
                 return None;
             }
         }

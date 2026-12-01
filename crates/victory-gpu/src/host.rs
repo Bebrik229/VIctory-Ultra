@@ -1633,6 +1633,9 @@ pub(crate) struct HostList {
     upscale: std::sync::atomic::AtomicU64,
     /// The HUDless copy (`crate::streamline`) recorded in the list, noted for present.
     hudless: std::sync::atomic::AtomicU64,
+    /// Set when an intra-list pass (`HostList::plane_before_use` / `twin_use`)
+    /// overwrites D3D12 pipeline/heaps/targets (`Corgansm/victory-corgi` 8b6671cc2, GPL-3.0).
+    state_lost: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2030,6 +2033,19 @@ fn record_plane_pass(
         }
     }
 }
+
+/// Whether a depth plane's twin is drawn into the plane ahead of its next
+/// use in the list that wrote the twin (`VICTORY_PLANE_EARLY`, default ON;
+/// provenance: Corgansm/victory-corgi 8b6671cc2, GPL-3.0).
+fn plane_early() -> bool {
+    if let Some(on) = crate::ab::pick("VICTORY_PLANE_EARLY") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_EARLY").is_none_or(|v| v != "0"))
+}
+
+static PLANES_EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Records into `list` the copy of a depth texture into its colour twin
 /// (`colour`) or of the twin into the depth texture, both already in their
@@ -5663,6 +5679,7 @@ impl Host {
                 budget_dirty: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                state_lost: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -8284,6 +8301,7 @@ impl HostList {
         self.has_placed.store(false, Ordering::Relaxed);
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.state_lost.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -8634,12 +8652,13 @@ impl HostList {
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
         }
-        // shortcut: the depth plane's twin is not drawn into the plane
-        // here: the pass sets a pipeline and a target of ours, which a list
-        // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
-        if copy && !colour && twin.plane.is_some() {
+        // Refresh depth plane from its twin ahead of this use when `VICTORY_PLANE_EARLY`
+        // is active, restoring title state via `state_lost` -> `State::replay`
+        // (provenance: Corgansm/victory-corgi 8b6671cc2, GPL-3.0).
+        let early = copy && !colour && twin.plane.is_some() && plane_early();
+        if early {
+            u.late = false;
+        } else if copy && !colour && twin.plane.is_some() {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
         }
@@ -8649,6 +8668,11 @@ impl HostList {
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
+        if early {
+            self.pass_plane(&depth, &twin);
+            PLANES_EARLY.fetch_add(1, Ordering::Relaxed);
+            self.state_lost.store(true, Ordering::Relaxed);
+        }
         // The depth plane's twin is written through unordered access too.
         if colour && let Some(plane) = &twin.plane {
             self.settle(plane, UNORDERED_ACCESS);
@@ -8656,11 +8680,47 @@ impl HostList {
         true
     }
 
+    /// Before a draw or mesh dispatch that binds `resource` as depth target:
+    /// if shaders of this list wrote its plane twins since last sync, copies
+    /// stencil and draws depth plane from twin immediately rather than at
+    /// list close (`Corgansm/victory-corgi` 8b6671cc2, GPL-3.0).
+    pub(crate) fn plane_before_use(&self, resource: crate::object::This) -> bool {
+        if !plane_early() {
+            return false;
+        }
+        let Some(twin) = crate::resource::twin(resource) else {
+            return false;
+        };
+        if twin.plane.is_none() {
+            return false;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(u) = twins.get_mut(&(std::sync::Arc::as_ptr(&twin) as usize)) else {
+            return false;
+        };
+        if u.behind[0] != Some(true) {
+            return false;
+        }
+        u.behind[0] = Some(false);
+        u.late = false;
+        let (depth, twin) = (u.depth.clone(), u.twin.clone());
+        drop(twins);
+        self.changed_something();
+        self.twin_copy(&depth, &twin, false);
+        self.pass_plane(&depth, &twin);
+        PLANES_EARLY.fetch_add(1, Ordering::Relaxed);
+        self.state_lost.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Atomically clears and returns whether an intra-list pass overwrote D3D12 state.
+    pub(crate) fn take_state_lost(&self) -> bool {
+        self.state_lost.swap(false, Ordering::Relaxed)
+    }
+
     /// Records the pass that draws the twin of the depth plane of `depth`
     /// into the plane, if `twin` has one, with the moves to the states the
-    /// pass needs; the twin is left in the unordered access state. Only
-    /// for a list that records nothing of the title's afterwards
-    /// (`record_plane_pass`).
+    /// pass needs; the twin is left in the unordered access state.
     fn pass_plane(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -8698,8 +8758,9 @@ impl HostList {
         };
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
-        passtime::ours_span(self.list.raw(), passtime::Kind::TwinCopy, |_| 1, || {
-            record_twin_copy(self.list.raw(), &depth.texture, twin, colour);
+        let raw_list: &ID3D12GraphicsCommandList = &self.list;
+        passtime::ours_span(raw_list, passtime::Kind::TwinCopy, |_| 1, || {
+            record_twin_copy(raw_list, &depth.texture, twin, colour);
         });
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
@@ -12108,6 +12169,7 @@ impl Meter {
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Depth planes drawn from their twins.
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        let planes_early = PLANES_EARLY.swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
@@ -12236,7 +12298,7 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                 refused = format!(
-                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame ({planes_early:.1} early, VICTORY_PLANE_EARLY), {} times not given back to a twin, {} times used before the pass",
                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                     crate::shadow::OWN_MADE.load(Ordering::Relaxed),
                     crate::resource::TWINS[0].load(Ordering::Relaxed),

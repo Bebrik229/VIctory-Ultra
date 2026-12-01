@@ -25,13 +25,17 @@ pub(crate) fn defer_dispatch_barriers_active() -> bool {
 }
 
 /// Zero-allocation resource pointer set (`ID3D12Resource::as_raw() as usize`)
-/// backed by a 256-bit 2-hash Bloom filter and a 32-slot exact inline array.
+/// backed by a 256-bit 2-hash Bloom filter and a 64-slot exact inline array,
+/// tracking buffer vs texture opacity independently (`bit 0`: `0` = buffer, `1` = texture).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResourceSet {
     bloom: [u64; 4],
     items: [usize; MAX_RESOURCES],
     len: u8,
-    pub(crate) opaque: bool,
+    has_buf: bool,
+    has_tex: bool,
+    pub(crate) opaque_buf: bool,
+    pub(crate) opaque_tex: bool,
 }
 
 impl ResourceSet {
@@ -41,7 +45,10 @@ impl ResourceSet {
             bloom: [0; 4],
             items: [0; MAX_RESOURCES],
             len: 0,
-            opaque: false,
+            has_buf: false,
+            has_tex: false,
+            opaque_buf: false,
+            opaque_tex: false,
         }
     }
 
@@ -51,8 +58,32 @@ impl ResourceSet {
             bloom: [0; 4],
             items: [0; MAX_RESOURCES],
             len: 0,
-            opaque: true,
+            has_buf: false,
+            has_tex: false,
+            opaque_buf: true,
+            opaque_tex: true,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.opaque_buf && !self.opaque_tex && self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn any_opaque(&self) -> bool {
+        self.opaque_buf || self.opaque_tex
+    }
+
+    #[inline]
+    pub(crate) fn is_fully_opaque(&self) -> bool {
+        self.opaque_buf && self.opaque_tex
+    }
+
+    #[inline]
+    pub(crate) fn set_opaque(&mut self) {
+        self.opaque_buf = true;
+        self.opaque_tex = true;
     }
 
     #[inline]
@@ -70,52 +101,98 @@ impl ResourceSet {
     }
 
     #[inline]
-    pub(crate) fn insert(&mut self, id: usize) {
-        if id == 0 || self.opaque {
+    fn insert_tagged(&mut self, tagged: usize, is_tex: bool) {
+        if is_tex {
+            if self.opaque_tex {
+                return;
+            }
+        } else if self.opaque_buf {
             return;
         }
-        let (w1, m1, w2, m2) = Self::bloom_bits(id);
+        let (w1, m1, w2, m2) = Self::bloom_bits(tagged);
         let n = usize::from(self.len);
         if (self.bloom[w1] & m1) != 0
             && (self.bloom[w2] & m2) != 0
-            && self.items[..n].contains(&id)
+            && self.items[..n].contains(&tagged)
         {
             return;
         }
         if n >= MAX_RESOURCES {
-            self.opaque = true;
+            if is_tex {
+                self.opaque_tex = true;
+            } else {
+                self.opaque_buf = true;
+            }
             return;
         }
         self.bloom[w1] |= m1;
         self.bloom[w2] |= m2;
-        self.items[n] = id;
+        self.items[n] = tagged;
         self.len += 1;
+        if is_tex {
+            self.has_tex = true;
+        } else {
+            self.has_buf = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_buf(&mut self, id: usize) {
+        if id == 0 {
+            return;
+        }
+        self.insert_tagged(id & !1, false);
+    }
+
+    #[inline]
+    pub(crate) fn insert_tex(&mut self, id: usize) {
+        if id == 0 {
+            return;
+        }
+        self.insert_tagged((id & !1) | 1, true);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn insert(&mut self, id: usize) {
+        self.insert_buf(id);
     }
 
     #[inline]
     pub(crate) fn merge(&mut self, other: &Self) {
-        if self.opaque {
+        if other.opaque_buf {
+            self.opaque_buf = true;
+        }
+        if other.opaque_tex {
+            self.opaque_tex = true;
+        }
+        if self.opaque_buf && self.opaque_tex {
             return;
         }
-        if other.opaque {
-            self.opaque = true;
-            return;
-        }
-        for &id in &other.items[..usize::from(other.len)] {
-            self.insert(id);
-            if self.opaque {
+        for &tagged in &other.items[..usize::from(other.len)] {
+            let is_tex = (tagged & 1) != 0;
+            self.insert_tagged(tagged, is_tex);
+            if self.opaque_buf && self.opaque_tex {
                 return;
             }
         }
     }
 
     #[inline]
+    pub(crate) fn intersects_via_opaque(&self, other: &Self) -> bool {
+        (self.opaque_buf && (other.opaque_buf || other.has_buf))
+            || (other.opaque_buf && self.has_buf)
+            || (self.opaque_tex && (other.opaque_tex || other.has_tex))
+            || (other.opaque_tex && self.has_tex)
+    }
+
+    #[inline]
     pub(crate) fn intersects(&self, other: &Self) -> bool {
-        if (!self.opaque && self.len == 0) || (!other.opaque && other.len == 0) {
-            return false;
-        }
-        if self.opaque || other.opaque {
+        if self.intersects_via_opaque(other) {
             return true;
+        }
+        if (!self.has_buf || !other.has_buf) && (!self.has_tex || !other.has_tex) {
+            return false;
         }
         if ((self.bloom[0] & other.bloom[0])
             | (self.bloom[1] & other.bloom[1])
@@ -131,8 +208,8 @@ impl ResourceSet {
             (other, self)
         };
         let large_slice = &large.items[..usize::from(large.len)];
-        for &id in &small.items[..usize::from(small.len)] {
-            if large.bloom_may_contain(id) && large_slice.contains(&id) {
+        for &tagged in &small.items[..usize::from(small.len)] {
+            if large.bloom_may_contain(tagged) && large_slice.contains(&tagged) {
                 return true;
             }
         }
@@ -166,7 +243,7 @@ impl AccessSummary {
 
     #[inline]
     pub(crate) fn is_opaque(&self) -> bool {
-        self.reads.opaque && self.writes.opaque
+        self.reads.is_fully_opaque() && self.writes.is_fully_opaque()
     }
 }
 
@@ -240,8 +317,8 @@ impl HazardState {
 
     #[inline]
     pub(crate) fn mark_opaque(&mut self) {
-        self.active_reads.opaque = true;
-        self.active_writes.opaque = true;
+        self.active_reads.set_opaque();
+        self.active_writes.set_opaque();
         self.had_graphics_draw = true;
         self.had_uav_draw = true;
         self.upcoming = None;
@@ -275,19 +352,36 @@ impl HazardState {
             narrow::WaitKind::ComputeOnly => {}
             narrow::WaitKind::GraphicsUav => {
                 if self.had_uav_draw {
-                    self.latched_reads.opaque = true;
-                    self.latched_writes.opaque = true;
+                    self.latched_reads.set_opaque();
+                    self.latched_writes.set_opaque();
                 }
             }
             narrow::WaitKind::GraphicsAll => {
                 if self.had_graphics_draw {
-                    self.latched_reads.opaque = true;
+                    self.latched_reads.set_opaque();
                 }
                 if self.had_uav_draw {
-                    self.latched_writes.opaque = true;
+                    self.latched_writes.set_opaque();
                 }
             }
         }
+        let state = narrow::State(narrow_atomic.load(Relaxed));
+        let (next, joined) = state.wait_kind(kind);
+        narrow_atomic.store(next.0, Relaxed);
+        joined
+    }
+
+    /// Latches exact host resources named by a targeted barrier group without
+    /// polluting `latched_*` with unrelated active bindless/texture/buffer accesses.
+    pub(crate) fn title_wait_buffers(
+        &mut self,
+        narrow_atomic: &AtomicU8,
+        kind: narrow::WaitKind,
+        named_reads: &ResourceSet,
+        named_writes: &ResourceSet,
+    ) -> bool {
+        self.latched_reads.merge(named_reads);
+        self.latched_writes.merge(named_writes);
         let state = narrow::State(narrow_atomic.load(Relaxed));
         let (next, joined) = state.wait_kind(kind);
         narrow_atomic.store(next.0, Relaxed);
@@ -314,19 +408,19 @@ impl HazardState {
                 count(Count::Deferred);
                 return DispatchStep::Deferred;
             }
-            let via_opaque = (raw_conflict && (b.reads.opaque || self.latched_writes.opaque))
-                || (waw_conflict && (b.writes.opaque || self.latched_writes.opaque))
-                || (war_conflict && (b.writes.opaque || self.latched_reads.opaque));
+            let via_opaque = b.reads.intersects_via_opaque(&self.latched_writes)
+                || b.writes.intersects_via_opaque(&self.latched_writes)
+                || b.writes.intersects_via_opaque(&self.latched_reads);
             count(if via_opaque {
                 Count::FlushOpaque
             } else {
                 Count::FlushHazard
             });
         } else if state.pending() {
-            let any_opaque = self.latched_reads.opaque
-                || self.latched_writes.opaque
-                || b.reads.opaque
-                || b.writes.opaque;
+            let any_opaque = self.latched_reads.any_opaque()
+                || self.latched_writes.any_opaque()
+                || b.reads.any_opaque()
+                || b.writes.any_opaque();
             if any_opaque {
                 count(Count::FlushOpaque);
             } else {
@@ -612,12 +706,13 @@ mod tests {
             }
         );
 
-        // Case 3: ResourceSet overflow past MAX_RESOURCES (32) falls back to opaque and flushes.
+        // Case 3: ResourceSet overflow past MAX_RESOURCES falls back to opaque_buf and flushes.
         let mut overflow = AccessSummary::empty();
         for i in 1..=(MAX_RESOURCES + 1) {
             overflow.writes.insert(i * 0x100);
         }
-        assert!(overflow.writes.opaque);
+        assert!(overflow.writes.opaque_buf);
+        assert!(!overflow.writes.opaque_tex);
         haz.title_wait(&narrow, WaitKind::ComputeOnly);
         haz.set_upcoming(overflow);
         assert!(matches!(
@@ -744,19 +839,19 @@ mod tests {
         let narrow = AtomicU8::new(0);
         let mut haz = HazardState::new_clean();
 
-        // 1) RTV-only draw -> GraphicsAll wait sets `latched_reads.opaque = true`, `latched_writes = empty`.
-        // Upcoming bindless-SRV read-only compute dispatch (`reads.opaque = true`, `writes = empty`) has
+        // 1) RTV-only draw -> GraphicsAll wait sets `latched_reads = opaque`, `latched_writes = empty`.
+        // Upcoming bindless-SRV read-only compute dispatch (`reads = opaque`, `writes = empty`) has
         // zero RAW/WAW/WAR conflicts and safely defers while preserving `drawn` for a later writer!
         assert_eq!(haz.before_draw(&narrow, false, false), None);
         haz.title_wait(&narrow, WaitKind::GraphicsAll);
         let mut bindless_ro = AccessSummary::empty();
-        bindless_ro.reads.opaque = true;
+        bindless_ro.reads.set_opaque();
         haz.set_upcoming(bindless_ro);
         assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
 
-        // Next dispatch writes `0x7000` -> WAR against `latched_reads.opaque` flushes with `drawn: true`!
+        // Next dispatch writes `0x7000` -> WAR against `latched_reads` flushes with `drawn: true`!
         let mut bindless_writer = AccessSummary::empty();
-        bindless_writer.reads.opaque = true;
+        bindless_writer.reads.set_opaque();
         bindless_writer.writes.insert(0x7000);
         haz.set_upcoming(bindless_writer);
         assert_eq!(
@@ -775,6 +870,56 @@ mod tests {
         // has `reads ∩ {0x7000} == empty` and `empty ∩ latched == empty` -> safely defers!
         haz.title_wait(&narrow, WaitKind::ComputeOnly);
         haz.set_upcoming(read_only_summary(&[0x8000], &[]));
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
+    }
+
+    #[test]
+    fn buffer_vs_texture_opaque_and_named_buffer_waits_do_not_falsely_collide() {
+        let narrow = AtomicU8::new(0);
+        let mut haz = HazardState::new_clean();
+
+        let mut a = AccessSummary::empty();
+        a.reads.opaque_tex = true;
+        a.writes.insert_buf(0x1000);
+        a.reads.insert_buf(0x1000);
+        haz.set_upcoming(a);
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::NoWait);
+
+        let mut named_w = ResourceSet::empty();
+        named_w.insert_buf(0x1000);
+        haz.title_wait_buffers(&narrow, WaitKind::GraphicsUav, &ResourceSet::empty(), &named_w);
+
+        let mut b = AccessSummary::empty();
+        b.reads.opaque_tex = true;
+        b.reads.insert_buf(0x2000);
+        b.writes.insert_buf(0x2000);
+        haz.set_upcoming(b);
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
+
+        haz.set_upcoming(read_only_summary(&[0x1000], &[]));
+        assert_eq!(
+            haz.before_dispatch(&narrow, false, false),
+            DispatchStep::Emit {
+                scope: Scope {
+                    drawn: false,
+                    after: COMPUTE,
+                },
+                owed_only: false,
+            }
+        );
+
+        let mut d = AccessSummary::empty();
+        d.reads.insert_tex(0x4000);
+        d.writes.insert_tex(0x4000);
+        haz.set_upcoming(d);
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::NoWait);
+        haz.title_wait(&narrow, WaitKind::ComputeOnly);
+
+        let mut e = AccessSummary::empty();
+        e.reads.opaque_buf = true;
+        e.reads.insert_buf(0x5000);
+        e.writes.insert_buf(0x5000);
+        haz.set_upcoming(e);
         assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
     }
 }

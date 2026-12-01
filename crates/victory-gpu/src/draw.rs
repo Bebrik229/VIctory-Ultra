@@ -2529,6 +2529,12 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        // Depth plane twin written earlier in this list: refresh into depth
+        // target before binding (`HostList::plane_before_use`,
+        // provenance: Corgansm/victory-corgi 8b6671cc2, GPL-3.0).
+        if self.depth != 0 {
+            list.plane_before_use(self.depth as This);
+        }
         if !self.bind(list, p, false) {
             return false;
         }
@@ -2581,6 +2587,12 @@ impl State {
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(self.depth as This, false, true);
+            if list.take_state_lost() {
+                self.replay(list);
+                if !self.bind_rest(list, p, false) {
+                    return false;
+                }
+            }
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -2687,16 +2699,79 @@ impl State {
         }
         let mut summary = AccessSummary::empty();
         for &raw in indirect_bufs {
-            summary.reads.insert(raw);
+            summary.reads.insert_buf(raw);
         }
         let roots = self.roots_ref(true);
+        let record_view = |summary: &mut AccessSummary,
+                           view: &View,
+                           is_uav: bool,
+                           written_buf_uav: bool,
+                           image_stores: bool| {
+            if let View::Constant(address, size) = view {
+                if !summary.reads.opaque_buf
+                    && let Some(shadow) = crate::shadow::find(*address, u64::from(*size).max(1))
+                {
+                    summary.reads.insert_buf(shadow.buffer.as_raw() as usize);
+                }
+            } else if let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(view) {
+                let raw = shadow.buffer.as_raw() as usize;
+                if !summary.reads.opaque_buf {
+                    summary.reads.insert_buf(raw);
+                }
+                if written_buf_uav {
+                    summary.writes.insert_buf(raw);
+                }
+            } else if let View::Unordered(resource, _, _) = view {
+                if let Some((raw, plane)) =
+                    crate::resource::writable_texture_raws(*resource as This)
+                {
+                    summary.reads.insert_tex(raw);
+                    if image_stores {
+                        summary.writes.insert_tex(raw);
+                    }
+                    if plane != 0 {
+                        summary.reads.insert_tex(plane);
+                        if image_stores {
+                            summary.writes.insert_tex(plane);
+                        }
+                    }
+                }
+            } else if let View::Shader(resource, _) = view {
+                if !summary.reads.opaque_tex
+                    && let Some((raw, plane)) =
+                        crate::resource::writable_texture_raws(*resource as This)
+                {
+                    summary.reads.insert_tex(raw);
+                    if plane != 0 {
+                        summary.reads.insert_tex(plane);
+                    }
+                }
+            } else if is_uav && matches!(view, View::Placed(..)) {
+                summary.reads.opaque_tex = true;
+                if image_stores {
+                    summary.writes.opaque_tex = true;
+                }
+            } else if let View::Placed(false, res_words, desc_words) = view
+                && res_words[0] != 1
+                && !summary.reads.opaque_tex
+            {
+                let address = u64::from(desc_words[10]) | u64::from(desc_words[11]) << 32;
+                if let Some((raw, plane)) = crate::resource::placed_target_raws(address) {
+                    summary.reads.insert_tex(raw);
+                    if plane != 0 {
+                        summary.reads.insert_tex(plane);
+                    }
+                }
+            }
+        };
         for stage in &p.stages {
             let t = stage.translated();
-            let dynamic_table_reads = t.host.table_reads.as_deref().is_none_or(|rs| {
-                rs.iter()
-                    .any(|&(s, k)| k == u32::MAX || !t.tables.groups.iter().any(|g| g.slot == s))
-            });
-            let writes_opaque = t.stores_by_address
+            let dynamic_table_reads = t
+                .host
+                .table_reads
+                .as_deref()
+                .is_none_or(|rs| rs.iter().any(|&(_, k)| k == u32::MAX));
+            let writes_opaque_buf = t.stores_by_address
                 || t.host.root_uavs.contains(&SLOT_WALK)
                 || (t.stores
                     && matches!(t.uav_writes, crate::pipeline::uav_writes::UavWritePlan::All))
@@ -2707,27 +2782,40 @@ impl State {
                         crate::pipeline::uav_writes::UavWritePlan::Known(k)
                             if k.table_dynamic_slots != 0
                     ))
-                || (t.image_stores
-                    && (t.uses_resource_heap
+                || (t.stores
+                    && (t.uses_heap_buffers
                         || !t.host.root_indexed_views.is_empty()
                         || dynamic_table_reads));
-            let reads_opaque = t.uses_resource_heap
+            let writes_opaque_tex = t.image_stores
+                && (t.uses_heap_textures
+                    || !t.host.root_indexed_views.is_empty()
+                    || dynamic_table_reads);
+            let reads_opaque_buf = t.uses_heap_buffers
                 || !t.host.root_indexed_views.is_empty()
                 || dynamic_table_reads
                 || t.host
                     .root_srvs
                     .iter()
                     .any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES);
-            if reads_opaque {
-                summary.reads.opaque = true;
+            let reads_opaque_tex = t.uses_heap_textures
+                || !t.host.root_indexed_views.is_empty()
+                || dynamic_table_reads;
+            if reads_opaque_buf {
+                summary.reads.opaque_buf = true;
             }
-            if writes_opaque {
-                summary.writes.opaque = true;
+            if reads_opaque_tex {
+                summary.reads.opaque_tex = true;
+            }
+            if writes_opaque_buf {
+                summary.writes.opaque_buf = true;
+            }
+            if writes_opaque_tex {
+                summary.writes.opaque_tex = true;
             }
             if summary.is_opaque() {
                 return summary;
             }
-            if !summary.reads.opaque {
+            if !summary.reads.opaque_buf {
                 for (views, is_srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                     for &(slot, _) in views {
                         if is_srv && (slot == SLOT_TABLE_STRIDES || slot == SLOT_REMAP) {
@@ -2736,7 +2824,7 @@ impl State {
                         if let Some(&Root::View(address)) = roots.get(usize::from(slot))
                             && let Some(shadow) = crate::shadow::find(address, 1)
                         {
-                            summary.reads.insert(shadow.buffer.as_raw() as usize);
+                            summary.reads.insert_buf(shadow.buffer.as_raw() as usize);
                             if summary.is_opaque() {
                                 return summary;
                             }
@@ -2749,25 +2837,28 @@ impl State {
                     continue;
                 }
                 let (slot_writes, _) = t.uav_writes.root_uav_plan(t.stores, true, slot);
-                if summary.reads.opaque && (!slot_writes || summary.writes.opaque) {
+                if summary.reads.opaque_buf && (!slot_writes || summary.writes.opaque_buf) {
                     continue;
                 }
                 if let Some(&Root::View(address)) = roots.get(usize::from(slot))
                     && let Some(shadow) = crate::shadow::find(address, 1)
                 {
                     let raw = shadow.buffer.as_raw() as usize;
-                    if !summary.reads.opaque {
-                        summary.reads.insert(raw);
+                    if !summary.reads.opaque_buf {
+                        summary.reads.insert_buf(raw);
                     }
                     if slot_writes {
-                        summary.writes.insert(raw);
+                        summary.writes.insert_buf(raw);
                     }
                     if summary.is_opaque() {
                         return summary;
                     }
                 }
             }
-            if summary.reads.opaque && ((!t.stores && !t.image_stores) || summary.writes.opaque) {
+            if summary.reads.is_fully_opaque()
+                && ((!t.stores || summary.writes.opaque_buf)
+                    && (!t.image_stores || summary.writes.opaque_tex))
+            {
                 continue;
             }
             for group in &t.tables.groups {
@@ -2778,9 +2869,12 @@ impl State {
                     continue;
                 };
                 let Some(named) = &group.named else {
-                    summary.reads.opaque = true;
-                    if t.stores || t.image_stores {
-                        summary.writes.opaque = true;
+                    summary.reads.set_opaque();
+                    if t.stores {
+                        summary.writes.opaque_buf = true;
+                    }
+                    if t.image_stores {
+                        summary.writes.opaque_tex = true;
                     }
                     if summary.is_opaque() {
                         return summary;
@@ -2788,9 +2882,12 @@ impl State {
                     continue;
                 };
                 if group.entries.iter().any(|e| !e.table_offset_dwords.is_multiple_of(8)) {
-                    summary.reads.opaque = true;
-                    if t.stores || t.image_stores {
-                        summary.writes.opaque = true;
+                    summary.reads.set_opaque();
+                    if t.stores {
+                        summary.writes.opaque_buf = true;
+                    }
+                    if t.image_stores {
+                        summary.writes.opaque_tex = true;
                     }
                     if summary.is_opaque() {
                         return summary;
@@ -2799,7 +2896,7 @@ impl State {
                 }
                 for &k in named {
                     let entry = group.entry(k);
-                    if summary.reads.opaque
+                    if summary.reads.is_fully_opaque()
                         && let Some(e) = entry
                         && (e.kind != ResourceType::Uav || (!e.statically_written && !t.image_stores))
                     {
@@ -2808,7 +2905,10 @@ impl State {
                     let Some(handle) = table.checked_add(u64::from(k) * 32) else {
                         continue;
                     };
-                    if self.heap_of(handle).is_none() {
+                    let Some(heap) = self.heap_of(handle) else {
+                        continue;
+                    };
+                    if heap.samplers() {
                         continue;
                     }
                     let view = match crate::descriptor::record_at(handle) {
@@ -2820,64 +2920,53 @@ impl State {
                     };
                     let is_uav = entry.is_some_and(|e| e.kind == ResourceType::Uav)
                         || matches!(&view, View::Unordered(..) | View::Placed(true, ..));
-                    if summary.reads.opaque && !is_uav {
+                    if summary.reads.is_fully_opaque() && !is_uav {
                         continue;
                     }
-                    if let View::Constant(address, size) = &view {
-                        if let Some(shadow) = crate::shadow::find(*address, u64::from(*size).max(1))
-                        {
-                            summary.reads.insert(shadow.buffer.as_raw() as usize);
-                        }
-                    } else if let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(&view)
-                    {
-                        let raw = shadow.buffer.as_raw() as usize;
-                        summary.reads.insert(raw);
-                        if is_uav && t.stores {
-                            let written = match entry {
-                                Some(e) => e.statically_written,
-                                None => group.is_descriptor_written(k),
-                            };
-                            if written {
-                                summary.writes.insert(raw);
-                            }
-                        }
-                    } else if let View::Unordered(resource, _, _) = &view {
-                        if let Some((raw, plane)) =
-                            crate::resource::writable_texture_raws(*resource as This)
-                        {
-                            summary.reads.insert(raw);
-                            if t.image_stores {
-                                summary.writes.insert(raw);
-                            }
-                            if plane != 0 {
-                                summary.reads.insert(plane);
-                                if t.image_stores {
-                                    summary.writes.insert(plane);
-                                }
-                            }
-                        }
-                    } else if let View::Shader(resource, _) = &view {
-                        if let Some((raw, plane)) =
-                            crate::resource::writable_texture_raws(*resource as This)
-                        {
-                            summary.reads.insert(raw);
-                            if plane != 0 {
-                                summary.reads.insert(plane);
-                            }
-                        }
-                    } else if is_uav && matches!(&view, View::Placed(..)) {
-                        return AccessSummary::opaque();
-                    } else if let View::Placed(false, res_words, desc_words) = &view
-                        && res_words[0] != 1
-                    {
-                        let address = u64::from(desc_words[10]) | u64::from(desc_words[11]) << 32;
-                        if let Some((raw, plane)) = crate::resource::placed_target_raws(address) {
-                            summary.reads.insert(raw);
-                            if plane != 0 {
-                                summary.reads.insert(plane);
-                            }
-                        }
+                    let written_buf_uav = is_uav
+                        && t.stores
+                        && match entry {
+                            Some(e) => e.statically_written,
+                            None => group.is_descriptor_written(k),
+                        };
+                    record_view(&mut summary, &view, is_uav, written_buf_uav, t.image_stores);
+                    if summary.is_opaque() {
+                        return summary;
                     }
+                }
+            }
+            if let Some(rs) = t.host.table_reads.as_deref() {
+                for &(slot, k) in rs {
+                    if k == u32::MAX || t.tables.groups.iter().any(|g| g.slot == slot) {
+                        continue;
+                    }
+                    let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
+                        continue;
+                    };
+                    if table == 0 {
+                        continue;
+                    }
+                    let Some(handle) = table.checked_add(u64::from(k) * 32) else {
+                        continue;
+                    };
+                    let Some(heap) = self.heap_of(handle) else {
+                        continue;
+                    };
+                    if heap.samplers() {
+                        continue;
+                    }
+                    let view = match crate::descriptor::record_at(handle) {
+                        Some(w) => crate::descriptor::view_words(w),
+                        None => crate::descriptor::view(handle),
+                    };
+                    let Some(view) = view else {
+                        continue;
+                    };
+                    let is_uav = matches!(&view, View::Unordered(..) | View::Placed(true, ..));
+                    let written_buf_uav = is_uav
+                        && t.stores
+                        && t.uav_writes.is_table_uav_written(slot, k.saturating_mul(8));
+                    record_view(&mut summary, &view, is_uav, written_buf_uav, t.image_stores);
                     if summary.is_opaque() {
                         return summary;
                     }
@@ -2909,6 +2998,9 @@ impl State {
         indirect_bufs: &[usize],
         fetch: bool,
     ) -> bool {
+        if list.take_state_lost() {
+            self.replay(list);
+        }
         if compute {
             if crate::host::hazard::defer_dispatch_barriers_active() && crate::host::narrow::kept()
             {
@@ -3419,6 +3511,13 @@ impl State {
                     return false;
                 }
             }
+        }
+        // Depth plane read by this draw/dispatch was drawn from its twin
+        // during descriptor binding (`HostList::twin_use`): restore state
+        // (provenance: Corgansm/victory-corgi 8b6671cc2, GPL-3.0).
+        if list.take_state_lost() {
+            self.replay(list);
+            return self.bind_rest(list, p, compute);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.

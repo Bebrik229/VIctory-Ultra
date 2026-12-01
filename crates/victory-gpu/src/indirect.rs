@@ -126,19 +126,75 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
+        // Mesh dispatches: console records carry (x, y, z) group counts while
+        // translated mesh shaders index groups via `SV_GroupID.x`. Run (x, y, z)
+        // grids whose product fits `65,535` whole as `(x * y * z, 1, 1)`
+        // (provenance: Marvisak/VIctory#3871 d57725820, CQ187901, GPL-3.0).
         uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
         if (g.x > 65535u) {
             g = uint3(0, 0, 0);
+        } else {
+            bool whole = g.y != 0 && g.z != 0
+                && g.x <= 65535u / g.y && g.x * g.y <= 65535u / g.z;
+            uint flat = whole ? (g.x * g.y * g.z) : g.x;
+            g = uint3(flat, min(g.y, 1u), min(g.z, 1u));
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
+    }
+    // Single-record fast path: lane 0 charges the budget and writes `dst_args`
+    // directly without `groupshared` traffic or `GroupMemoryBarrierWithGroupSync`
+    // (provenance: Marvisak/VIctory#3913 661dbc6d1, Tigoniukas, GPL-3.0).
+    if (records <= 1u) {
+        if (gi == 0 && active) {
+            uint fit = 1u;
+            if (cost > 0) {
+                uint before;
+                budget.InterlockedOr(0, 0, before);
+                [allow_uav_condition]
+                while (before < BUDGET) {
+                    uint next = (BUDGET - before < cost) ? (REST ? BUDGET : before) : (before + cost);
+                    if (next == before) break;
+                    uint prev;
+                    budget.InterlockedCompareExchange(0, before, next, prev);
+                    if (prev == before) break;
+                    before = prev;
+                }
+                fit = (before < BUDGET && BUDGET - before >= cost) ? 1u : 0u;
+                uint told;
+                if (fit == 0u) {
+                    budget.InterlockedAdd(12, 1u, told);
+                }
+                if (cost >= (1u << 22)) {
+                    budget.InterlockedMax(16, cost, told);
+                }
+            }
+            if (kind > 2) {
+                uint was;
+                budget.InterlockedMax(4, asked, was);
+                budget.InterlockedAdd(8, min(asked, 1u << 24), was);
+            }
+            bool over = fit == 0u;
+            if (kind <= 1) {
+                if (over) {
+                    draw_counts = uint2(0, 0);
+                }
+                dst_args.Store2(dst_at, draw_counts);
+                for (uint off = 8; off < stride; off += 4) {
+                    dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+                }
+            } else {
+                if (over) {
+                    groups = uint3(0, 0, 0);
+                }
+                dst_args.Store3(dst_at, groups);
+                for (uint off = 12; off < stride; off += 4) {
+                    dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+                }
+            }
+        }
+        return;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -691,27 +747,19 @@ fn record_clamp_with(
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
     }
+    // `transition(dst, UAV -> INDIRECT_ARGUMENT)` orders this clamp's writes
+    // to `dst` before `ExecuteIndirect`; `budget` is ordered by the next
+    // clamp's initial UAV barrier (provenance: Marvisak/VIctory#3915 ca68425c1,
+    // Tigoniukas; aleksesipenko/VIctory-RTX 5279cf082, GPL-3.0).
+    let second = [transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    )];
+    // SAFETY: an open list and live scratch destination buffer.
+    unsafe { l.ResourceBarrier(&second) };
     if native {
-        let second = [transition(
-            dst,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        )];
-        // SAFETY: an open list and live scratch destination buffer.
-        unsafe { l.ResourceBarrier(&second) };
         crate::list::count_barrier_elided(1);
-    } else {
-        let second = [
-            uav_barrier(),
-            transition(
-                dst,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            ),
-        ];
-        let skip = usize::from(!waits);
-        // SAFETY: an open list and live scratch destination buffer.
-        unsafe { l.ResourceBarrier(&second[skip..]) };
     }
     crate::host::passtime::end(l, mark, 1);
     true
@@ -2737,6 +2785,57 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
             assert_eq!(largest, 519, "and are not counted as asked for");
         }
+    }
+
+    #[test]
+    fn warp_single_record_fast_path_and_3d_mesh_grid_flattening() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 16;
+        let (src_buf, src_ptr, _) = warp.shared_buffer(64);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (readback_buf, readback_ptr, _) = warp.shared_buffer(64);
+        let dst_buf = warp.default_uav(64);
+        // 3D mesh grid (16, 4, 2) -> flattened whole to (128, 1, 1), preserving extra word 0xCAFE_BABE.
+        let words = [16u32, 4, 2, 0xCAFE_BABE];
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), src_ptr, 16);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(readback_ptr, 0, 64);
+        }
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            None,
+            (KIND_MESH, STRIDE, 1),
+            false,
+        ));
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, 16);
+        }
+        warp.submit_and_wait();
+        let (spent, largest, all_asked, out) = unsafe {
+            (
+                (budget_ptr as *const u32).read_volatile(),
+                (budget_ptr as *const u32).add(1).read_volatile(),
+                (budget_ptr as *const u32).add(2).read_volatile(),
+                std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), 4).to_vec(),
+            )
+        };
+        assert_eq!(out, vec![128, 1, 1, 0xCAFE_BABE]);
+        assert_eq!(spent, 128 * 128);
+        assert_eq!(largest, 128);
+        assert_eq!(all_asked, 128);
     }
 
     #[test]

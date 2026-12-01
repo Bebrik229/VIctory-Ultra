@@ -150,6 +150,31 @@ impl Rec {
         }
     }
 
+    /// Holds a named-resource barrier wait until a conflicting dispatch or draw/other command.
+    pub(crate) fn title_wait_buffers(
+        &self,
+        kind: narrow::WaitKind,
+        named_reads: &hazard::ResourceSet,
+        named_writes: &hazard::ResourceSet,
+    ) {
+        let joined = if hazard::defer_dispatch_barriers_active() {
+            self.hazard_armed.store(true, Relaxed);
+            self.hazard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .title_wait_buffers(&self.narrow, kind, named_reads, named_writes)
+        } else {
+            self.disarm_hazard_if_off();
+            let (state, joined) = self.narrowed().wait();
+            self.narrow.store(state.0, Relaxed);
+            joined
+        };
+        narrow::count(narrow::Count::Held);
+        if joined {
+            narrow::count(narrow::Count::Joined);
+        }
+    }
+
     /// Holds a title wait scoped to `sync_graphics_before` (`false` = compute-only).
     #[allow(dead_code)]
     pub(crate) fn title_wait_scoped(&self, sync_graphics_before: bool) {

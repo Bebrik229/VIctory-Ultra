@@ -1675,6 +1675,81 @@ pub(crate) fn writable_texture_raws(this: This) -> Option<(usize, usize)> {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UavHazardTex {
+    SkipReadOnly,
+    NeedGlobal,
+    Raws {
+        primary: usize,
+        plane: usize,
+        alias_primary: usize,
+        alias_plane: usize,
+    },
+}
+
+/// Resolves a title texture handle in a barrier to raw `ID3D12Resource` pointer(s)
+/// for lock-free `HazardState` latching (`VICTORY_DEFER_TEXTURE_UAV_BARRIERS`).
+#[cfg(windows)]
+pub(crate) fn uav_hazard_texture_raws(this: This) -> UavHazardTex {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if this.is_null() {
+        return UavHazardTex::NeedGlobal;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return UavHazardTex::NeedGlobal;
+    }
+    if fills(&r.desc) {
+        if let Some((raw, plane)) = placed_target_raws(r.data() as u64) {
+            return UavHazardTex::Raws {
+                primary: raw,
+                plane,
+                alias_primary: 0,
+                alias_plane: 0,
+            };
+        }
+        return UavHazardTex::SkipReadOnly;
+    }
+    let (alias_primary, alias_plane) = if (r.desc.flags & 0x4) == 0 {
+        placed_target_raws(r.data() as u64).unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    let tex = r.host.raw_texture.load(Acquire);
+    if tex != 0 {
+        let tw = r.host.raw_twin.load(Relaxed);
+        let pl = r.host.raw_twin_plane.load(Relaxed);
+        return UavHazardTex::Raws {
+            primary: if tw != 0 { tw } else { tex },
+            plane: pl,
+            alias_primary,
+            alias_plane,
+        };
+    }
+    if r.host.refused.load(Relaxed) {
+        return UavHazardTex::NeedGlobal;
+    }
+    let Some((host, twin)) = hosted(this, true) else {
+        return UavHazardTex::NeedGlobal;
+    };
+    use windows::core::Interface;
+    match twin {
+        Some(t) => UavHazardTex::Raws {
+            primary: t.colour.texture.as_raw() as usize,
+            plane: t.plane.as_ref().map_or(0, |p| p.texture.as_raw() as usize),
+            alias_primary,
+            alias_plane,
+        },
+        None => UavHazardTex::Raws {
+            primary: host.texture.as_raw() as usize,
+            plane: 0,
+            alias_primary,
+            alias_plane,
+        },
+    }
+}
+
 /// Lock-free lookup of a GPU-written target texture at `address` (`TARGETS_AT`)
 /// for placed SRV hazard tracking without touching `PLACED_TEXTURES`.
 #[cfg(windows)]
