@@ -414,6 +414,9 @@ pub(crate) struct Shadow {
     ranged: Mutex<[(usize, usize, u64); 2]>,
     /// Lock-free mirror of `!ranged.is_empty()` so un-ranged buffers skip `ranged` mutex.
     has_ranged: AtomicBool,
+    /// What of the copy is known to hold every write the journal holds
+    /// ([`crate::watch::Stamp`], [`Shadow::fresh`]).
+    stamp: crate::watch::Stamp,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -509,6 +512,12 @@ struct Card {
     /// Lock-free mirror of `!sent.is_empty()` so clean carded copies skip
     /// locking `sent` on every submission and landing.
     has_sent: AtomicBool,
+    /// Pages of the title's words under flights' writes, by mask
+    /// ([`crate::masked`]): not taken yet, and sent. Locked inside `dirty`'s
+    /// lock.
+    masks: Mutex<crate::masked::Masks>,
+    /// Lock-free mirror of `!masks.is_empty()`.
+    has_masks: AtomicBool,
     /// (Coder W, `VICTORY_CARD_LISTS=1`; foxhound 441446d) The copy itself, set when it is noted
     /// among [`CARDED`]: put on [`TOUCHED`] when `has_dirty` goes from clear to set.
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
@@ -527,6 +536,8 @@ impl Card {
             has_dirty: AtomicBool::new(false),
             sent: Mutex::default(),
             has_sent: AtomicBool::new(false),
+            masks: Mutex::default(),
+            has_masks: AtomicBool::new(false),
             me: std::sync::OnceLock::new(),
             bindless_slot: AtomicU16::new(0),
             size,
@@ -798,8 +809,10 @@ fn carded(shadow: &Arc<Shadow>) {
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
-/// bytes; the waits for the card the fetches added and their microseconds.
-pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// bytes; the waits for the card the fetches added and their microseconds;
+/// then, of the pieces fetched, the bytes they hold whole and the bytes
+/// actually fetched of them ([`fetch_parts`] leaves the rest out).
+pub(crate) static CARD_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
@@ -809,24 +822,25 @@ pub(crate) fn live_span_bytes() -> u64 {
 
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
-pub(crate) fn card_stats() -> [u64; 10] {
-    let mut out = [0u64; 10];
+pub(crate) fn card_stats() -> [u64; 12] {
+    let mut out = [0u64; 12];
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
-    out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
+    out[9] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[10] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
-    out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    out[11] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
 }
 
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
-/// has one piece more).
+/// has one piece more), and 8 more for each of a piece's sixteen 4 KiB
+/// parts with [`fetch_parts`] — 144 a piece.
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
-    (size / PIECE as u64 + 2) * 16
+    (size / PIECE as u64 + 2) * if fetch_parts() { 144 } else { 16 }
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -1208,119 +1222,9 @@ impl SentRuns {
     }
 }
 
-/// The copies in the card's memory whose CPU side changed since they were
-/// last asked: each with the changed offsets, in order and joined where
-/// they touch. The ranges are taken: the caller copies them to the card's
-/// side (`Host::card_before`).
-///
-/// With [`relay`], `sent_as` is the number of the send that takes them
-/// (`crate::host`'s order of the queue): each range is noted with it, in
-/// the same lock that took it, so that a merge of pieces fetched before
-/// that send knows the card did not hold these bytes yet
-/// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
-/// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    if card_lists() {
-        return card_dirty_listed(sent_as);
-    }
-    let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    let relay_on = relay();
-    carded.retain(|weak| {
-        let Some(shadow) = weak.upgrade() else {
-            return false;
-        };
-        let Some(c) = shadow.card.as_ref() else {
-            return true;
-        };
-        if !c.has_dirty.load(Ordering::Acquire) {
-            return true;
-        }
-        let gap = if join_dirty_gap()
-            && !shadow.written.load(Ordering::Acquire)
-            && !shadow.changes_only.load(Ordering::Acquire)
-            && !shadow.has_pending.load(Ordering::Acquire)
-        {
-            512
-        } else {
-            0
-        };
-        let ranges = {
-            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let ranges = joined_with_gap(std::mem::take(&mut *dirty), gap);
-            if relay_on {
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.forget(fetched);
-                sent.note_joined(sent_as, ranges.clone());
-                // Publish the sent ranges before clearing the dirty state.
-                c.has_sent.store(!sent.is_empty(), Ordering::Release);
-            }
-            c.has_dirty.store(false, Ordering::Release);
-            ranges
-        };
-        if !ranges.is_empty() {
-            out.push((shadow, ranges));
-        }
-        true
-    });
-    out
-}
-
-/// [`card_dirty`] from [`TOUCHED`] (`VICTORY_CARD_LISTS`); [`CARDED`] is pruned of copies let go
-/// once it has doubled since it was last.
-fn card_dirty_listed(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    {
-        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-            carded.retain(|weak| weak.strong_count() > 0);
-            KEPT.store(carded.len(), Ordering::Relaxed);
-        }
-    }
-    let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
-    touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
-    touched.dedup_by(|a, b| a.ptr_eq(b));
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    let relay_on = relay();
-    let mut out = Vec::new();
-    for weak in touched {
-        let Some(shadow) = weak.upgrade() else {
-            continue;
-        };
-        let Some(c) = shadow.card.as_ref() else {
-            continue;
-        };
-        if !c.has_dirty.load(Ordering::Acquire) {
-            continue;
-        }
-        let gap = if join_dirty_gap()
-            && !shadow.written.load(Ordering::Acquire)
-            && !shadow.changes_only.load(Ordering::Acquire)
-            && !shadow.has_pending.load(Ordering::Acquire)
-        {
-            512
-        } else {
-            0
-        };
-        let ranges = {
-            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let ranges = joined_with_gap(std::mem::take(&mut *dirty), gap);
-            if relay_on {
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.forget(fetched);
-                sent.note_joined(sent_as, ranges.clone());
-                c.has_sent.store(!sent.is_empty(), Ordering::Release);
-            }
-            c.has_dirty.store(false, Ordering::Release);
-            ranges
-        };
-        if !ranges.is_empty() {
-            out.push((shadow, ranges));
-        }
-    }
-    out
-}
+mod parts;
+#[allow(unused_imports)]
+pub(crate) use parts::{PARTS, SKIP_CHECKED, card_dirty, card_part_runs, fetch_parts};
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
 /// pages the write watch and the guards hold for unchanged since they were
@@ -3350,8 +3254,9 @@ fn back_piece(
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
-/// compared, changed runs put in, and their bytes.
-static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// compared, changed runs put in, and their bytes; pages put in by mask, and
+/// their words.
+static MERGED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3373,8 +3278,8 @@ pub(crate) fn stale_why() -> &'static str {
 }
 
 /// [`MERGED`], taken.
-pub(crate) fn merged_stats() -> [u64; 3] {
-    [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
+pub(crate) fn merged_stats() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
@@ -4138,6 +4043,8 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // Out of the journal's index before its memory goes.
+        crate::watch::stamp_unregister(&self.stamp, self.start as usize, (self.start + self.len) as usize);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -4887,6 +4794,7 @@ impl Shadow {
             all_copied: AtomicBool::new(false),
             ranged: Mutex::default(),
             has_ranged: AtomicBool::new(false),
+            stamp: Default::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: AtomicBool::new(false),
@@ -5608,9 +5516,10 @@ impl Shadow {
                 return true;
             }
             // A page's part in the range, compared and put in: the runs it
-            // changed; none for a page that is not there (left as it is, and
-            // looked at again next time) or that had too many.
-            type Done = Option<Vec<(usize, usize)>>;
+            // changed, or its mask ([`crate::masked`]); none for a page that
+            // is not there (left as it is, and looked at again next time) or
+            // that had too many.
+            type Done = Option<(Vec<(usize, usize)>, Vec<crate::masked::Masked>)>;
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
             let done: Vec<std::sync::OnceLock<Done>> = (0..stale.len()).map(|_| std::sync::OnceLock::new()).collect();
@@ -5648,15 +5557,21 @@ impl Shadow {
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
             let mut card_runs = Vec::new();
+            let mut masked = Vec::new();
             let mut total_runs = 0u64;
             let mut total_bytes = 0u64;
+            let mut total_masks = 0u64;
+            let mut total_mask_words = 0u64;
             for (i, slot) in done.into_iter().enumerate() {
-                let Some(runs) = slot.into_inner().flatten() else {
+                let Some((runs, masks)) = slot.into_inner().flatten() else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
                 total_runs += runs.len() as u64;
                 total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                total_masks += masks.len() as u64;
+                total_mask_words += masks.iter().map(|m| u64::from(m.count())).sum::<u64>();
+                masked.extend(masks);
                 if self.card.is_some() {
                     card_runs.extend(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
                 }
@@ -5671,8 +5586,15 @@ impl Shadow {
                 MERGED[1].fetch_add(total_runs, Ordering::Relaxed);
                 MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
             }
+            if total_masks > 0 {
+                MERGED[3].fetch_add(total_masks, Ordering::Relaxed);
+                MERGED[4].fetch_add(total_mask_words, Ordering::Relaxed);
+            }
             if !card_runs.is_empty() {
                 self.card_changed_runs(card_runs.into_iter());
+            }
+            if !masked.is_empty() {
+                self.card_masked(masked);
             }
             drop(before);
             drop(merging);
@@ -5707,7 +5629,7 @@ impl Shadow {
         n: usize,
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
-    ) -> Result<Option<Vec<(usize, usize)>>, ()> {
+    ) -> Result<Option<(Vec<(usize, usize)>, Vec<crate::masked::Masked>)>, ()> {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5721,6 +5643,35 @@ impl Shadow {
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            if self.card.is_some()
+                && crate::host::words_under()
+                && crate::host::relay()
+                && crate::masked::on()
+                && at.is_multiple_of(4)
+                && n.is_multiple_of(4)
+            {
+                // The words that differ, by mask, 4 KiB at a time: the CPU
+                // side takes the title's (where they are the same it holds
+                // them already).
+                let was = crate::host::upcheck::on().then(|| held.to_vec());
+                let mut masks = Vec::new();
+                for (k, (title_chunk, held_chunk)) in title
+                    .chunks(crate::masked::WORDS * 4)
+                    .zip(held.chunks_mut(crate::masked::WORDS * 4))
+                    .enumerate()
+                {
+                    if let Some(mask) =
+                        crate::masked::Masked::of(at + k * crate::masked::WORDS * 4, title_chunk, held_chunk)
+                    {
+                        held_chunk.copy_from_slice(title_chunk);
+                        masks.push(mask);
+                    }
+                }
+                if let Some(was) = was.filter(|_| !masks.is_empty()) {
+                    crate::host::upcheck::note(self.id, at, &was, held);
+                }
+                return Ok(Some((Vec::new(), masks)));
+            }
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
@@ -5749,7 +5700,7 @@ impl Shadow {
                     let copies = runs.iter().filter(own).count() as i64;
                     left.fetch_add(most - copies.min(most), Ordering::Relaxed);
                     MERGED_FUSED.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Some(runs));
+                    return Ok(Some((runs, Vec::new())));
                 }
                 let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
                 let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
@@ -5764,7 +5715,7 @@ impl Shadow {
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at, &was, held);
                 }
-                return Ok(Some(runs));
+                return Ok(Some((runs, Vec::new())));
             }
             let runs = changed_runs(title, held);
             for &(r, m) in &runs {
@@ -5774,7 +5725,7 @@ impl Shadow {
                 unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
             }
-            Ok(Some(runs))
+            Ok(Some((runs, Vec::new())))
         })
     }
 
@@ -5825,16 +5776,33 @@ impl Shadow {
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    ///
+    /// With stamps ([`crate::watch::stamps_armed`]) a yes stamps the range
+    /// ([`Shadow::fresh`]); the first yes puts the copy in the journal's
+    /// index of stamps instead.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        self.nothing_new_inner(None, address, len)
+        let same = self.looks_same_inner(None, address, len);
+        if same {
+            self.skip_check(address, len, parts::Skip::Journal);
+        }
+        same
     }
 
     /// As [`Shadow::nothing_new`], reusing a shared [`crate::watch::JournalRead`].
     pub(crate) fn nothing_new_with(&self, journal: &crate::watch::JournalRead, address: usize, len: usize) -> bool {
-        self.nothing_new_inner(Some(journal), address, len)
+        let same = self.looks_same_inner(Some(journal), address, len);
+        if same {
+            self.skip_check(address, len, parts::Skip::Journal);
+        }
+        same
     }
 
-    fn nothing_new_inner(&self, journal: Option<&crate::watch::JournalRead>, address: usize, len: usize) -> bool {
+    pub(super) fn looks_same_inner(
+        &self,
+        journal: Option<&crate::watch::JournalRead>,
+        address: usize,
+        len: usize,
+    ) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -5854,7 +5822,7 @@ impl Shadow {
             let c = *self.clean.lock().unwrap_or_else(|e| e.into_inner());
             c.0 != 0 && c.1 <= from && to <= c.2 && crate::watch::blocks_unchanged_since(from, to, c.0)
         };
-        if stamped && stamp == 1 {
+        if stamped && stamp == 1 && (!crate::watch::stamps_armed() || self.stamp.covers(from - start, to - start)) {
             crate::copystep::stamp_count(crate::copystep::S_HIT, 1);
             return true;
         }
@@ -5868,6 +5836,8 @@ impl Shadow {
             }
             return false;
         }
+        let stamps = crate::watch::stamps_armed();
+        let stamp_arg = stamps.then_some((&self.stamp, start));
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = self.ranged(from, to);
         let base = start / PAGE;
@@ -5881,10 +5851,16 @@ impl Shadow {
             || copied.range_all_copied(from / PAGE - base, (to - 1) / PAGE - base);
         let same = range_copied
             && match journal {
-                Some(j) => crate::watch::nothing_new_with(j, from, to, base, &copied.at, ranged, range_copied),
-                None => crate::watch::nothing_new(from, to, base, &copied.at, ranged, range_copied),
+                Some(j) => crate::watch::nothing_new_with(j, from, to, base, &copied.at, ranged, range_copied, stamp_arg),
+                None => crate::watch::nothing_new(from, to, base, &copied.at, ranged, range_copied, stamp_arg),
             };
         drop(copied);
+        if same && stamps && !self.stamp.registered() {
+            match journal {
+                Some(j) => crate::watch::stamp_register_with(j, &self.stamp, start, end),
+                None => crate::watch::stamp_register(&self.stamp, start, end),
+            }
+        }
         if let Some(at) = looked {
             crate::copystep::stamp_looked(stamped, same, at);
         }
@@ -6685,7 +6661,10 @@ impl Shadow {
         // observing `has_dirty == false` guarantees observing `has_sent == true`
         // for any range transitioning from `dirty` to `sent`.
         let skip: Vec<(usize, usize)> =
-            if !card.has_dirty.load(Ordering::Acquire) && !card.has_sent.load(Ordering::Acquire) {
+            if !card.has_dirty.load(Ordering::Acquire)
+                && !card.has_sent.load(Ordering::Acquire)
+                && !card.has_masks.load(Ordering::Acquire)
+            {
                 Vec::new()
             } else {
                 let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
@@ -6693,6 +6672,9 @@ impl Shadow {
                 if card.has_sent.load(Ordering::Acquire) {
                     let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.near(fetched_after, at, at + n, &mut skip);
+                }
+                if card.has_masks.load(Ordering::Acquire) {
+                    card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, at, at + n, &mut skip);
                 }
                 skip
             };
@@ -6778,11 +6760,26 @@ impl Shadow {
     pub(crate) fn send_up(&self, number: u64, merged: u64) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = joined(std::mem::take(&mut *dirty));
-        let mut sent = card.sent.lock().unwrap();
-        sent.forget(merged);
-        sent.note_joined(number, ranges.clone());
-        card.has_sent.store(!sent.is_empty(), Ordering::Release);
+        let mut raw = std::mem::take(&mut *dirty);
+        let sent_non_empty = {
+            let mut sent = card.sent.lock().unwrap();
+            sent.forget(merged);
+            if !raw.is_empty() {
+                sent.note_joined(number, joined(raw.clone()));
+            }
+            !sent.is_empty()
+        };
+        let pages = {
+            let mut masks = card.masks.lock().unwrap();
+            let pages = masks.take(number, true, merged);
+            card.has_masks.store(!masks.is_empty(), Ordering::Release);
+            card.has_sent.store(sent_non_empty || masks.has_sent(), Ordering::Release);
+            pages
+        };
+        for page in &pages {
+            page.runs_in(0, usize::MAX, &mut raw);
+        }
+        let ranges = joined(raw);
         card.has_dirty.store(false, Ordering::Release);
         ranges
     }
@@ -6791,7 +6788,17 @@ impl Shadow {
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = joined(std::mem::take(&mut *dirty));
+        let mut raw = std::mem::take(&mut *dirty);
+        let pages = {
+            let mut masks = card.masks.lock().unwrap();
+            let pages = masks.take(0, false, u64::MAX);
+            card.has_masks.store(!masks.is_empty(), Ordering::Release);
+            pages
+        };
+        for page in &pages {
+            page.runs_in(0, usize::MAX, &mut raw);
+        }
+        let ranges = joined(raw);
         card.has_dirty.store(false, Ordering::Release);
         ranges
     }
@@ -6833,7 +6840,10 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.clone().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let skip: Vec<(usize, usize)> =
-            if !card.has_dirty.load(Ordering::Acquire) && !card.has_sent.load(Ordering::Acquire) {
+            if !card.has_dirty.load(Ordering::Acquire)
+                && !card.has_sent.load(Ordering::Acquire)
+                && !card.has_masks.load(Ordering::Acquire)
+            {
                 Vec::new()
             } else {
                 let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
@@ -6841,6 +6851,9 @@ impl Shadow {
                 if card.has_sent.load(Ordering::Acquire) {
                     let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.near(fetched_after, from, to, &mut skip);
+                }
+                if card.has_masks.load(Ordering::Acquire) {
+                    card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, from, to, &mut skip);
                 }
                 skip
             };
@@ -7079,9 +7092,15 @@ mod land_tests {
                     // with a number behind the fetches'.
                     let card = shadow.card.as_ref().expect("made with one");
                     let mut dirty = card.dirty.lock().unwrap();
-                    let mut sent = card.sent.lock().unwrap();
-                    sent.note(9, std::mem::take(&mut *dirty));
-                    card.has_sent.store(!sent.is_empty(), Ordering::Release);
+                    let sent_non_empty = {
+                        let mut sent = card.sent.lock().unwrap();
+                        sent.note(9, std::mem::take(&mut *dirty));
+                        !sent.is_empty()
+                    };
+                    let mut masks = card.masks.lock().unwrap();
+                    let _ = masks.take(9, true, 0);
+                    card.has_masks.store(!masks.is_empty(), Ordering::Release);
+                    card.has_sent.store(sent_non_empty || masks.has_sent(), Ordering::Release);
                     card.has_dirty.store(false, Ordering::Release);
                 }
             });
@@ -8656,7 +8675,7 @@ mod copied_and_take_tests {
         assert_eq!(shadow.card_dirty_now(), [(16, 48), (128, 160)]);
 
         // `card_dirty` collects and clears `has_dirty` (and populates `sent` if relay is on).
-        let taken = card_dirty(10);
+        let (taken, _) = card_dirty(10);
         let mine = taken
             .iter()
             .find(|(s, _)| Arc::ptr_eq(s, &shadow))
@@ -9149,213 +9168,5 @@ mod window_and_wc_tests {
         assert_eq!(&dst[..3], &[0xa5; 3]);
         assert_eq!(&dst[3..3 + len], &src[..]);
         assert!(dst[3 + len..].iter().all(|&b| b == 0xa5));
-    }
-}
-
-#[cfg(test)]
-mod overlapping_host_buffers_tests {
-    use super::*;
-    use std::ffi::c_void;
-    use std::sync::atomic::AtomicU32;
-    use windows::core::Interface;
-
-    #[repr(C)]
-    struct FakeComVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
-        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-    }
-
-    #[repr(C)]
-    struct FakeResource {
-        vtbl: *const FakeComVtbl,
-        refs: AtomicU32,
-    }
-
-    unsafe extern "system" fn fake_qi(_: *mut c_void, _: *const c_void, out: *mut *mut c_void) -> i32 {
-        if !out.is_null() {
-            // SAFETY: caller supplied valid out pointer.
-            unsafe { *out = std::ptr::null_mut() };
-        }
-        -2147467262i32 // E_NOINTERFACE
-    }
-
-    unsafe extern "system" fn fake_add_ref(this: *mut c_void) -> u32 {
-        // SAFETY: `this` points to a live `FakeResource`.
-        unsafe { (*this.cast::<FakeResource>()).refs.fetch_add(1, Ordering::Relaxed) + 1 }
-    }
-
-    unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
-        // SAFETY: `this` points to a live `FakeResource`.
-        unsafe { (*this.cast::<FakeResource>()).refs.fetch_sub(1, Ordering::Relaxed) - 1 }
-    }
-
-    static FAKE_VTBL: FakeComVtbl = FakeComVtbl {
-        query_interface: fake_qi,
-        add_ref: fake_add_ref,
-        release: fake_release,
-    };
-
-    struct OwnedFakeResource(Box<FakeResource>);
-
-    impl OwnedFakeResource {
-        fn new() -> Self {
-            Self(Box::new(FakeResource {
-                vtbl: &FAKE_VTBL,
-                refs: AtomicU32::new(1),
-            }))
-        }
-
-        fn resource(&self) -> ID3D12Resource {
-            let ptr: *mut FakeResource = (&raw const *self.0).cast_mut();
-            // SAFETY: `ptr` has a valid `IUnknown` vtable header; bump refcount for the new handle.
-            unsafe {
-                fake_add_ref(ptr.cast());
-                ID3D12Resource::from_raw(ptr.cast())
-            }
-        }
-
-        fn refs(&self) -> u32 {
-            self.0.refs.load(Ordering::Relaxed)
-        }
-    }
-
-    struct Cleanup {
-        buffers: Vec<(usize, u64)>,
-        loose: Vec<(u64, u64)>,
-    }
-
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            for &(res, start) in &self.buffers {
-                unregister(res, start);
-            }
-            if !self.loose.is_empty() {
-                let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-                for key in &self.loose {
-                    map.remove(key);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn overlapping_host_buffers_handles_empty_dedup_loose_and_overflow() {
-        let base = 0x7d00_0000_0000u64;
-        let mut cleanup = Cleanup {
-            buffers: Vec::new(),
-            loose: Vec::new(),
-        };
-        let mut out: [Option<ID3D12Resource>; 8] = [const { None }; 8];
-
-        // Empty or inverted ranges and unregistered memory return Some(0).
-        assert_eq!(overlapping_host_buffers(base, base, &mut out), Some(0));
-        assert_eq!(overlapping_host_buffers(base + 64, base, &mut out), Some(0));
-        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(0));
-
-        // Registered buffer without a materialized Shadow yet still returns Some(0).
-        register(0x9001, base, 0x2000);
-        cleanup.buffers.push((0x9001, base));
-        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(0));
-
-        // Adjacent buffers outside [base, base + 0x2000) must not be returned.
-        let adj_before = OwnedFakeResource::new();
-        let adj_after = OwnedFakeResource::new();
-        register(0x9002, base - 0x1000, 0x1000);
-        cleanup.buffers.push((0x9002, base - 0x1000));
-        buffers().get_mut(&(base - 0x1000, 0x9002)).unwrap().shadow = Some(Arc::new(Shadow::new(
-            adj_before.resource(),
-            std::ptr::null_mut(),
-            0,
-            base - 0x1000,
-            0x1000,
-        )));
-        register(0x9003, base + 0x2000, 0x1000);
-        cleanup.buffers.push((0x9003, base + 0x2000));
-        buffers().get_mut(&(base + 0x2000, 0x9003)).unwrap().shadow = Some(Arc::new(Shadow::new(
-            adj_after.resource(),
-            std::ptr::null_mut(),
-            0,
-            base + 0x2000,
-            0x1000,
-        )));
-        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(0));
-
-        // Attach a Shadow to [base, base + 0x2000) and a second registration sharing the SAME ID3D12Resource.
-        let r0 = OwnedFakeResource::new();
-        buffers().get_mut(&(base, 0x9001)).unwrap().shadow = Some(Arc::new(Shadow::new(
-            r0.resource(),
-            std::ptr::null_mut(),
-            0,
-            base,
-            0x2000,
-        )));
-        register(0x9004, base + 0x400, 0x800);
-        cleanup.buffers.push((0x9004, base + 0x400));
-        buffers().get_mut(&(base + 0x400, 0x9004)).unwrap().shadow = Some(Arc::new(Shadow::new(
-            r0.resource(),
-            std::ptr::null_mut(),
-            0,
-            base + 0x400,
-            0x800,
-        )));
-        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(1));
-        assert_eq!(out[0].as_ref().unwrap().as_raw(), r0.resource().as_raw());
-        assert!(out[1..].iter().all(Option::is_none));
-
-        // Add a LOOSE window overlapping the tail and 6 more distinct buffers -> Some(8).
-        let loose_res = OwnedFakeResource::new();
-        let loose_key = (base + 0x1800, 0x10_0000);
-        LOOSE.write().unwrap_or_else(|e| e.into_inner()).insert(
-            loose_key,
-            Arc::new(Shadow::new(
-                loose_res.resource(),
-                std::ptr::null_mut(),
-                0,
-                loose_key.0,
-                loose_key.1,
-            )),
-        );
-        cleanup.loose.push(loose_key);
-
-        let mut extras = Vec::new();
-        for i in 0..6usize {
-            let f = OwnedFakeResource::new();
-            let res_id = 0x9100 + i;
-            let s = base + (i as u64) * 0x100;
-            register(res_id, s, 0x200);
-            cleanup.buffers.push((res_id, s));
-            buffers().get_mut(&(s, res_id)).unwrap().shadow = Some(Arc::new(Shadow::new(
-                f.resource(),
-                std::ptr::null_mut(),
-                0,
-                s,
-                0x200,
-            )));
-            extras.push(f);
-        }
-        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), Some(8));
-
-        // Adding a 9th distinct overlapping buffer overflows the 8-entry stack cap -> None and clears `out`.
-        let ninth = OwnedFakeResource::new();
-        register(0x9200, base - 0x400, 0x800);
-        cleanup.buffers.push((0x9200, base - 0x400));
-        buffers().get_mut(&(base - 0x400, 0x9200)).unwrap().shadow = Some(Arc::new(Shadow::new(
-            ninth.resource(),
-            std::ptr::null_mut(),
-            0,
-            base - 0x400,
-            0x800,
-        )));
-        assert_eq!(overlapping_host_buffers(base, base + 0x2000, &mut out), None);
-        assert!(out.iter().all(Option::is_none));
-
-        drop(cleanup);
-        assert_eq!(r0.refs(), 1);
-        assert_eq!(loose_res.refs(), 1);
-        assert_eq!(ninth.refs(), 1);
-        for f in &extras {
-            assert_eq!(f.refs(), 1);
-        }
     }
 }

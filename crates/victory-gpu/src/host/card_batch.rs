@@ -75,10 +75,18 @@ pub(crate) struct SlotBind {
 /// Multi-buffer batched piece-table variant of [`super::CARD_COMPARE`]: one
 /// dispatch processes an arbitrary list of `(packed_job, out_at_bytes)` entries
 /// across up to 8 `(now, hashes)` buffer pairs (`t0..t7`, `u0..u7`), with `jobs`
-/// at `t8` and `differs` at `u8`. Produces bit-identical hashes and `differs`
-/// dwords to [`super::CARD_COMPARE`].
+/// at `t8`, `differs` at `u8`, and (under `#if FINE`, `VICTORY_FETCH_PARTS`,
+/// provenance: `Corgansm/victory-corgi` `99fab93e2`, Biskwit, GPL-3.0-or-later)
+/// 4 KiB per-part bitmasks `marks` at `u9`. Produces bit-identical hashes,
+/// `differs`, and `marks` dwords to [`super::CARD_COMPARE`].
 pub(crate) const CARD_COMPARE_BATCH: &str = r#"
+#if FINE
+#define RS "RootConstants(num32BitConstants=17, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7), UAV(u8), UAV(u9)"
+#define STRIDE 144u
+#else
 #define RS "RootConstants(num32BitConstants=17, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7), UAV(u8)"
+#define STRIDE 16u
+#endif
 cbuffer Batch : register(b0) {
     uint4 meta0;   // (skew0, size0, skew1, size1)
     uint4 meta1;   // (skew2, size2, skew3, size3)
@@ -104,7 +112,34 @@ RWByteAddressBuffer hashes5 : register(u5);
 RWByteAddressBuffer hashes6 : register(u6);
 RWByteAddressBuffer hashes7 : register(u7);
 RWByteAddressBuffer differs : register(u8);
+#if FINE
+RWByteAddressBuffer marks : register(u9);
+#endif
 groupshared uint4 parts[64];
+#if FINE
+groupshared uint2 fines[16 * 64];
+groupshared uint found;
+#endif
+static const uint4 SEED = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+
+uint4 mix4(uint4 h, uint4 v) {
+    uint4 x = (h ^ v) * MUL;
+    return x.yzwx ^ (x >> 15);
+}
+
+#if FINE
+uint2 mix2(uint2 h, uint4 v) {
+    uint a = v.x ^ (v.y * 0x9E3779B1u) ^ (v.z * 0x85EBCA77u) ^ (v.w * 0xC2B2AE3Du);
+    uint b = v.w ^ (v.z * 0x27D4EB2Fu) ^ (v.y * 0x165667B1u) ^ (v.x * 0x1B873593u);
+    uint2 x = (h ^ uint2(a, b)) * uint2(0x01000193u, 0x9E3779B1u);
+    return uint2(x.y ^ (x.x >> 15), x.x ^ (x.y >> 13));
+}
+uint2 join2(uint2 h, uint2 v) {
+    uint2 x = (h ^ v) * uint2(0x01000193u, 0x9E3779B1u);
+    return uint2(x.y ^ (x.x >> 15), x.x ^ (x.y >> 13));
+}
+#endif
 
 uint2 slot_meta(uint s) {
     [branch] switch (s) {
@@ -145,39 +180,109 @@ void store_hash(uint s, uint off, uint4 val) {
     }
 }
 
+#if FINE
+uint2 load_hash2(uint s, uint off) {
+    [branch] switch (s) {
+        case 0u: return hashes0.Load2(off);
+        case 1u: return hashes1.Load2(off);
+        case 2u: return hashes2.Load2(off);
+        case 3u: return hashes3.Load2(off);
+        case 4u: return hashes4.Load2(off);
+        case 5u: return hashes5.Load2(off);
+        case 6u: return hashes6.Load2(off);
+        default: return hashes7.Load2(off);
+    }
+}
+
+void store_hash2(uint s, uint off, uint2 val) {
+    [branch] switch (s) {
+        case 0u: hashes0.Store2(off, val); break;
+        case 1u: hashes1.Store2(off, val); break;
+        case 2u: hashes2.Store2(off, val); break;
+        case 3u: hashes3.Store2(off, val); break;
+        case 4u: hashes4.Store2(off, val); break;
+        case 5u: hashes5.Store2(off, val); break;
+        case 6u: hashes6.Store2(off, val); break;
+        default: hashes7.Store2(off, val); break;
+    }
+}
+
 #define HASH_NOW(BUF) \
     [loop] \
-    for (; at + 7168u < hi; at += 8192u) { \
-        uint4 v0 = BUF.Load4(at + 0u); \
-        uint4 v1 = BUF.Load4(at + 1024u); \
-        uint4 v2 = BUF.Load4(at + 2048u); \
-        uint4 v3 = BUF.Load4(at + 3072u); \
-        uint4 v4 = BUF.Load4(at + 4096u); \
-        uint4 v5 = BUF.Load4(at + 5120u); \
-        uint4 v6 = BUF.Load4(at + 6144u); \
-        uint4 v7 = BUF.Load4(at + 7168u); \
-        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
-        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
-        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
-        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
-        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
-        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
-        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
-        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
-    } \
-    [loop] \
-    for (; at < hi; at += 1024u) { \
-        h = (h ^ BUF.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); \
-        h = h.yzwx ^ (h >> 15); \
+    for (uint s = 0u; s < 16u; s += 2u) { \
+        uint base = lo + s * 4096u + thread * 16u; \
+        uint2 a = uint2(0x9E3779B9u, 0x85EBCA6Bu) + thread; \
+        uint2 b = a; \
+        if (base + 7168u < hi) { \
+            uint4 v0 = BUF.Load4(base + 0u); \
+            uint4 v1 = BUF.Load4(base + 1024u); \
+            uint4 v2 = BUF.Load4(base + 2048u); \
+            uint4 v3 = BUF.Load4(base + 3072u); \
+            uint4 v4 = BUF.Load4(base + 4096u); \
+            uint4 v5 = BUF.Load4(base + 5120u); \
+            uint4 v6 = BUF.Load4(base + 6144u); \
+            uint4 v7 = BUF.Load4(base + 7168u); \
+            h = mix4(h, v0); \
+            h = mix4(h, v1); \
+            h = mix4(h, v2); \
+            h = mix4(h, v3); \
+            h = mix4(h, v4); \
+            h = mix4(h, v5); \
+            h = mix4(h, v6); \
+            h = mix4(h, v7); \
+            a = mix2(a, v0); \
+            a = mix2(a, v1); \
+            a = mix2(a, v2); \
+            a = mix2(a, v3); \
+            b = mix2(b, v4); \
+            b = mix2(b, v5); \
+            b = mix2(b, v6); \
+            b = mix2(b, v7); \
+        } else { \
+            [loop] \
+            for (uint i = 0u; i < 8u; ++i) { \
+                uint one = base + i * 1024u; \
+                if (one >= hi) break; \
+                uint4 v = BUF.Load4(one); \
+                h = mix4(h, v); \
+                if (i < 4u) a = mix2(a, v); else b = mix2(b, v); \
+            } \
+        } \
+        fines[s * 64u + thread] = a; \
+        fines[(s + 1u) * 64u + thread] = b; \
     }
+#else
+#define HASH_NOW(BUF) \
+    [loop] \
+    for (uint s = 0u; s < 16u; s += 2u) { \
+        uint base = lo + s * 4096u + thread * 16u; \
+        if (base + 7168u < hi) { \
+            uint4 v0 = BUF.Load4(base + 0u); \
+            uint4 v1 = BUF.Load4(base + 1024u); \
+            uint4 v2 = BUF.Load4(base + 2048u); \
+            uint4 v3 = BUF.Load4(base + 3072u); \
+            uint4 v4 = BUF.Load4(base + 4096u); \
+            uint4 v5 = BUF.Load4(base + 5120u); \
+            uint4 v6 = BUF.Load4(base + 6144u); \
+            uint4 v7 = BUF.Load4(base + 7168u); \
+            h = mix4(h, v0); \
+            h = mix4(h, v1); \
+            h = mix4(h, v2); \
+            h = mix4(h, v3); \
+            h = mix4(h, v4); \
+            h = mix4(h, v5); \
+            h = mix4(h, v6); \
+            h = mix4(h, v7); \
+        } else { \
+            [loop] \
+            for (uint i = 0u; i < 8u; ++i) { \
+                uint one = base + i * 1024u; \
+                if (one >= hi) break; \
+                h = mix4(h, BUF.Load4(one)); \
+            } \
+        } \
+    }
+#endif
 
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -195,8 +300,12 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
-    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
-    uint at = lo + thread * 16u;
+    uint kept = piece * STRIDE;
+#if FINE
+    if (thread == 0u) found = 0u;
+    GroupMemoryBarrierWithGroupSync();
+#endif
+    uint4 h = SEED + thread;
     [branch] switch (slot) {
         case 0u: { HASH_NOW(now0) break; }
         case 1u: { HASH_NOW(now1) break; }
@@ -209,23 +318,40 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+#if FINE
+    if (thread < 16u) {
+        uint2 f = fines[thread * 64u];
+        [loop]
+        for (uint t = 1u; t < 64u; ++t) f = join2(f, fines[thread * 64u + t]);
+        uint where = kept + 16u + thread * 8u;
+        if (compare != 0u) {
+            uint2 was = load_hash2(slot, where);
+            if (f.x != was.x || f.y != was.y) InterlockedOr(found, 1u << thread);
+            if (compare == 2u) store_hash2(slot, where, f);
+        } else {
+            store_hash2(slot, where, f);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     [unroll]
     for (uint s = 32u; s > 0u; s >>= 1u) {
         if (thread < s) {
-            uint4 x = (parts[thread] ^ parts[thread + s]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-            parts[thread] = x.yzwx ^ (x >> 15);
+            parts[thread] = mix4(parts[thread], parts[thread + s]);
         }
         GroupMemoryBarrierWithGroupSync();
     }
     if (thread != 0u) return;
     h = parts[0];
-    uint hash_off = piece * 16u;
     if (compare != 0u) {
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at, (folded << 1u) | (any(h != load_hash(slot, hash_off)) ? 1u : 0u));
-        if (compare == 2u) store_hash(slot, hash_off, h);
+        differs.Store(out_at, (folded << 1u) | (any(h != load_hash(slot, kept)) ? 1u : 0u));
+#if FINE
+        marks.Store(out_at, found);
+#endif
+        if (compare == 2u) store_hash(slot, kept, h);
     } else {
-        store_hash(slot, hash_off, h);
+        store_hash(slot, kept, h);
     }
 }
 "#;
@@ -234,9 +360,16 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 /// collapses all carded buffer rehash or compare pieces in a submission into a
 /// single dispatch across up to 8,191 `(bufs[slot], hashes[slot])` pairs.
 /// Each 64-thread group processes one piece with uniform `slot`, producing
-/// bit-identical hashes and `differs` outputs to [`CARD_COMPARE_BATCH`].
+/// bit-identical hashes, `differs`, and (under `#if FINE`) `marks` outputs to
+/// [`CARD_COMPARE_BATCH`].
 pub(crate) const CARD_COMPARE_BINDLESS: &str = r#"
+#if FINE
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0, space=2, flags=DATA_VOLATILE), UAV(u0, space=2, flags=DATA_VOLATILE), UAV(u1, space=2, flags=DATA_VOLATILE), DescriptorTable(SRV(t0, space=0, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), DescriptorTable(UAV(u0, space=1, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))"
+#define STRIDE 144u
+#else
 #define RS "RootConstants(num32BitConstants=1, b0), SRV(t0, space=2, flags=DATA_VOLATILE), UAV(u0, space=2, flags=DATA_VOLATILE), DescriptorTable(SRV(t0, space=0, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), DescriptorTable(UAV(u0, space=1, numDescriptors=unbounded, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))"
+#define STRIDE 16u
+#endif
 cbuffer Batch : register(b0) {
     uint job_base; // 16-byte-aligned byte offset of first uint4 job in `jobs`
 };
@@ -244,7 +377,34 @@ ByteAddressBuffer bufs[] : register(t0, space0);
 RWByteAddressBuffer hashes[] : register(u0, space1);
 ByteAddressBuffer jobs : register(t0, space2);
 RWByteAddressBuffer differs : register(u0, space2);
+#if FINE
+RWByteAddressBuffer marks : register(u1, space2);
+#endif
 groupshared uint4 parts[64];
+#if FINE
+groupshared uint2 fines[16 * 64];
+groupshared uint found;
+#endif
+static const uint4 SEED = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+
+uint4 mix4(uint4 h, uint4 v) {
+    uint4 x = (h ^ v) * MUL;
+    return x.yzwx ^ (x >> 15);
+}
+
+#if FINE
+uint2 mix2(uint2 h, uint4 v) {
+    uint a = v.x ^ (v.y * 0x9E3779B1u) ^ (v.z * 0x85EBCA77u) ^ (v.w * 0xC2B2AE3Du);
+    uint b = v.w ^ (v.z * 0x27D4EB2Fu) ^ (v.y * 0x165667B1u) ^ (v.x * 0x1B873593u);
+    uint2 x = (h ^ uint2(a, b)) * uint2(0x01000193u, 0x9E3779B1u);
+    return uint2(x.y ^ (x.x >> 15), x.x ^ (x.y >> 13));
+}
+uint2 join2(uint2 h, uint2 v) {
+    uint2 x = (h ^ v) * uint2(0x01000193u, 0x9E3779B1u);
+    return uint2(x.y ^ (x.x >> 15), x.x ^ (x.y >> 13));
+}
+#endif
 
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -261,59 +421,99 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
-    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
-    uint at = lo + thread * 16u;
+    uint kept = piece * STRIDE;
+#if FINE
+    if (thread == 0u) found = 0u;
+    GroupMemoryBarrierWithGroupSync();
+#endif
+    uint4 h = SEED + thread;
     [loop]
-    for (; at + 7168u < hi; at += 8192u) {
-        uint4 v0 = bufs[slot].Load4(at + 0u);
-        uint4 v1 = bufs[slot].Load4(at + 1024u);
-        uint4 v2 = bufs[slot].Load4(at + 2048u);
-        uint4 v3 = bufs[slot].Load4(at + 3072u);
-        uint4 v4 = bufs[slot].Load4(at + 4096u);
-        uint4 v5 = bufs[slot].Load4(at + 5120u);
-        uint4 v6 = bufs[slot].Load4(at + 6144u);
-        uint4 v7 = bufs[slot].Load4(at + 7168u);
-        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
-    [loop]
-    for (; at < hi; at += 1024u) {
-        h = (h ^ bufs[slot].Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+    for (uint s = 0u; s < 16u; s += 2u) {
+        uint base = lo + s * 4096u + thread * 16u;
+#if FINE
+        uint2 a = uint2(0x9E3779B9u, 0x85EBCA6Bu) + thread;
+        uint2 b = a;
+#endif
+        if (base + 7168u < hi) {
+            uint4 v0 = bufs[slot].Load4(base + 0u);
+            uint4 v1 = bufs[slot].Load4(base + 1024u);
+            uint4 v2 = bufs[slot].Load4(base + 2048u);
+            uint4 v3 = bufs[slot].Load4(base + 3072u);
+            uint4 v4 = bufs[slot].Load4(base + 4096u);
+            uint4 v5 = bufs[slot].Load4(base + 5120u);
+            uint4 v6 = bufs[slot].Load4(base + 6144u);
+            uint4 v7 = bufs[slot].Load4(base + 7168u);
+            h = mix4(h, v0);
+            h = mix4(h, v1);
+            h = mix4(h, v2);
+            h = mix4(h, v3);
+            h = mix4(h, v4);
+            h = mix4(h, v5);
+            h = mix4(h, v6);
+            h = mix4(h, v7);
+#if FINE
+            a = mix2(a, v0);
+            a = mix2(a, v1);
+            a = mix2(a, v2);
+            a = mix2(a, v3);
+            b = mix2(b, v4);
+            b = mix2(b, v5);
+            b = mix2(b, v6);
+            b = mix2(b, v7);
+#endif
+        } else {
+            [loop]
+            for (uint i = 0u; i < 8u; ++i) {
+                uint one = base + i * 1024u;
+                if (one >= hi) break;
+                uint4 v = bufs[slot].Load4(one);
+                h = mix4(h, v);
+#if FINE
+                if (i < 4u) a = mix2(a, v); else b = mix2(b, v);
+#endif
+            }
+        }
+#if FINE
+        fines[s * 64u + thread] = a;
+        fines[(s + 1u) * 64u + thread] = b;
+#endif
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+#if FINE
+    if (thread < 16u) {
+        uint2 f = fines[thread * 64u];
+        [loop]
+        for (uint t = 1u; t < 64u; ++t) f = join2(f, fines[thread * 64u + t]);
+        uint where = kept + 16u + thread * 8u;
+        if (compare != 0u) {
+            uint2 was = hashes[slot].Load2(where);
+            if (f.x != was.x || f.y != was.y) InterlockedOr(found, 1u << thread);
+            if (compare == 2u) hashes[slot].Store2(where, f);
+        } else {
+            hashes[slot].Store2(where, f);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     [unroll]
     for (uint s = 32u; s > 0u; s >>= 1u) {
         if (thread < s) {
-            uint4 x = (parts[thread] ^ parts[thread + s]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-            parts[thread] = x.yzwx ^ (x >> 15);
+            parts[thread] = mix4(parts[thread], parts[thread + s]);
         }
         GroupMemoryBarrierWithGroupSync();
     }
     if (thread != 0u) return;
     h = parts[0];
-    uint hash_off = piece * 16u;
     if (compare != 0u) {
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at, (folded << 1u) | (any(h != hashes[slot].Load4(hash_off)) ? 1u : 0u));
-        if (compare == 2u) hashes[slot].Store4(hash_off, h);
+        differs.Store(out_at, (folded << 1u) | (any(h != hashes[slot].Load4(kept)) ? 1u : 0u));
+#if FINE
+        marks.Store(out_at, found);
+#endif
+        if (compare == 2u) hashes[slot].Store4(kept, h);
     } else {
-        hashes[slot].Store4(hash_off, h);
+        hashes[slot].Store4(kept, h);
     }
 }
 "#;
@@ -372,6 +572,7 @@ pub(crate) struct BindlessHeap {
     pub(crate) gpu_srv_base: D3D12_GPU_DESCRIPTOR_HANDLE,
     pub(crate) gpu_uav_base: D3D12_GPU_DESCRIPTOR_HANDLE,
     step: usize,
+    has_fine: bool,
     pub(crate) root: ID3D12RootSignature,
     pub(crate) pso: ID3D12PipelineState,
     slots: Mutex<SlotAllocator>,
@@ -383,16 +584,24 @@ unsafe impl Send for BindlessHeap {}
 // SAFETY: as above.
 unsafe impl Sync for BindlessHeap {}
 
-pub(crate) fn compile_bindless_blob() -> windows::core::Result<ID3DBlob> {
+pub(crate) fn compile_bindless_blob_with(fine: bool) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let mut errs: Option<ID3DBlob> = None;
-    // SAFETY: static shader text and C-string literals live for the call.
+    let fine_defs = [
+        windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO {
+            Name: windows::core::s!("FINE"),
+            Definition: windows::core::s!("1"),
+        },
+        windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO::default(),
+    ];
+    let defines = fine.then_some(fine_defs.as_ptr());
+    // SAFETY: static shader text, defines, and C-string literals live for the call.
     let res = unsafe {
         D3DCompile(
             CARD_COMPARE_BINDLESS.as_ptr().cast(),
             CARD_COMPARE_BINDLESS.len(),
             windows::core::s!("card compare bindless"),
-            None,
+            defines,
             None,
             windows::core::s!("main"),
             windows::core::s!("cs_5_1"),
@@ -420,9 +629,14 @@ pub(crate) fn compile_bindless_blob() -> windows::core::Result<ID3DBlob> {
     code.ok_or_else(windows::core::Error::empty)
 }
 
+pub(crate) fn compile_bindless_blob() -> windows::core::Result<ID3DBlob> {
+    compile_bindless_blob_with(crate::shadow::fetch_parts())
+}
+
 impl BindlessHeap {
     pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
-        let code = compile_bindless_blob()?;
+        let has_fine = crate::shadow::fetch_parts();
+        let code = compile_bindless_blob_with(has_fine)?;
         // SAFETY: creating a standalone shader-visible descriptor heap, root
         // signature, and PSO on `device` from the compiled `cs_5_1` blob.
         unsafe {
@@ -493,6 +707,7 @@ impl BindlessHeap {
                 gpu_srv_base,
                 gpu_uav_base,
                 step,
+                has_fine,
                 root,
                 pso,
                 slots: Mutex::new(SlotAllocator::new()),
@@ -553,13 +768,20 @@ impl BindlessHeap {
         self.slots.lock().unwrap_or_else(|e| e.into_inner()).free(slot);
     }
 
-    /// Binds this heap, root signature, PSO, `jobs` SRV, `differs` UAV, and
-    /// unbounded SRV/UAV descriptor tables on a standalone compute/direct list.
+    /// Binds this heap, root signature, PSO, `jobs` SRV, `differs` UAV,
+    /// optional `marks` UAV (`has_fine`), and unbounded SRV/UAV descriptor
+    /// tables on a standalone compute/direct list.
     ///
     /// # Safety
-    /// `list` must be open on `self.device` and not a title command list; `jobs_gpu`
-    /// and `differs_gpu` must be valid GPU virtual addresses of live buffers.
-    pub(crate) unsafe fn bind(&self, list: &ID3D12GraphicsCommandList, jobs_gpu: u64, differs_gpu: u64) {
+    /// `list` must be open on `self.device` and not a title command list; `jobs_gpu`,
+    /// `differs_gpu`, and `marks_gpu` must be valid GPU virtual addresses of live buffers.
+    pub(crate) unsafe fn bind(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        jobs_gpu: u64,
+        differs_gpu: u64,
+        marks_gpu: u64,
+    ) {
         // SAFETY: caller guarantees an open standalone command list and live buffers.
         unsafe {
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
@@ -567,8 +789,14 @@ impl BindlessHeap {
             list.SetPipelineState(&self.pso);
             list.SetComputeRootShaderResourceView(1, jobs_gpu);
             list.SetComputeRootUnorderedAccessView(2, differs_gpu);
-            list.SetComputeRootDescriptorTable(3, self.gpu_srv_base);
-            list.SetComputeRootDescriptorTable(4, self.gpu_uav_base);
+            if self.has_fine {
+                list.SetComputeRootUnorderedAccessView(3, marks_gpu);
+                list.SetComputeRootDescriptorTable(4, self.gpu_srv_base);
+                list.SetComputeRootDescriptorTable(5, self.gpu_uav_base);
+            } else {
+                list.SetComputeRootDescriptorTable(3, self.gpu_srv_base);
+                list.SetComputeRootDescriptorTable(4, self.gpu_uav_base);
+            }
         }
     }
 }
@@ -687,7 +915,7 @@ pub(crate) unsafe fn pass_bindless(list: &ID3D12GraphicsCommandList, first_byte:
     dispatches
 }
 
-/// Records all `CardHash` rehash dispatches for `dirty` onto standalone `work.sync` `list`.
+/// Records all `CardHash` rehash dispatches for `dirty` and `masked` onto standalone `work.sync` `list`.
 ///
 /// # Safety
 /// `list` is an open standalone direct list; all `dirty` resources and `work` buffers are live.
@@ -695,15 +923,18 @@ pub(super) unsafe fn record_rehash(
     list: &ID3D12GraphicsCommandList,
     work: &mut super::CardWork,
     dirty: &[(Arc<Shadow>, Vec<(usize, usize)>)],
+    masked: &[Vec<crate::masked::Masked>],
     whole: &[Arc<Shadow>],
     own_active: bool,
     sync_states: &mut Vec<(*mut std::ffi::c_void, ID3D12Resource, D3D12_RESOURCE_STATES)>,
 ) -> u32 {
     let mut hashed_passes = 0u32;
+    let fine = crate::shadow::fetch_parts();
     // SAFETY: live D3D12 resources on `work`.
-    let (differs_gpu, jobs_gpu) = unsafe {
+    let (differs_gpu, marks_gpu, jobs_gpu) = unsafe {
         (
             work.differs.0.GetGPUVirtualAddress(),
+            work.marks.0.GetGPUVirtualAddress(),
             work.jobs.0.GetGPUVirtualAddress(),
         )
     };
@@ -711,7 +942,7 @@ pub(super) unsafe fn record_rehash(
     let joins = super::rehash_runs() || own_active;
 
     let mut prepared: Vec<(&Arc<Shadow>, ID3D12Resource, u64, Vec<CardSpan>, u64)> = Vec::with_capacity(dirty.len());
-    for (shadow, ranges) in dirty {
+    for ((shadow, ranges), pages) in dirty.iter().zip(masked) {
         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
             continue;
         };
@@ -719,9 +950,17 @@ pub(super) unsafe fn record_rehash(
         let runs: Vec<CardSpan> = if is_whole {
             vec![shadow.card_run(0, usize::MAX)]
         } else if joins {
-            shadow.card_piece_runs(ranges)
+            if pages.is_empty() {
+                shadow.card_piece_runs(ranges)
+            } else {
+                let mut all: Vec<(usize, usize)> = Vec::with_capacity(ranges.len() + pages.len());
+                all.extend_from_slice(ranges);
+                all.extend(pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize)));
+                shadow.card_piece_runs(&all)
+            }
         } else {
-            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+            let page_iter = pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize));
+            ranges.iter().copied().chain(page_iter).map(|(a, b)| shadow.card_run(a, b)).collect()
         };
         let total_pieces_u64: u64 = runs.iter().map(|r| u64::from(r.pieces)).sum();
         if total_pieces_u64 == 0 {
@@ -774,9 +1013,9 @@ pub(super) unsafe fn record_rehash(
         }
         if bindless_jobs > 0 {
             work.jobs_taken = bindless_start + bindless_jobs * 2;
-            // SAFETY: standalone `work.sync` list with valid `jobs_gpu`, `differs_gpu`, and job entries.
+            // SAFETY: standalone `work.sync` list with valid `jobs_gpu`, `differs_gpu`, `marks_gpu`, and job entries.
             let dispatches = unsafe {
-                bindless.bind(list, jobs_gpu, differs_gpu);
+                bindless.bind(list, jobs_gpu, differs_gpu, marks_gpu);
                 pass_bindless(list, bindless_start * 8, bindless_jobs)
             };
             super::CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
@@ -814,6 +1053,9 @@ pub(super) unsafe fn record_rehash(
                 list.SetPipelineState(&work.batch_pso);
                 list.SetComputeRootShaderResourceView(9, jobs_gpu);
                 list.SetComputeRootUnorderedAccessView(18, differs_gpu);
+                if fine {
+                    list.SetComputeRootUnorderedAccessView(19, marks_gpu);
+                }
                 *bound_batch = Some(true);
                 *primed_slots = false;
             }
@@ -890,6 +1132,9 @@ pub(super) unsafe fn record_rehash(
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                    if fine {
+                        list.SetComputeRootUnorderedAccessView(4, marks_gpu);
+                    }
                     bound_batch = Some(false);
                 }
                 list.SetComputeRootShaderResourceView(1, buf_gpu);
@@ -962,10 +1207,12 @@ pub(super) unsafe fn record_compare(
     compare_runs: &[super::CardCompareRun],
     flown: bool,
 ) {
+    let fine = crate::shadow::fetch_parts();
     // SAFETY: live D3D12 resources on `work`.
-    let (differs_gpu, jobs_gpu) = unsafe {
+    let (differs_gpu, marks_gpu, jobs_gpu) = unsafe {
         (
             work.differs.0.GetGPUVirtualAddress(),
+            work.marks.0.GetGPUVirtualAddress(),
             work.jobs.0.GetGPUVirtualAddress(),
         )
     };
@@ -1020,9 +1267,9 @@ pub(super) unsafe fn record_compare(
         }
         if bindless_jobs > 0 {
             work.jobs_taken = bindless_start + bindless_jobs * 2;
-            // SAFETY: standalone `work.check` list with valid `jobs_gpu`, `differs_gpu`, and job entries.
+            // SAFETY: standalone `work.check` list with valid `jobs_gpu`, `differs_gpu`, `marks_gpu`, and job entries.
             let dispatches = unsafe {
-                bindless.bind(list, jobs_gpu, differs_gpu);
+                bindless.bind(list, jobs_gpu, differs_gpu, marks_gpu);
                 pass_bindless(list, bindless_start * 8, bindless_jobs)
             };
             super::CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
@@ -1094,6 +1341,9 @@ pub(super) unsafe fn record_compare(
                     list.SetPipelineState(&work.batch_pso);
                     list.SetComputeRootShaderResourceView(9, jobs_gpu);
                     list.SetComputeRootUnorderedAccessView(18, differs_gpu);
+                    if fine {
+                        list.SetComputeRootUnorderedAccessView(19, marks_gpu);
+                    }
                     *bound_batch = Some(true);
                     *primed_slots = false;
                     *last_bound = (0, 0);
@@ -1165,6 +1415,9 @@ pub(super) unsafe fn record_compare(
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                        if fine {
+                            list.SetComputeRootUnorderedAccessView(4, marks_gpu);
+                        }
                         bound_batch = Some(false);
                         last_bound = (0, 0);
                     }
@@ -1198,6 +1451,9 @@ pub(super) unsafe fn record_compare(
             list.SetComputeRootSignature(&work.root);
             list.SetPipelineState(&work.pso);
             list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+            if fine {
+                list.SetComputeRootUnorderedAccessView(4, marks_gpu);
+            }
             let mut last_bound = (0u64, 0u64);
             for &idx in &fallback_indices {
                 let r = &compare_runs[idx];
@@ -1266,10 +1522,16 @@ mod tests {
 
     #[test]
     fn bindless_sm51_shader_compiles_cleanly() {
-        let blob = compile_bindless_blob().expect("CARD_COMPARE_BINDLESS must compile cleanly with cs_5_1");
+        for fine in [false, true] {
+            let blob = compile_bindless_blob_with(fine)
+                .expect("CARD_COMPARE_BINDLESS must compile cleanly with cs_5_1");
+            // SAFETY: valid compiled D3DBlob.
+            let len = unsafe { blob.GetBufferSize() };
+            assert!(len > 64, "expected non-empty DXBC container (fine={fine}), got {len} bytes");
+        }
+        let blob = compile_bindless_blob().expect("default bindless blob must compile");
         // SAFETY: valid compiled D3DBlob.
-        let len = unsafe { blob.GetBufferSize() };
-        assert!(len > 64, "expected non-empty DXBC container, got {len} bytes");
+        assert!(unsafe { blob.GetBufferSize() } > 64);
     }
 
     #[test]
@@ -1359,6 +1621,8 @@ mod tests {
             slot: u16,
         }
 
+        let fine = crate::shadow::fetch_parts();
+        let stride = if fine { 144u64 } else { 16u64 };
         let mut cases = Vec::with_capacity(BUF_COUNT);
         for i in 0..BUF_COUNT {
             let skew = ((i * 512) % 8192) as u32;
@@ -1370,7 +1634,7 @@ mod tests {
                 (raw_bytes - skew as usize) as u32
             };
             let (now, now_ptr) = host.shared_buffer(raw_bytes as u64).unwrap();
-            let h_bytes = 16 * u64::from(PIECES_PER_BUF + 1);
+            let h_bytes = stride * u64::from(PIECES_PER_BUF + 1);
             let h_batch = host.uav_buffer(h_bytes.max(256)).unwrap();
             let h_bind = host.uav_buffer(h_bytes.max(256)).unwrap();
             // SAFETY: `now_ptr` maps `raw_bytes`, and live resources give GPU VAs.
@@ -1403,8 +1667,10 @@ mod tests {
         let differs_bytes = (u64::from(total_jobs) * 4).next_multiple_of(256);
         let (d_batch, d_batch_ptr) = host.shared_buffer(differs_bytes).unwrap();
         let (d_bind, d_bind_ptr) = host.shared_buffer(differs_bytes).unwrap();
+        let (m_batch, m_batch_ptr) = host.shared_buffer(differs_bytes).unwrap();
+        let (m_bind, m_bind_ptr) = host.shared_buffer(differs_bytes).unwrap();
         let (jobs_buf, jobs_ptr) = host.upload_buffer(16384).unwrap();
-        let rb_bytes = 16 * (PIECES_PER_BUF as u64 + 1);
+        let rb_bytes = stride * (PIECES_PER_BUF as u64 + 1);
         let rb_batch = host.read_back_buffer(rb_bytes.max(256)).unwrap();
         let rb_bind = host.read_back_buffer(rb_bytes.max(256)).unwrap();
 
@@ -1417,10 +1683,14 @@ mod tests {
             unsafe {
                 let d_batch_gpu = d_batch.GetGPUVirtualAddress();
                 let d_bind_gpu = d_bind.GetGPUVirtualAddress();
+                let m_batch_gpu = m_batch.GetGPUVirtualAddress();
+                let m_bind_gpu = m_bind.GetGPUVirtualAddress();
                 let jobs_gpu = jobs_buf.GetGPUVirtualAddress();
                 for k in 0..(total_jobs as usize) {
                     d_batch_ptr.cast::<u32>().add(k).write_volatile(0xDEAD_BEEF);
                     d_bind_ptr.cast::<u32>().add(k).write_volatile(0xDEAD_BEEF);
+                    m_batch_ptr.cast::<u32>().add(k).write_volatile(0xDEAD_BEEF);
+                    m_bind_ptr.cast::<u32>().add(k).write_volatile(0xDEAD_BEEF);
                 }
                 if !inited {
                     let mut init = Vec::with_capacity(BUF_COUNT * 2);
@@ -1455,6 +1725,9 @@ mod tests {
                 list.list.SetPipelineState(&work.batch_pso);
                 list.list.SetComputeRootShaderResourceView(9, jobs_gpu);
                 list.list.SetComputeRootUnorderedAccessView(18, d_batch_gpu);
+                if fine {
+                    list.list.SetComputeRootUnorderedAccessView(19, m_batch_gpu);
+                }
                 let mut primed = false;
                 let mut job_cursor = 0u32;
                 for chunk_base in (0..BUF_COUNT).step_by(SLOTS) {
@@ -1497,7 +1770,7 @@ mod tests {
                         bind_out = bind_out.add(1);
                     }
                 }
-                bindless.bind(&list.list, jobs_gpu, d_bind_gpu);
+                bindless.bind(&list.list, jobs_gpu, d_bind_gpu, m_bind_gpu);
                 bindless_dispatches = pass_bindless(&list.list, bind_byte_offset, total_jobs);
                 list.list.Close().unwrap();
             }
@@ -1505,12 +1778,15 @@ mod tests {
             assert_eq!(batch_dispatches, 2, "12 buffers must take 2 8-slot batch dispatches");
             assert_eq!(bindless_dispatches, 1, "12 buffers must collapse into 1 bindless dispatch");
 
-            // Compare `differs` bit-for-bit across all 12 * 3 pieces, including `(folded << 1) | flag`.
+            // Compare `differs` and `marks` bit-for-bit across all 12 * 3 pieces.
             // SAFETY: GPU work completed via `execute_sync_internal`.
             unsafe {
                 let s_batch = std::slice::from_raw_parts(d_batch_ptr.cast::<u32>().cast_const(), total_jobs as usize);
                 let s_bind = std::slice::from_raw_parts(d_bind_ptr.cast::<u32>().cast_const(), total_jobs as usize);
                 assert_eq!(s_bind, s_batch, "bindless differs dwords must match 8-slot batch bit-for-bit");
+                let ms_batch = std::slice::from_raw_parts(m_batch_ptr.cast::<u32>().cast_const(), total_jobs as usize);
+                let ms_bind = std::slice::from_raw_parts(m_bind_ptr.cast::<u32>().cast_const(), total_jobs as usize);
+                assert_eq!(ms_bind, ms_batch, "bindless marks dwords must match 8-slot batch bit-for-bit");
                 for &d in s_bind {
                     // Verify `torn` encoding `(differs >> 1)` + `(differs & 1)` is intact.
                     let _ = (super::super::torn::folded(d), super::super::torn::flagged(d));
@@ -1520,7 +1796,7 @@ mod tests {
             // Read back stored `before` hashes for every one of the 12 buffers and assert bit-identity.
             for (b_idx, c) in cases.iter().enumerate() {
                 let copy_list = host.new_list().unwrap();
-                let check_bytes = 16 * u64::from(PIECES_PER_BUF);
+                let check_bytes = stride * u64::from(PIECES_PER_BUF);
                 // SAFETY: open list and live hash/readback buffers.
                 unsafe {
                     copy_list.list.ResourceBarrier(&[

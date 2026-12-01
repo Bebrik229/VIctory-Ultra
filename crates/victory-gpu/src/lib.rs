@@ -65,6 +65,8 @@ mod port_journal;
 mod port_rt;
 mod land;
 pub mod list;
+#[cfg(windows)]
+mod masked;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -97,6 +99,8 @@ mod memory;
 mod gpu_ro;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+mod stamp;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

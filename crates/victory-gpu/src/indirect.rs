@@ -1370,6 +1370,103 @@ void main() {
         run_both(&mut warp, scattered, 2);
     }
 
+    /// With `#define FINE 1` (`VICTORY_FETCH_PARTS`, provenance:
+    /// `Corgansm/victory-corgi` `99fab93e2`, Biskwit, GPL-3.0-or-later),
+    /// [`crate::host::CARD_COMPARE`] and [`crate::host::CARD_COMPARE_BATCH`]
+    /// store 144-byte piece + 16-part hashes, preserve identical whole-piece
+    /// `differs` dwords, and flag exact 4 KiB parts in `marks`.
+    #[test]
+    fn warp_card_compare_fine_parts_matches_batch() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let single_src = format!("#define FINE 1\n{}", crate::host::CARD_COMPARE);
+        let batch_src = format!("#define FINE 1\n{}", crate::host::CARD_COMPARE_BATCH);
+        let single = compile_cs(&warp.device, &single_src).expect("FINE CARD_COMPARE must compile");
+        let batch = compile_cs(&warp.device, &batch_src).expect("FINE CARD_COMPARE_BATCH must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 3;
+        const STRIDE: u64 = 144;
+        let size = PIECE * PIECES as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_h_single, h_single_ptr, h_single_gpu) = warp.shared_buffer(STRIDE * u64::from(PIECES));
+        let (_h_batch, h_batch_ptr, h_batch_gpu) = warp.shared_buffer(STRIDE * u64::from(PIECES));
+        let (_d_single, d_single_ptr, d_single_gpu) = warp.shared_buffer(256);
+        let (_d_batch, d_batch_ptr, d_batch_gpu) = warp.shared_buffer(256);
+        let (_m_single, m_single_ptr, m_single_gpu) = warp.shared_buffer(256);
+        let (_m_batch, m_batch_ptr, m_batch_gpu) = warp.shared_buffer(256);
+        let (_jobs, jobs_ptr, jobs_gpu) = warp.upload_buffer(256);
+        let content: Vec<u8> = (0..size).map(|i| ((i * 41) ^ (i >> 6) ^ 0x5A) as u8).collect();
+        // SAFETY: `now_ptr` maps `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let run_both = |warp: &mut WarpHarness, mode: u32| -> ([u32; 3], [u32; 3]) {
+            // SAFETY: open list, live buffers, matching FINE root signatures.
+            unsafe {
+                for p in 0..PIECES as usize {
+                    d_single_ptr.cast::<u32>().add(p).write_volatile(0xDEAD_BEEF);
+                    d_batch_ptr.cast::<u32>().add(p).write_volatile(0xDEAD_BEEF);
+                    m_single_ptr.cast::<u32>().add(p).write_volatile(0xDEAD_BEEF);
+                    m_batch_ptr.cast::<u32>().add(p).write_volatile(0xDEAD_BEEF);
+                    jobs_ptr
+                        .cast::<[u32; 2]>()
+                        .add(p)
+                        .write_volatile([crate::host::card_batch::pack_job(0, mode, p as u32), p as u32 * 4]);
+                }
+                warp.list.SetComputeRootSignature(&single.root);
+                warp.list.SetPipelineState(&single.pso);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, h_single_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, d_single_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, m_single_gpu);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
+                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                warp.list.Dispatch(PIECES, 1, 1);
+
+                let slots = [crate::host::card_batch::SlotBind {
+                    buf_gpu: now_gpu,
+                    before_gpu: h_batch_gpu,
+                    skew: 0,
+                    size: size as u32,
+                }];
+                let mut primed = false;
+                warp.list.SetComputeRootSignature(&batch.root);
+                warp.list.SetPipelineState(&batch.pso);
+                warp.list.SetComputeRootShaderResourceView(9, jobs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(18, d_batch_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(19, m_batch_gpu);
+                crate::host::card_batch::pass(&warp.list, &slots, &mut primed, 0, PIECES);
+            }
+            warp.submit_and_wait();
+            // SAFETY: GPU finished both dispatches.
+            unsafe {
+                let d_s = [0, 1, 2].map(|p| d_single_ptr.cast::<u32>().add(p).read_volatile());
+                let d_b = [0, 1, 2].map(|p| d_batch_ptr.cast::<u32>().add(p).read_volatile());
+                let m_s = [0, 1, 2].map(|p| m_single_ptr.cast::<u32>().add(p).read_volatile());
+                let m_b = [0, 1, 2].map(|p| m_batch_ptr.cast::<u32>().add(p).read_volatile());
+                assert_eq!(d_s, d_b, "FINE differs mismatch for mode {mode}");
+                assert_eq!(m_s, m_b, "FINE marks mismatch for mode {mode}");
+                let h_len = (STRIDE * u64::from(PIECES)) as usize;
+                let h_s = std::slice::from_raw_parts(h_single_ptr.cast_const(), h_len);
+                let h_b = std::slice::from_raw_parts(h_batch_ptr.cast_const(), h_len);
+                assert_eq!(h_s, h_b, "FINE 144-byte hashes mismatch for mode {mode}");
+                (d_s.map(|d| d & 1), m_s)
+            }
+        };
+        let _ = run_both(&mut warp, 0);
+        assert_eq!(run_both(&mut warp, 1), ([0, 0, 0], [0, 0, 0]));
+        // Mutate part 3 and part 12 of piece 1, and part 15 of piece 2.
+        // SAFETY: offsets lie within `now_ptr`.
+        unsafe {
+            now_ptr.add(PIECE + 3 * 4096 + 128).write_volatile(0xFE);
+            now_ptr.add(PIECE + 12 * 4096 + 4092).write_volatile(0x11);
+            now_ptr.add(2 * PIECE + 15 * 4096 + 64).write_volatile(0x22);
+        }
+        let expected_marks = [0, (1 << 3) | (1 << 12), 1 << 15];
+        assert_eq!(run_both(&mut warp, 1), ([0, 1, 1], expected_marks));
+        assert_eq!(run_both(&mut warp, 2), ([0, 1, 1], expected_marks));
+        assert_eq!(run_both(&mut warp, 2), ([0, 0, 0], [0, 0, 0]));
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another

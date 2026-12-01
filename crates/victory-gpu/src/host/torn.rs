@@ -27,10 +27,21 @@ use std::sync::atomic::AtomicU8;
 
 use super::*;
 
-/// `VICTORY_FETCH_CHECK=1`; off by default until a run has shown how often a
-/// piece is caught (the frame-rate line says so) and what the hashes cost
-/// (3-4 ms for 96 MB beside the merge, spread over the threads that land).
+/// `VICTORY_FETCH_CHECK=1`; opt-in (`== "1"`) by default, switchable per
+/// landing under `diagnostics` with `VICTORY_AB`.
+///
+/// Provenance: `Biskwit/VIctory-reloaded` `639bc6605` vs `Corgansm/victory-corgi`
+/// `99fab93e2`, Biskwit, GPL-3.0-or-later. Enabling `VICTORY_FETCH_CHECK=1`
+/// (`639bc6605`) forces whole-64 KiB piece fetches in [`Check::new`] so each
+/// piece can be hashed whole against `CARD_COMPARE`, whereas the default
+/// `VICTORY_FETCH_PARTS=1` (`99fab93e2`) + `VICTORY_FETCH_CHECK=0` narrows
+/// readbacks to flagged 4 KiB parts and cuts PCIe readback MB by ~47%
+/// (run `bar-142856`: 55.2 -> 29.3 MB/frame).
 pub(super) fn on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FETCH_CHECK") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1"))
 }
@@ -252,6 +263,41 @@ fn hash_avx2(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compare's loop as `crate::host::CARD_COMPARE` now runs it: two
+    /// 4 KiB parts at a time, eight rows of 1,024 bytes in each pass, every
+    /// thread taking its sixteen bytes of a row. Giving each part a hash of
+    /// its own (`VICTORY_FETCH_PARTS`, provenance: `Corgansm/victory-corgi`
+    /// `99fab93e2`, Biskwit, GPL-3.0-or-later) must not have changed the
+    /// piece's own hash, which is what this module compares with what came
+    /// down.
+    #[test]
+    fn the_parts_loop_hashes_a_piece_as_this_module_does() {
+        for len in [16usize, 1024, 1040, 4096, 8192, 8208, 20_000 & !15, (64 << 10) - 16, 64 << 10] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + i / 101) as u8).collect();
+            let mut parts = seeds();
+            for thread in 0..64usize {
+                let mut h = parts[thread];
+                let mut part = 0usize;
+                while part < 16 {
+                    let base = part * 4096 + thread * 16;
+                    for row in 0..8 {
+                        let at = base + row * 1024;
+                        if at + 16 > len {
+                            break;
+                        }
+                        let with = std::array::from_fn(|i| {
+                            u32::from_le_bytes([bytes[at + i * 4], bytes[at + i * 4 + 1], bytes[at + i * 4 + 2], bytes[at + i * 4 + 3]])
+                        });
+                        step(&mut h, with);
+                    }
+                    part += 2;
+                }
+                parts[thread] = h;
+            }
+            assert_eq!(finish(&parts), hash(&bytes), "{len} bytes");
+        }
+    }
 
     #[test]
     fn the_wide_hash_is_the_plain_one() {

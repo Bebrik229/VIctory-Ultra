@@ -16,6 +16,7 @@ pub(super) struct CardTake {
     pub(super) looked: Vec<crate::picked::Range>,
     pub(super) sent_as: u64,
     pub(super) dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    pub(super) masked: Vec<Vec<crate::masked::Masked>>,
     pub(super) whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     pub(super) own: Option<send::Own>,
 }
