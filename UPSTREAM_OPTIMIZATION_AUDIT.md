@@ -239,3 +239,35 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 - **Benchmark `p5b1-nvapi-askfix-ab1` (`Settle=35, Measure=45`, lossless PNG verified `1,738,274 B`, `exit=0`):**
   - `fps avg 25.64` (24.77–26.31, `draws=6109`) vs `p5b-base-ab2` `25.91` (`draws=5857`), `p50=37.5 vs 37.5 ms`, `prep=19.2–17.8 ms` (down from `20.5 ms`), `free RAM=2751 MB` (up from `321 MB`), `shared=6845 MB` (4.3 GB `LOOSE` windows still in `shared` -> target of Batch P5b-2).
 
+---
+
+## 11. Batch P5b-2 (2026-12-01) — NVAPI GDDR7 Read-Only `LOOSE` Windows + Diagnostic X-Ray
+
+### Implemented in Batch P5b-2
+- `crates/victory-gpu/src/nvapi.rs`: `create_window_buffer` (`VICTORY_NVAPI_WINDOWS=0` disables; BAR1 free >= `size + 512 MiB`) + GPU `CopyBufferRegion` bandwidth verification test (`DEFAULT = 197.2 GB/s`, `NVAPI_UPLOAD = 211.3 GB/s`, `SYSMEM_UPLOAD = 44.5 GB/s` — `4.75x` faster than PCIe sysmem).
+- `crates/victory-gpu/src/host.rs`: `nvapi_window_memory()` & `mapped_window_buffer(size)` returning `(buf, ptr, read_only)`.
+- `crates/victory-gpu/src/shadow.rs`: `Shadow::read_only`, `find_writable` on-demand UAV upgrade (`upgraded=1` at `0x0+1 MiB`, 0 refused UAVs), `overlapping_host_buffers` / `overlapping_host_buffer_raws` skip `read_only` buffers, `rebalance_card_windows` cold eviction + hot BAR promotion, and 12 GB NVAPI texture-safe cap (`1664 MiB / 83%`).
+- `crates/victory-gpu/src/descriptor/host.rs` (`buffer_uav`), `draw.rs` (`root_uav`, indirect arg `ALLOW_UNORDERED_ACCESS` guard), `host/place.rs`, `host/card_steps.rs`: prevent illegal UAV/COPY_DEST/legacy-barrier use on NVAPI `UPLOAD` windows.
+
+### Controlled Native 1440p A/B & Diagnostic X-Ray (RTX 5070 12 GB, `Settle=35, Measure=45`, `exit=0`, `rustc_max=0`)
+| Run | Config | FPS avg (min–max) | p50 ms | 1% low | draws/f | prep ms | pwr / mem% | fb / loc / sh MB | rx / tx PCIe MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `p5b-base-ab2` | P5a baseline | 25.52 (23.91–26.23) | 38.0 | 12.0 | 5,865 | 21.1 | 140 W / 13.3% | 10,879 / 9,339 / 6,753 | 9,272 / 1,639 |
+| `p5b1-nvapi-askfix-ab1` | P5b-1 (NVAPI pools + ask fix) | 25.76 (24.77–26.31) | 37.6 | 12.1 | 6,173 | 19.3 | 140 W / 14.1% | 10,830 / 9,464 / 6,834 | 7,552 / 1,720 |
+| `p5b2-nvapi-windows-ab1` | P5b-2 (`BAR=2432 / 90%`) | 24.74 (24.15–25.57) | 39.0 | 11.3 | 5,768 | 17.3 | 141 W / 15.1% | 11,122 / 9,705 / 5,054 | 4,958 / 909 |
+| `p5b2-win4m-ab1` | P5b-2 (`4 MiB grid, BAR=1792 / 90%`) | 24.09 (23.29–24.77) | 40.5 | 11.8 | 6,174 | 18.0 | 140 W / 15.5% | 11,183 / 9,744 / 4,590 | 6,026 / 1,088 |
+| **`p5b2-bar83-ab1`** | **P5b-2 tuned (`BAR=1664 / 83%`)** | **25.65 (24.92–26.35)** | **37.5** | **11.8** | **6,222** | **16.9** | **139 W / 13.1%** | **10,959 / 9,317 / 5,819** | **8,254 / 1,726** |
+| `p5b2-diag-barriertest` | Diagnostic `BARRIER_TEST=groups` | **26.49** (26.09–26.89) | **36.4** | 12.7 | 5,980 | 16.4 | 141 W / 13.5% | 11,185 / 9,744 / 4,750 | 6,901 / 1,374 |
+| `p5b2-diag-scale05-pt7` | Diagnostic `Scale=0.5, passtime=7` | 28.25 (26.70–29.10) | 33.9 | 13.7 | 5,980 | 17.0 | 102 W / 8.7% | 10,641 / 9,183 / 5,804 | 6,266 / 1,200 |
+
+### Key Conclusions Driving Batch P5c & P6
+1. **P5b-2 tuned (`1664 MiB / 83%`):** Keeps `fb < 11.0 GB` (zero texture thrash), matches best `p50=37.5 ms` and `max=26.35 fps` at higher draw load (`6,222`), cuts `cpu_prep_ms` `-4.2 ms` (`21.1 -> 16.9 ms`), cuts `shared` `-1.0 GB` (`6,834 -> 5,819 MB`), cuts `card-send` `-38%` (`35.5 -> 21.9 MB/f`). Lossless PNG verified.
+2. **Exact barrier ceiling (`p5b2-diag-barriertest`):** Removing all `623` title `barrier_groups` global GPU barriers saves **`4.1 ms` (`40.5 -> 36.4 ms`, `+10%` FPS)** — direct target of Batch P5c (sub-range buffer hazard tracking + targeted barrier emission).
+3. **Exact `Scale=0.5` vs `Scale=1.0` decomposition (`p5b2-diag-scale05-pt7` vs `p4-passtime`):**
+   - Draws at `Scale=0.5`: `14.22 ms` (vs `23.13 ms` at `1.0`) — top two pipelines (`mesh fd08d25a+2af15279 = 1.79 ms`, `mesh 18bbb989+2af15279 = 1.19 ms`) are **100% mesh/geometry-bound** (nearly identical at 720p and 1440p).
+   - Compute at `Scale=0.5`: `9.07 ms` (vs `15.72 ms` at `1.0`) — main-screen shaders (`34fb51b8`, `be6ce5d8`, `8bbcbda6`, `5cf00dc3`) scale `3.8–5.3x` with pixels; fixed-res compute (`df3aef23`, `22f49712`, `e30970f1 × 525`) stays `~6.8 ms`.
+   - Untimed barrier/list gap: `3.94–5.01 ms` (matches the `4.1 ms` barrier ceiling).
+   - Our passes: `2.07–2.70 ms` (`alias-copy 0.89`, `card-compare 0.44`, `card-send 0.35`, `ambient-resolve 0.35`).
+   - **RTX 5070 runs at only `140 W` (56% TDP) / `13–15%` GDDR7 bandwidth even with barriers disabled and PCIe halved:** primary remaining GPU wall is **SM occupancy / register pressure / Wave32 shader lowering** (`mesh` 128-thread 15-vec4 outputs + `pixel`/`compute` register spills) plus the **`4.1 ms` global barriers** and **`2.7 ms` our passes**.
+
+

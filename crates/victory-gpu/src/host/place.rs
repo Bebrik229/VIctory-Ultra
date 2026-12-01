@@ -281,7 +281,7 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place() && !s.read_only()) else {
             return false;
         };
         let own = shaders_own(self, src, len);
@@ -492,7 +492,7 @@ impl HostList {
             return None;
         }
         let end = src.checked_add(len)?;
-        let to = crate::shadow::peek(src as u64, len as u64).filter(|s| !s.in_place())?;
+        let to = crate::shadow::peek(src as u64, len as u64).filter(|s| !s.in_place() && !s.read_only())?;
         let meet = |a: usize, b: usize, c: usize, d: usize| a < d && c < b;
         let placed_spans = {
             let deferred = self.deferred();

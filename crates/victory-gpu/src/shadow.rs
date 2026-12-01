@@ -476,6 +476,10 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Read-only NVAPI `D3D12_HEAP_TYPE_UPLOAD` GDDR7 window: stays in
+    /// `GENERIC_READ` with no `ALLOW_UNORDERED_ACCESS`, no `COPY_DEST`, and no
+    /// legacy `ResourceBarrier` transitions.
+    read_only: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -980,7 +984,7 @@ fn window_card_most() -> u64 {
     }
     static BASE_BUDGET: std::sync::OnceLock<(bool, Option<u64>)> = std::sync::OnceLock::new();
     let (mapped, budget) = *BASE_BUDGET.get_or_init(|| {
-        let mapped = host().is_some_and(|h| h.mapped_card_memory());
+        let mapped = host().is_some_and(|h| h.mapped_card_memory() || h.nvapi_window_memory());
         let budget = host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
         (mapped, budget)
     });
@@ -1035,7 +1039,15 @@ fn window_card_percent(budget: u64, mapped_bar: bool) -> u64 {
     })
     .unwrap_or_else(|| {
         let mb = budget >> 20;
-        if !mapped_bar && (10 * 1024..=12 * 1024).contains(&mb) && active_card_windows() {
+        if mapped_bar
+            && (10 * 1024..=12 * 1024).contains(&mb)
+            && host().is_some_and(|h| h.nvapi_window_memory())
+        {
+            // Keep >=17% local VRAM headroom on 12 GB NVIDIA cards so NVAPI BAR
+            // windows never starve the texture pool (measured p5b2-bar83-ab1: 83%
+            // recovers +0.91 fps vs 90% while cutting shared -1.0 GB and prep -4.2 ms).
+            83
+        } else if !mapped_bar && (10 * 1024..=12 * 1024).contains(&mb) && active_card_windows() {
             85
         } else {
             default_window_card_percent(budget, mapped_bar)
@@ -1086,10 +1098,17 @@ fn window_mapped_most() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or_else(|| {
-                let Some(h) = host().filter(|h| h.mapped_card_memory()) else {
+                let Some(h) = host().filter(|h| h.mapped_card_memory() || h.nvapi_window_memory()) else {
                     return 0;
                 };
-                default_window_bar_mb(h.video_memory().map(|[b, ..]| b))
+                let budget = h.video_memory().map(|[b, ..]| b);
+                if h.nvapi_window_memory()
+                    && budget.is_some_and(|b| (10 * 1024..=12 * 1024).contains(&(b >> 20)))
+                {
+                    1664
+                } else {
+                    default_window_bar_mb(budget)
+                }
             });
         tracing::info!(windows_bar_mb = mb, "card BAR budget for title allocator windows (VICTORY_WINDOWS_BAR_MB)");
         mb << 20
@@ -1100,8 +1119,8 @@ fn window_mapped_most() -> u64 {
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
-/// to be there ([`window_mapped_most`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+/// to be there ([`window_mapped_most`]). Returns `(buffer, data, read_only)`.
+fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
     let most = window_mapped_most();
     if most == 0 {
         return None;
@@ -1123,7 +1142,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let made = host.mapped_card_buffer(size, true);
+    let made = host.mapped_window_buffer(size);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -4489,11 +4508,11 @@ pub(crate) fn rebalance_card_windows() {
         return;
     }
 
-    // Phase 1: Evict cold carded LOOSE windows (fast shared-lock precheck first).
+    // Phase 1: Evict cold carded or BAR-mapped LOOSE windows (fast shared-lock precheck first).
     let has_cold = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         map.values().any(|s| {
-            s.card.is_some()
+            (s.card.is_some() || (s.mapped && s.window))
                 && Arc::strong_count(s) == 1
                 && !s.has_pending.load(Ordering::Acquire)
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), COLD_CARD_IDLE_MS, COLD_CARD_IDLE_FRAMES)
@@ -4506,7 +4525,7 @@ pub(crate) fn rebalance_card_windows() {
             let keys: Vec<(u64, u64)> = map
                 .iter()
                 .filter(|(_, s)| {
-                    s.card.is_some()
+                    (s.card.is_some() || (s.mapped && s.window))
                         && Arc::strong_count(s) == 1
                         && !s.has_pending.load(Ordering::Acquire)
                         && crate::host::long_ago(
@@ -4530,19 +4549,27 @@ pub(crate) fn rebalance_card_windows() {
         }
     }
 
-    // Phase 2: Promote hot CPU-only un-carded LOOSE windows into GDDR7 when room exists.
-    let most = window_card_most();
-    if most == 0 || WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_add(64 << 10) > most {
+    // Phase 2: Promote hot CPU-only un-carded LOOSE windows into GDDR7 when room exists
+    // (either single-buffer BAR-mapped via native GPU_UPLOAD / NVAPI, or two-sided card window).
+    let mapped_most = window_mapped_most();
+    let use_mapped = mapped_most > 0;
+    let most = if use_mapped { mapped_most } else { window_card_most() };
+    let used_window_bytes = if use_mapped {
+        WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+    } else {
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+    };
+    if most == 0 || used_window_bytes.saturating_add(64 << 10) > most {
         return;
     }
-    let Some(host) = host().filter(|h| h.card_ready()) else {
+    let Some(host) = host().filter(|h| use_mapped || h.card_ready()) else {
         return;
     };
     if let Some([budget, used, ..]) = host.video_memory() {
         let effective = used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()));
         let line = window_line(
             budget,
-            window_card_percent(budget, false),
+            window_card_percent(budget, use_mapped),
             card_room_kept() + crate::resource::targets_room_kept(),
             crate::resource::room_line(budget),
         );
@@ -4582,22 +4609,38 @@ pub(crate) fn rebalance_card_windows() {
 
     let mut promoted_any = false;
     for (start, len) in candidates {
-        let Some(on_card) = window_room_for(len) else {
-            break;
+        let new_shadow = if use_mapped {
+            let Some((buffer, data, read_only)) = window_mapped_for(len) else {
+                break;
+            };
+            crate::host::name(&buffer, || {
+                format!("title memory {start:#x}+{len:#x} mapped on the card (promoted)")
+            });
+            // SAFETY: live device-local D3D12 buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+            shadow.window = true;
+            shadow.mapped = true;
+            shadow.read_only = read_only;
+            Arc::new(shadow)
+        } else {
+            let Some(on_card) = window_room_for(len) else {
+                break;
+            };
+            let Some((staging, data)) = host.shared_buffer(len) else {
+                WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                drop(on_card);
+                break;
+            };
+            crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x}"));
+            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card (promoted)"));
+            // SAFETY: live device-local D3D12 buffer.
+            let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(on_card, data, gpu, start, len);
+            shadow.window = true;
+            shadow.card = Some(Card::new(staging, len));
+            Arc::new(shadow)
         };
-        let Some((staging, data)) = host.shared_buffer(len) else {
-            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
-            drop(on_card);
-            break;
-        };
-        crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x}"));
-        crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card (promoted)"));
-        // SAFETY: live device-local D3D12 buffer.
-        let gpu = unsafe { on_card.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(on_card, data, gpu, start, len);
-        shadow.window = true;
-        shadow.card = Some(Card::new(staging, len));
-        let new_shadow = Arc::new(shadow);
 
         let replaced = {
             let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -4617,7 +4660,9 @@ pub(crate) fn rebalance_card_windows() {
                     new_shadow.asked[1].store(old.asked[1].load(Ordering::Relaxed), Ordering::Relaxed);
                     new_shadow.unsized_asks.store(old.unsized_asks.load(Ordering::Relaxed), Ordering::Relaxed);
                 }
-                carded(&new_shadow);
+                if !use_mapped {
+                    carded(&new_shadow);
+                }
                 map.insert((start, len), new_shadow.clone())
             } else {
                 None
@@ -4816,8 +4861,15 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            read_only: false,
             place: None,
         }
+    }
+
+    /// Whether this shadow is backed by a read-only NVAPI `D3D12_HEAP_TYPE_UPLOAD`
+    /// GDDR7 buffer (always `GENERIC_READ`, no `ALLOW_UNORDERED_ACCESS` / `COPY_DEST`).
+    pub(crate) fn read_only(&self) -> bool {
+        self.read_only
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -4842,7 +4894,7 @@ impl Shadow {
         // shortcut: another host copy of the same bytes (a title buffer
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
-        if self.place.is_some() {
+        if self.place.is_some() || self.read_only {
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -4868,7 +4920,7 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
-        if self.place.is_some() {
+        if self.place.is_some() || self.read_only {
             return;
         }
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
@@ -4949,7 +5001,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.read_only {
             return;
         }
         let range = (address, address + len);
@@ -5285,7 +5337,7 @@ impl Shadow {
     /// those of one of them (each once), and a range is done with when the
     /// last submission that declared it is ([`Flights`]).
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.read_only {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -7389,6 +7441,13 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// As [`find`], guaranteeing a GPU-writable (`ALLOW_UNORDERED_ACCESS`) host
+/// buffer. If the range hits a read-only NVAPI `LOOSE` window, upgrades that
+/// window in place to a writable `shared_buffer` and retires the old buffer.
+pub(crate) fn find_writable(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup_writable(address, len, false, true)
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
@@ -7471,7 +7530,7 @@ pub(crate) fn overlapping_host_buffers(
         if !loose.is_empty() {
             let floor = start.saturating_sub(WINDOW);
             for (&(w_start, w_len), shadow) in loose.range((floor, 0)..(end, 0)) {
-                if w_start.saturating_add(w_len) > start && !push(&shadow.buffer) {
+                if !shadow.read_only && w_start.saturating_add(w_len) > start && !push(&shadow.buffer) {
                     for slot in out[..len].iter_mut() {
                         *slot = None;
                     }
@@ -7539,7 +7598,7 @@ pub(crate) fn overlapping_host_buffer_raws(
         if !loose.is_empty() {
             let floor = start.saturating_sub(WINDOW);
             for (&(w_start, w_len), shadow) in loose.range((floor, 0)..(end, 0)) {
-                if w_start.saturating_add(w_len) > start && !push(&shadow.buffer) {
+                if !shadow.read_only && w_start.saturating_add(w_len) > start && !push(&shadow.buffer) {
                     return None;
                 }
             }
@@ -7572,13 +7631,28 @@ fn still_building(entry: &Entry, ticket: &Arc<Mutex<()>>) -> bool {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
-    lookup_with(address, len, any, |size| host()?.shared_buffer(size))
+    lookup_writable(address, len, any, false)
 }
 
+fn lookup_writable(address: u64, len: u64, any: bool, writable: bool) -> Option<Arc<Shadow>> {
+    lookup_with_mode(address, len, any, writable, |size| host()?.shared_buffer(size))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn lookup_with(
     address: u64,
     len: u64,
     any: bool,
+    make: impl Fn(u64) -> Option<(ID3D12Resource, *mut u8)>,
+) -> Option<Arc<Shadow>> {
+    lookup_with_mode(address, len, any, false, make)
+}
+
+fn lookup_with_mode(
+    address: u64,
+    len: u64,
+    any: bool,
+    writable: bool,
     make: impl Fn(u64) -> Option<(ID3D12Resource, *mut u8)>,
 ) -> Option<Arc<Shadow>> {
     let quick = quick_find();
@@ -7599,7 +7673,7 @@ fn lookup_with(
                 Some(_) => {}
                 None => {
                     drop(map);
-                    return loose(address, end, len <= 1, any);
+                    return loose(address, end, len <= 1, any, writable);
                 }
             }
         }
@@ -7607,7 +7681,7 @@ fn lookup_with(
         let mut map = buffers_filling();
         let Some(key) = buffer_key(&map, address, end) else {
             drop(map);
-            return loose(address, end, len <= 1, any);
+            return loose(address, end, len <= 1, any, writable);
         };
         let entry = map.get_mut(&key)?;
         if let Some(shadow) = &entry.shadow {
@@ -7932,7 +8006,10 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// Count of read-only NVAPI `LOOSE` windows upgraded on demand for UAV access.
+static NVAPI_WINDOW_UPGRADED: AtomicU64 = AtomicU64::new(0);
+
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -7965,7 +8042,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         } else {
             Some(named)
         };
-        if let Some(shadow) = key.and_then(|key| map.get(&key)) {
+        if let Some(shadow) = key.and_then(|key| map.get(&key))
+            && (!writable || !shadow.read_only)
+        {
             note(shadow);
             return Some(shadow.clone());
         }
@@ -7983,26 +8062,38 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     } else {
         named
     };
+    let mut replacing_readonly = None;
     if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
+        if !writable || !shadow.read_only {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        replacing_readonly = Some(shadow.clone());
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if replacing_readonly.is_none()
+        && let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
+    // Skip NVAPI read-only window path when a UAV-writable buffer is requested.
+    let allow_mapped = !writable || host().is_some_and(|h| h.mapped_card_memory());
+    if allow_mapped
+        && replacing_readonly.is_none()
+        && let Some((buffer, data, read_only)) = window_mapped_for(len)
+    {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        shadow.read_only = read_only;
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -8029,10 +8120,29 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    if let Some(old) = &replacing_readonly {
+        shadow.used.store(old.used.load(Ordering::Relaxed), Ordering::Relaxed);
+        shadow.asked[0].store(old.asked[0].load(Ordering::Relaxed), Ordering::Relaxed);
+        shadow.asked[1].store(old.asked[1].load(Ordering::Relaxed), Ordering::Relaxed);
+        shadow.unsized_asks.store(old.unsized_asks.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     let shadow = Arc::new(shadow);
     carded(&shadow);
     note(&shadow);
-    map.insert((start, len), shadow.clone());
+    let old = map.insert((start, len), shadow.clone());
+    drop(map);
+    if let Some(old) = old {
+        let n = NVAPI_WINDOW_UPGRADED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::info!(
+                upgraded = n,
+                start = format_args!("{start:#x}"),
+                len,
+                "NVAPI read-only LOOSE window upgraded to writable UAV buffer on demand"
+            );
+        }
+        crate::host::retire(old);
+    }
     Some(shadow)
 }
 

@@ -3662,7 +3662,7 @@ impl State {
                 .map_or(u64::MAX, |mb| mb << 20)
         });
         let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
+            let s = crate::shadow::find_writable(a, 1)?;
             // SAFETY: a live buffer.
             let flags = unsafe { s.buffer.GetDesc() }.Flags;
             if flags.0 & UNORDERED == 0 {
@@ -5587,10 +5587,16 @@ impl State {
             && (crate::list::barrier_test() & 2 == 0)
         {
             if crate::list::native_barriers() {
-                let b = [crate::host::uav_barrier_for(buffer)];
-                crate::list::count_barrier_targeted(1);
-                // SAFETY: open command list and live argument buffer.
-                unsafe { list.list.barriers(&b) };
+                // SAFETY: live argument buffer; NVAPI read-only `UPLOAD` windows cannot be UAV-written.
+                let can_uav = unsafe { buffer.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+                if can_uav {
+                    let b = [crate::host::uav_barrier_for(buffer)];
+                    crate::list::count_barrier_targeted(1);
+                    // SAFETY: open command list and live argument buffer.
+                    unsafe { list.list.barriers(&b) };
+                } else {
+                    crate::list::count_barrier_elided(1);
+                }
             } else {
                 let null = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,

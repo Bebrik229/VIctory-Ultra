@@ -564,7 +564,7 @@ fn holder<'a>(writers: impl IntoIterator<Item = &'a Writer>, from: usize, to: us
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
+    if shadow.in_place() || shadow.read_only() || (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
     Ok(shadow)

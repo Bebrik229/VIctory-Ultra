@@ -13190,6 +13190,28 @@ impl Host {
         })
     }
 
+    /// Whether NVAPI CPU-visible GDDR7 is available for read-only `LOOSE` title-memory
+    /// windows when native `D3D12_HEAP_TYPE_GPU_UPLOAD` is unavailable.
+    pub(crate) fn nvapi_window_memory(&self) -> bool {
+        !self.mapped_card_memory() && crate::nvapi::window_enabled() && crate::nvapi::available(&self.device)
+    }
+
+    /// Allocates a CPU-mapped GDDR7 buffer for a `LOOSE` window: native writable
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` (`read_only = false`) when supported, or an NVAPI
+    /// read-only `D3D12_HEAP_TYPE_UPLOAD` GDDR7 buffer (`read_only = true`) otherwise.
+    pub(crate) fn mapped_window_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
+        if self.mapped_card_memory() {
+            let (buf, data) = self.mapped_card_buffer(size, true)?;
+            return Some((buf, data, false));
+        }
+        if let Some((buf, data)) = crate::nvapi::create_window_buffer(&self.device, size) {
+            MADE[4].fetch_add(1, Ordering::Relaxed);
+            MADE[5].fetch_add(size, Ordering::Relaxed);
+            return Some((buf, data, true));
+        }
+        None
+    }
+
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.

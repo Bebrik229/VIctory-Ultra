@@ -75,8 +75,8 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-/// Cumulative stats: `[buffers, buffer_bytes, heaps, heap_bytes]`.
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Cumulative stats: `[buffers, buffer_bytes, heaps, heap_bytes, windows, window_bytes]`.
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// `VICTORY_NVAPI_REBAR=0` disables NVAPI CPU-visible GDDR7 fallback (on by default).
 pub(crate) fn enabled() -> bool {
@@ -89,6 +89,13 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn pool_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled() && std::env::var_os("VICTORY_NVAPI_POOL").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_NVAPI_WINDOWS=0` disables NVAPI CPU-visible GDDR7 for read-only `LOOSE`
+/// title-memory windows while keeping upload buffers/pools active.
+pub(crate) fn window_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && std::env::var_os("VICTORY_NVAPI_WINDOWS").is_none_or(|v| v != "0"))
 }
 
 fn api() -> Option<&'static Api> {
@@ -188,6 +195,44 @@ pub(crate) fn create_upload_buffer(device: &ID3D12Device, size: u64) -> Option<(
     if !has_room(device, size) {
         return None;
     }
+    let made = create_upload_buffer_raw(device, size)?;
+    let n = STATS[0].fetch_add(1, Relaxed) + 1;
+    let total = STATS[1].fetch_add(size, Relaxed) + size;
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(
+            buffers = n,
+            total_mib = total >> 20,
+            "NVAPI CPU-visible GDDR7 upload buffers allocated"
+        );
+    }
+    Some(made)
+}
+
+/// Allocates a read-only CPU-mapped GDDR7 buffer for a `LOOSE` title-memory window.
+/// Local VRAM headroom is enforced by `shadow::window_mapped_for` (which accounts for
+/// reusable `pool::texture_room() + tiles::free_bytes()`); this checks only BAR1 reserve.
+pub(crate) fn create_window_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let size = size.max(1);
+    if !window_enabled() || !available(device) {
+        return None;
+    }
+    if !query_vidmem(device).is_some_and(|(_, free)| free >= size.saturating_add(MIN_FREE_RESERVE)) {
+        return None;
+    }
+    let made = create_upload_buffer_raw(device, size)?;
+    let n = STATS[4].fetch_add(1, Relaxed) + 1;
+    let total = STATS[5].fetch_add(size, Relaxed) + size;
+    if n == 1 || n.is_power_of_two() {
+        tracing::info!(
+            windows = n,
+            total_mib = total >> 20,
+            "NVAPI CPU-visible GDDR7 LOOSE window buffers allocated"
+        );
+    }
+    Some(made)
+}
+
+fn create_upload_buffer_raw(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let api = api()?;
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_UPLOAD,
@@ -236,15 +281,6 @@ pub(crate) fn create_upload_buffer(device: &ID3D12Device, size: u64) -> Option<(
     if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
         tracing::warn!(error = %e, size, "NVAPI CPU-visible GDDR7 buffer map failed");
         return None;
-    }
-    let n = STATS[0].fetch_add(1, Relaxed) + 1;
-    let total = STATS[1].fetch_add(size, Relaxed) + size;
-    if n == 1 || n.is_power_of_two() {
-        tracing::info!(
-            buffers = n,
-            total_mib = total >> 20,
-            "NVAPI CPU-visible GDDR7 upload buffers allocated"
-        );
     }
     Some((buffer, data.cast()))
 }
@@ -373,5 +409,87 @@ mod tests {
         assert_eq!(nl3.saturating_sub(nl2), 0, "heap must not consume shared sysmem");
         drop(placed);
         drop(heap);
+
+        // 3. Measure GPU read bandwidth: DEFAULT vs NVAPI UPLOAD vs standard SYSMEM UPLOAD.
+        let bytes = 128u64 << 20;
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&qdesc) }.unwrap();
+        let freq = unsafe { queue.GetTimestampFrequency() }.unwrap() as f64;
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let qh_desc = D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Count: 8,
+            NodeMask: 0,
+        };
+        let mut qh: Option<ID3D12QueryHeap> = None;
+        unsafe { device.CreateQueryHeap(&qh_desc, &mut qh) }.unwrap();
+        let qh = qh.unwrap();
+        let make_buf = |ty: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, sz: u64| -> ID3D12Resource {
+            let hp = D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() };
+            let bd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: sz,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe { device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, state, None, &mut r) }.unwrap();
+            r.unwrap()
+        };
+        let dst = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, bytes);
+        let src_def = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_SOURCE, bytes);
+        let src_sys = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes);
+        let (src_nv, _) = create_upload_buffer(&device, bytes).expect("NVAPI 128 MiB");
+        let rb = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, 64);
+
+        unsafe {
+            // Warm up GPU clocks
+            list.CopyBufferRegion(&dst, 0, &src_def, 0, bytes);
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            for _ in 0..4 {
+                list.CopyBufferRegion(&dst, 0, &src_def, 0, bytes);
+            }
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            for _ in 0..4 {
+                list.CopyBufferRegion(&dst, 0, &src_nv, 0, bytes);
+            }
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+            for _ in 0..4 {
+                list.CopyBufferRegion(&dst, 0, &src_sys, 0, bytes);
+            }
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+            list.ResolveQueryData(&qh, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, &rb, 0);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let ts = std::slice::from_raw_parts(p.cast::<u64>(), 4);
+            let gbps = |dt: u64| ((bytes as f64 * 4.0) / 1e9) / (dt as f64 / freq);
+            eprintln!(
+                "NVAPI GPU copy BW (4x128 MiB): DEFAULT={:.1} GB/s, NVAPI_UPLOAD={:.1} GB/s, SYSMEM_UPLOAD={:.1} GB/s",
+                gbps(ts[1].saturating_sub(ts[0])),
+                gbps(ts[2].saturating_sub(ts[1])),
+                gbps(ts[3].saturating_sub(ts[2])),
+            );
+            assert!(
+                gbps(ts[2].saturating_sub(ts[1])) > gbps(ts[3].saturating_sub(ts[2])) * 3.0,
+                "NVAPI UPLOAD must be much faster than PCIe SYSMEM"
+            );
+        }
     }
 }
