@@ -877,19 +877,208 @@ impl Module {
     /// Whether `v` is an `f32` instruction that is non-negative (`>= -0.0`)
     /// whenever it is not NaN.
     pub(super) fn is_nonneg_f32(&self, v: V) -> bool {
+        self.is_nonneg_f32_depth(v, 8)
+    }
+
+    fn is_nonneg_f32_depth(&self, v: V, depth: u32) -> bool {
         if let Some(k) = self.float_k(v) {
             return k >= 0.0;
         }
         let V::Inst(i) = v else { return false };
+        let Some(next) = depth.checked_sub(1) else { return false };
+        let p11c = crate::emit::opt_p11c_on();
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp, _) => true,
-            Op::Bin(Bin::Mul, a, b) => a == b,
+            Op::Cast(Cast::Bitcast, x) if p11c => {
+                if let V::Inst(j) = *x
+                    && let Op::Cast(Cast::Bitcast, y) = self.insts[j as usize].op
+                    && self.type_of(y) == self.type_of(v)
+                {
+                    self.is_nonneg_f32_depth(y, next)
+                } else {
+                    false
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                a == b
+                    || (p11c
+                        && self.is_nonneg_f32_depth(*a, next)
+                        && self.is_nonneg_f32_depth(*b, next))
+            }
+            Op::Bin(Bin::Add, a, b) if p11c => {
+                self.is_nonneg_f32_depth(*a, next) && self.is_nonneg_f32_depth(*b, next)
+            }
+            Op::Select(_, a, b) if p11c => {
+                self.is_nonneg_f32_depth(*a, next) && self.is_nonneg_f32_depth(*b, next)
+            }
             Op::Call(_, args) => match (self.int_k(*args.first().unwrap_or(&V::Const(0))), &args[1..]) {
+                // FAbs(6), Saturate(7); Exp(21) is always >= 0 (unless NaN); Sqrt(24)/Rsqrt(25) nonneg for nonneg args.
                 (Some((_, 6 | 7)), [_]) => true,
+                (Some((_, 21)), [x]) if p11c => self.upper_bound_f32(*x, next).is_some() || self.bounded(*x, next).is_some(),
+                (Some((_, 24 | 25)), [x]) if p11c => self.is_nonneg_f32_depth(*x, next),
+                // DXIL FMax(35) uses IEEE maxNum: FMax(NaN, nonneg) == nonneg >= 0.
+                (Some((_, 35)), [a, b]) if p11c => {
+                    self.is_nonneg_f32_depth(*a, next) || self.is_nonneg_f32_depth(*b, next)
+                }
+                (Some((_, 36)), [a, b]) if p11c => {
+                    self.is_nonneg_f32_depth(*a, next) && self.is_nonneg_f32_depth(*b, next)
+                }
+                (Some((_, 46)), [a, b, c]) if p11c => {
+                    (a == b || (self.is_nonneg_f32_depth(*a, next) && self.is_nonneg_f32_depth(*b, next)))
+                        && self.is_nonneg_f32_depth(*c, next)
+                }
                 _ => false,
             },
             _ => false,
         }
+    }
+
+    /// Finite strictly-positive lower bound `lb > 0.0` proven for every execution
+    /// (including when arbitrary inner inputs are `NaN`, via DXIL `FMax` `maxNum`).
+    fn positive_lower_bound_f32(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some(k) = self.float_k(v) {
+            return (k.is_finite() && k > 0.0).then_some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        let next = depth.checked_sub(1)?;
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::Add, a, b) => {
+                // Require the nonneg operand to also be bounded (so it cannot be NaN).
+                if let Some(la) = self.positive_lower_bound_f32(*a, next)
+                    && self.is_nonneg_f32_depth(*b, next)
+                    && self.bounded(*b, next).is_some()
+                {
+                    return Some(la);
+                }
+                if let Some(lb) = self.positive_lower_bound_f32(*b, next)
+                    && self.is_nonneg_f32_depth(*a, next)
+                    && self.bounded(*a, next).is_some()
+                {
+                    return Some(lb);
+                }
+                None
+            }
+            Op::Select(_, a, b) => {
+                let la = self.positive_lower_bound_f32(*a, next)?;
+                let lb = self.positive_lower_bound_f32(*b, next)?;
+                Some(la.min(lb))
+            }
+            Op::Call(_, args) => {
+                let (_, code) = self.int_k(*args.first()?)?;
+                match (code, &args[1..]) {
+                    // DXIL FMax(35) (`maxNum`): if either operand >= lb > 0, result >= lb even if other is NaN.
+                    (35, [a, b]) => {
+                        match (
+                            self.positive_lower_bound_f32(*a, next),
+                            self.positive_lower_bound_f32(*b, next),
+                        ) {
+                            (Some(x), Some(y)) => Some(x.max(y)),
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (None, None) => None,
+                        }
+                    }
+                    (36, [a, b]) => {
+                        let la = self.positive_lower_bound_f32(*a, next)?;
+                        let lb = self.positive_lower_bound_f32(*b, next)?;
+                        Some(la.min(lb))
+                    }
+                    (46, [a, b, c]) => {
+                        let lc = self.positive_lower_bound_f32(*c, next)?;
+                        if self.bounded(*a, next).is_some()
+                            && self.bounded(*b, next).is_some()
+                            && (a == b
+                                || (self.is_nonneg_f32_depth(*a, next)
+                                    && self.is_nonneg_f32_depth(*b, next)))
+                        {
+                            Some(lc)
+                        } else {
+                            None
+                        }
+                    }
+                    (21, [x]) => {
+                        let b = self.bounded(*x, next)?;
+                        (b <= 6.0).then(|| 2.0f32.powf(-(2.0f32.powf(b)))).filter(|&lb| lb > 0.0)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Finite upper bound `ub` proven for every execution (for `Exp2`, which maps
+    /// `-Inf -> 0.0` cleanly and only overflows when input > 127 or NaN).
+    fn upper_bound_f32(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then_some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        let next = depth.checked_sub(1)?;
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, a, b) => {
+                if self.float_k(*a) == Some(0.0)
+                    && self.is_nonneg_f32_depth(*b, next)
+                    && self.bounded(*b, next).is_some()
+                {
+                    return Some(0.0);
+                }
+                None
+            }
+            Op::Select(_, a, b) => {
+                let ua = self.upper_bound_f32(*a, next)?;
+                let ub = self.upper_bound_f32(*b, next)?;
+                Some(ua.max(ub))
+            }
+            Op::Call(_, args) => {
+                let (_, code) = self.int_k(*args.first()?)?;
+                match (code, &args[1..]) {
+                    (7, [_]) => Some(1.0),
+                    (12 | 13 | 22, [x]) => self.bounded(*x, next).map(|_| 1.0),
+                    // DXIL FMin(36) (`minNum`): FMin(NaN, ub) == ub, FMin(+Inf, ub) == ub, FMin(-Inf, ub) == -Inf <= ub.
+                    (36, [a, b]) => {
+                        match (self.upper_bound_f32(*a, next), self.upper_bound_f32(*b, next)) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (None, None) => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Bit-width upper bound for an integer fed into `UiToFp` (at most 32 bits).
+    fn uitofp_bits(&self, v: V) -> f32 {
+        if !crate::emit::opt_p11c_on() {
+            return 32.0;
+        }
+        if let Some((_, k)) = self.int_k(v) {
+            let u = k as u32;
+            return if u == 0 { 0.0 } else { (32 - u.leading_zeros()) as f32 };
+        }
+        if let V::Inst(id) = v {
+            match self.insts[id as usize].op {
+                Op::Bin(Bin::And, a, b) => {
+                    if let Some((_, k)) = self.int_k(b) {
+                        return (32 - (k as u32).leading_zeros()) as f32;
+                    }
+                    if let Some((_, k)) = self.int_k(a) {
+                        return (32 - (k as u32).leading_zeros()) as f32;
+                    }
+                }
+                Op::Bin(Bin::LShr, _, b) => {
+                    if let Some((_, s)) = self.int_k(b)
+                        && s < 32
+                    {
+                        return (32 - s as u32) as f32;
+                    }
+                }
+                _ => {}
+            }
+        }
+        32.0
     }
 
     /// For a 32-bit integer `v` whose bits hold a finite, non-NaN `f32` on
@@ -932,8 +1121,10 @@ impl Module {
         let of = |v: V| self.bounded(v, depth);
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
+        let p11c = crate::emit::opt_p11c_on();
         match &self.insts[i as usize].op {
-            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
+            Op::Cast(Cast::UiToFp, x) => Some(self.uitofp_bits(*x)),
+            Op::Cast(Cast::SiToFp, _) => Some(32.0),
             Op::Cast(Cast::Bitcast, x) => {
                 if matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float)
                     && self.int_bits(self.type_of(*x)) == Some(32)
@@ -967,8 +1158,36 @@ impl Module {
                     (22 | 12 | 13 | 16, [x]) => of(*x).map(|_| 0.0),
                     (17, [x]) => of(*x).map(|_| 1.0),
                     (21, [x]) => {
-                        let b = of(*x)?;
-                        (b <= 6.0).then(|| 2.0f32.powf(b).ceil())
+                        if let Some(b) = of(*x)
+                            && b <= 6.0
+                        {
+                            return Some(2.0f32.powf(b).ceil());
+                        }
+                        if p11c
+                            && let Some(hi) = self.upper_bound_f32(*x, depth)
+                            && hi <= 125.0
+                        {
+                            return held(hi.max(0.0).ceil());
+                        }
+                        None
+                    }
+                    // Rcp(23), Rsqrt(25) of a strictly-positive lower-bounded value are always finite;
+                    // Sqrt(24) of a bounded non-negative value is always finite.
+                    (23, [x]) if p11c => {
+                        let lb = self.positive_lower_bound_f32(*x, depth)?;
+                        held((-lb.log2()).ceil().max(0.0))
+                    }
+                    (24, [x]) if p11c => {
+                        if self.is_nonneg_f32_depth(*x, depth) {
+                            let b = of(*x)?;
+                            Some((b * 0.5).ceil().max(0.0))
+                        } else {
+                            None
+                        }
+                    }
+                    (25, [x]) if p11c => {
+                        let lb = self.positive_lower_bound_f32(*x, depth)?;
+                        held((-0.5 * lb.log2()).ceil().max(0.0))
                     }
                     (26..=29, [x]) => held(of(*x)? + 1.0),
                     // Of two numbers; or clamped on both sides by bounded
@@ -1425,6 +1644,33 @@ impl Module {
                             *changed = true;
                             return None;
                         }
+                        if crate::emit::opt_p11c_on()
+                            && let Some(c2) = kb
+                            && c2 > 0
+                            && c2 < u64::from(bits)
+                        {
+                            // `(x << s) >>u s == x & (all >> s)` (bindless descriptor index extraction).
+                            if op == Bin::LShr
+                                && let Some((x, c1)) = self.bin_with_const(a, Bin::Shl)
+                                && c1 == c2
+                            {
+                                let mk = self.k(ty, bits, all >> c2);
+                                self.insts[i as usize].op = Op::Bin(Bin::And, x, mk);
+                                *changed = true;
+                                return None;
+                            }
+                            // `(x >>u s) << s == x & !((1 << s) - 1)` (alignment rounding).
+                            if op == Bin::Shl
+                                && let Some((x, c1)) = self.bin_with_const(a, Bin::LShr)
+                                && c1 == c2
+                            {
+                                let low = (1u64 << c2) - 1;
+                                let mk = self.k(ty, bits, all & !low);
+                                self.insts[i as usize].op = Op::Bin(Bin::And, x, mk);
+                                *changed = true;
+                                return None;
+                            }
+                        }
                         None
                     }
                     Bin::Mul => {
@@ -1629,13 +1875,55 @@ impl Module {
                 }
                 if matches!(self.types[ty.0 as usize], TypeDef::Float)
                     && self.float_k(t).is_some_and(|k| k.to_bits() == 0)
-                    && let V::Inst(mi) = f
-                    && let Op::Bin(Bin::Mul, ma, mb) = self.insts[mi as usize].op
-                    && self.classify_legacy_mul_guard(c, ma, mb).is_some()
-                    && (ma == mb
-                        || (self.bounded(ma, 12).is_some() && self.bounded(mb, 12).is_some()))
+                    && let V::Inst(fi) = f
                 {
-                    return Some(f);
+                    let mul_pair = match self.insts[fi as usize].op {
+                        Op::Bin(Bin::Mul, ma, mb) => Some((ma, mb)),
+                        Op::Bin(Bin::Add, x, y) if crate::emit::opt_p11c_on() => {
+                            let inner_m = if self.float_k(y).is_some_and(|k| k.to_bits() == 0) {
+                                Some(x)
+                            } else if self.float_k(x).is_some_and(|k| k.to_bits() == 0) {
+                                Some(y)
+                            } else {
+                                None
+                            };
+                            if let Some(V::Inst(mi)) = inner_m
+                                && let Op::Bin(Bin::Mul, ma, mb) = self.insts[mi as usize].op
+                            {
+                                Some((ma, mb))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((ma, mb)) = mul_pair
+                        && let Some(guard_kind) = self.classify_legacy_mul_guard(c, ma, mb)
+                    {
+                        let fa = self.bounded(ma, 12).is_some();
+                        let fb = self.bounded(mb, 12).is_some();
+                        let not_zero = |x: V| self.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+                        if ma == mb || (fa && fb) || (crate::emit::opt_p11c_on() && (not_zero(ma) || not_zero(mb))) {
+                            return Some(f);
+                        }
+                        // Downgrade 2-sided `(ma == 0) || (mb == 0)` to 1-sided when one factor is finite.
+                        if crate::emit::opt_p11c_on()
+                            && guard_kind.is_none()
+                            && (fa ^ fb)
+                            && let V::Inst(ci) = c
+                            && let Op::Bin(Bin::Or, oa, ob) = self.insts[ci as usize].op
+                        {
+                            let want = if fa { ma } else { mb };
+                            let single = [oa, ob].into_iter().find(|&cand| {
+                                self.classify_legacy_mul_guard(cand, ma, mb) == Some(Some(want))
+                            });
+                            if let Some(sc) = single {
+                                self.insts[i as usize].op = Op::Select(sc, t, f);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                    }
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -10484,5 +10772,103 @@ mod tests {
                 guarded[i * 5 + 4]
             );
         }
+    }
+
+    #[test]
+    fn p11c_finite_bounds_shift_pairs_and_legacy_mul_downgrade() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let t_in_i = m.func_ty(i32t, vec![i32t]);
+        let t_in_f = m.func_ty(f32t, vec![i32t]);
+        let t_u1 = m.func_ty(f32t, vec![i32t, f32t]);
+        let t_b2 = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let t_out_i = m.func_ty(void, vec![i32t, i32t]);
+        let t_out_f = m.func_ty(void, vec![i32t, f32t]);
+        let in_i = m.function("test.in.i32", t_in_i, Some(Attr::ReadOnly), false);
+        let in_f = m.function("test.in.f32", t_in_f, Some(Attr::ReadOnly), false);
+        let un_f = m.function("dx.op.unary.f32", t_u1, Some(Attr::ReadNone), false);
+        let bin_f = m.function("dx.op.binary.f32", t_b2, Some(Attr::ReadNone), false);
+        let out_i = m.function("test.out.i32", t_out_i, Some(Attr::NoUnwind), false);
+        let out_f = m.function("test.out.f32", t_out_f, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k5 = m.i32(5);
+        let k21 = m.i32(21);
+        let k23 = m.i32(23);
+        let k25 = m.i32(25);
+        let k35 = m.i32(35);
+        let k36 = m.i32(36);
+        let f0 = m.f32(0);
+        let feps = m.f32(1e-6f32.to_bits());
+        let f16 = m.f32(16.0f32.to_bits());
+
+        // 1. `(x << 5) >>u 5` folds to `x & 0x07FFFFFF`.
+        let xi = m.call(b, in_i, vec![k0]);
+        let shl5 = m.bin(b, Bin::Shl, xi, k5);
+        let mask_lo = m.bin(b, Bin::LShr, shl5, k5);
+        m.call(b, out_i, vec![k0, mask_lo]);
+
+        // 2. `Rcp(FMax(x, 1e-6))`, `Rsqrt(FMax(x, 1e-6))`, `Exp(FMin(y, 16.0))` are all finite ->
+        //    legacy_mul(rcp, rsqrt) and 1-sided legacy_mul(exp, rcp) both fold away!
+        let xf = m.call(b, in_f, vec![k0]);
+        let yf = m.call(b, in_f, vec![k1]);
+        let safe_pos = m.call(b, bin_f, vec![k35, xf, feps]);
+        let rcp = m.call(b, un_f, vec![k23, safe_pos]);
+        let rsq = m.call(b, un_f, vec![k25, safe_pos]);
+        let capped = m.call(b, bin_f, vec![k36, yf, f16]);
+        let expv = m.call(b, un_f, vec![k21, capped]);
+        assert!(m.bounded(rcp, 12).is_some(), "Rcp(FMax(x, 1e-6)) must be bounded");
+        assert!(m.bounded(rsq, 12).is_some(), "Rsqrt(FMax(x, 1e-6)) must be bounded");
+        assert!(m.bounded(expv, 12).is_some(), "Exp(FMin(y, 16.0)) must be bounded");
+
+        let prod1 = m.bin(b, Bin::Mul, rcp, rsq);
+        let z1a = m.cmp(b, pred::OEQ, rcp, f0);
+        let z1b = m.cmp(b, pred::OEQ, rsq, f0);
+        let z1 = m.bin(b, Bin::Or, z1a, z1b);
+        let leg1 = m.select(b, z1, f0, prod1);
+        m.call(b, out_f, vec![k0, leg1]);
+
+        // 3. One-sided `legacy_short` form `select(expv == 0, 0, (expv * rcp) + 0.0)` folds to `(expv * rcp) + 0.0`.
+        let prod2 = m.bin(b, Bin::Mul, expv, rcp);
+        let norm2 = m.bin(b, Bin::Add, prod2, f0);
+        let z2 = m.cmp(b, pred::OEQ, expv, f0);
+        let leg2 = m.select(b, z2, f0, norm2);
+        m.call(b, out_f, vec![k1, leg2]);
+
+        // 4. Two-sided `(rcp == 0 || yf == 0)` with only `rcp` finite downgrades to 1-sided `rcp == 0`.
+        let prod3 = m.bin(b, Bin::Mul, rcp, yf);
+        let z3a = m.cmp(b, pred::OEQ, rcp, f0);
+        let z3b = m.cmp(b, pred::OEQ, yf, f0);
+        let z3 = m.bin(b, Bin::Or, z3a, z3b);
+        let leg3 = m.select(b, z3, f0, prod3);
+        let k2 = m.i32(2);
+        m.call(b, out_f, vec![k2, leg3]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+
+        // Verify shift pair turned into `And(xi, 0x07FFFFFF)`.
+        let has_and_mask = m.blocks[b].body.iter().any(|&id| {
+            matches!(m.insts[id as usize].op, Op::Bin(Bin::And, a, c) if a == xi && m.int_value(c) == Some(0x07FF_FFFF))
+        });
+        assert!(has_and_mask, "(x << 5) >> 5 must fold to x & 0x07FFFFFF");
+
+        // Verify `leg1` and `leg2` selects vanished, and only `leg3` remains as a 1-sided select (no `Or`).
+        let selects: Vec<u32> = m.blocks[b]
+            .body
+            .iter()
+            .copied()
+            .filter(|&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .collect();
+        assert_eq!(selects.len(), 1, "leg1 & leg2 must fold; only leg3 should remain");
+        let Op::Select(c3, _, _) = m.insts[selects[0] as usize].op else { unreachable!() };
+        assert!(
+            matches!(c3, V::Inst(ci) if matches!(m.insts[ci as usize].op, Op::Cmp(pred::OEQ, _, _))),
+            "leg3 must downgrade from Or(cmp, cmp) to single Cmp(OEQ)"
+        );
     }
 }

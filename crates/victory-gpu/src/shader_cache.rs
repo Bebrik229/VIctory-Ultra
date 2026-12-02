@@ -196,6 +196,16 @@ fn build() -> [u8; 32] {
         } else {
             b"VICTORY_OPT_VEC_LOAD=0\0"
         });
+        bytes.extend_from_slice(if victory_shader::emit::opt_p11c_on() {
+            b"VICTORY_OPT_P11C=1\0"
+        } else {
+            b"VICTORY_OPT_P11C=0\0"
+        });
+        bytes.extend_from_slice(if victory_shader::emit::opt_hoist_loops_only() {
+            b"VICTORY_HOIST_LOOPS_ONLY=1\0"
+        } else {
+            b"VICTORY_HOIST_LOOPS_ONLY=0\0"
+        });
         if victory_shader::emit::probe_rays() {
             bytes.extend_from_slice(b"VICTORY_PROBE_RAYS=1\0");
         }

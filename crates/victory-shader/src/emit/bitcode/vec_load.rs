@@ -27,6 +27,7 @@ use super::{Bin, Const, Inst, Module, Op, Term, V, for_each_operand};
 /// Maximum instruction distance in a basic block from the first load in a
 /// coalesced cluster to the last, preventing VGPR live-range expansion.
 const MAX_WINDOW: usize = 48;
+const MAX_WINDOW_P11C: usize = 128;
 
 /// Upper bound on non-negative constant offset (bytes) so `off + 12` stays
 /// strictly below `i32::MAX` and never wraps.
@@ -41,10 +42,60 @@ struct CandLoad {
     off_v: V,
     base: Option<V>,
     byte_off: u32,
+    lanes: u32,
     align: u32,
 }
 
 impl Module {
+    /// Bitmask of bits guaranteed to be `0` in a 32-bit integer value `v`.
+    fn known_zero_bits_u32(&self, v: V, depth: u32) -> u32 {
+        if let Some(k) = self.int_value(v) {
+            return !(k as u32);
+        }
+        let V::Inst(id) = v else { return 0 };
+        let Some(next) = depth.checked_sub(1) else { return 0 };
+        match self.insts[id as usize].op {
+            Op::Bin(Bin::Shl, _, b) => {
+                if let Some(s) = self.int_value(b)
+                    && (1..32).contains(&s)
+                {
+                    (1u32 << (s as u32)) - 1
+                } else {
+                    0
+                }
+            }
+            Op::Bin(Bin::LShr, _, b) => {
+                if let Some(s) = self.int_value(b)
+                    && (1..32).contains(&s)
+                {
+                    !((1u32 << (32 - s as u32)) - 1)
+                } else {
+                    0
+                }
+            }
+            Op::Bin(Bin::And, a, b) => {
+                self.known_zero_bits_u32(a, next) | self.known_zero_bits_u32(b, next)
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                self.known_zero_bits_u32(a, next) & self.known_zero_bits_u32(b, next)
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                // Addition preserves common low zero bits (no carry can enter bits below the lowest possible 1-bit).
+                let za = self.known_zero_bits_u32(a, next).trailing_ones();
+                let zb = self.known_zero_bits_u32(b, next).trailing_ones();
+                let low = za.min(zb);
+                if low >= 32 {
+                    u32::MAX
+                } else if low > 0 {
+                    (1u32 << low) - 1
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether `h` is an annotated read-only title `ByteAddressBuffer` SRV
     /// (`kind & 0x1000 == 0 && (kind & 0xFF) == 11`) and NOT one of the host's
     /// internal root tables (`t249`/`t251`/`t252`/`t255`).
@@ -74,67 +125,93 @@ impl Module {
 
     /// Decomposes a byte-offset operand into `(base_opt, byte_off)` where
     /// `byte_off` is a non-negative 4-byte-aligned constant `< MAX_BYTE_OFF`.
-    fn decompose_byte_offset(&self, v: V) -> Option<(Option<V>, u32)> {
+    /// Under `VICTORY_OPT_P11C`, also decomposes disjoint `Bin::Or(base, k)`
+    /// whenever `known_zero_bits_u32(base)` covers every 1-bit of `k` (`base | k == base + k`).
+    fn decompose_byte_offset(&self, v: V, allow_disjoint_or: bool) -> Option<(Option<V>, u32)> {
         if let Some(k) = self.int_value(v) {
             if (0..=MAX_BYTE_OFF).contains(&k) && (k as u32).is_multiple_of(4) {
                 return Some((None, k as u32));
             }
             return None;
         }
-        if let V::Inst(id) = v
-            && let Op::Bin(Bin::Add, a, b) = self.insts[id as usize].op
-        {
-            if let Some(k) = self.int_value(b)
-                && (0..=MAX_BYTE_OFF).contains(&k)
-                && (k as u32).is_multiple_of(4)
-            {
-                return Some((Some(a), k as u32));
-            }
-            if let Some(k) = self.int_value(a)
-                && (0..=MAX_BYTE_OFF).contains(&k)
-                && (k as u32).is_multiple_of(4)
-            {
-                return Some((Some(b), k as u32));
+        if let V::Inst(id) = v {
+            match self.insts[id as usize].op {
+                Op::Bin(Bin::Add, a, b) => {
+                    if let Some(k) = self.int_value(b)
+                        && (0..=MAX_BYTE_OFF).contains(&k)
+                        && (k as u32).is_multiple_of(4)
+                    {
+                        return Some((Some(a), k as u32));
+                    }
+                    if let Some(k) = self.int_value(a)
+                        && (0..=MAX_BYTE_OFF).contains(&k)
+                        && (k as u32).is_multiple_of(4)
+                    {
+                        return Some((Some(b), k as u32));
+                    }
+                }
+                Op::Bin(Bin::Or, a, b) if allow_disjoint_or => {
+                    if let Some(k) = self.int_value(b)
+                        && (0..=MAX_BYTE_OFF).contains(&k)
+                        && (k as u32).is_multiple_of(4)
+                        && (self.known_zero_bits_u32(a, 6) & (k as u32)) == (k as u32)
+                    {
+                        return Some((Some(a), k as u32));
+                    }
+                    if let Some(k) = self.int_value(a)
+                        && (0..=MAX_BYTE_OFF).contains(&k)
+                        && (k as u32).is_multiple_of(4)
+                        && (self.known_zero_bits_u32(b, 6) & (k as u32)) == (k as u32)
+                    {
+                        return Some((Some(b), k as u32));
+                    }
+                }
+                _ => {}
             }
         }
         Some((Some(v), 0))
     }
 
-    /// Coalesces adjacent same-block, same-epoch scalar `dx.op.rawBufferLoad`
+    /// Coalesces adjacent and overlapping same-block, same-epoch `dx.op.rawBufferLoad`
     /// calls into 2/3/4-dword vector loads (`LDG.64`/`96`/`128`).
     pub(super) fn coalesce_raw_buffer_loads(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
 
-        // Precompute which instructions are ONLY used by `Extract(_, 0)`.
+        let p11c = crate::emit::opt_p11c_on();
+        let max_window = if p11c { MAX_WINDOW_P11C } else { MAX_WINDOW };
+        let max_extract_lane = if p11c { 4 } else { 1 };
+
+        // Precompute which instructions are ONLY used by `Extract(_, lane)` (`lane < max_extract_lane`,
+        // so lane 4 residency status is never observed).
         let n_insts = self.insts.len();
-        let mut only_extract0 = vec![true; n_insts];
-        let mut extract0_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut only_extract_data = vec![true; n_insts];
+        let mut extract_users: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         for blk in &self.blocks {
             for &pid in &blk.phis {
                 for_each_operand(&self.insts[pid as usize].op, |v| {
                     if let V::Inst(u) = v {
-                        only_extract0[u as usize] = false;
+                        only_extract_data[u as usize] = false;
                     }
                 });
             }
             for &uid in &blk.body {
                 match &self.insts[uid as usize].op {
-                    Op::Extract(V::Inst(src), 0) => {
-                        extract0_users.entry(*src).or_default().push(uid);
+                    Op::Extract(V::Inst(src), lane) if *lane < max_extract_lane => {
+                        extract_users.entry(*src).or_default().push((uid, *lane));
                     }
                     other => {
                         for_each_operand(other, |v| {
                             if let V::Inst(u) = v {
-                                only_extract0[u as usize] = false;
+                                only_extract_data[u as usize] = false;
                             }
                         });
                     }
                 }
             }
             if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
-                only_extract0[u as usize] = false;
+                only_extract_data[u as usize] = false;
             }
         }
 
@@ -171,18 +248,25 @@ impl Module {
                 if fname != "dx.op.rawBufferLoad.f32" && fname != "dx.op.rawBufferLoad.i32" {
                     continue;
                 }
-                if args.len() != 6 || !only_extract0[id as usize] {
+                if args.len() != 6 || !only_extract_data[id as usize] {
                     continue;
                 }
-                if !extract0_users.contains_key(&id) {
+                if !extract_users.contains_key(&id) {
                     continue;
                 }
                 if !matches!(args[3], V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)) {
                     continue;
                 }
-                if self.int_value(args[0]) != Some(139) || self.int_value(args[4]) != Some(1) {
+                if self.int_value(args[0]) != Some(139) {
                     continue;
                 }
+                let lanes: u32 = match self.int_value(args[4]) {
+                    Some(1) => 1,
+                    Some(3) if p11c => 2,
+                    Some(7) if p11c => 3,
+                    Some(15) if p11c => 4,
+                    _ => continue,
+                };
                 let Some(align_i) = self.int_value(args[5]) else {
                     continue;
                 };
@@ -192,9 +276,13 @@ impl Module {
                 if !self.is_title_raw_srv_handle(args[1]) {
                     continue;
                 }
-                let Some((base, byte_off)) = self.decompose_byte_offset(args[2]) else {
+                let Some((base, byte_off)) = self.decompose_byte_offset(args[2], p11c) else {
                     continue;
                 };
+                // Keep highest loaded byte strictly below `i32::MAX`.
+                if i64::from(byte_off) + i64::from(lanes * 4) > MAX_BYTE_OFF + 16 {
+                    continue;
+                }
                 groups
                     .entry((epoch, f, args[1], base))
                     .or_default()
@@ -206,6 +294,7 @@ impl Module {
                         off_v: args[2],
                         base,
                         byte_off,
+                        lanes,
                         align: align_i as u32,
                     });
             }
@@ -232,74 +321,92 @@ impl Module {
                         continue;
                     }
                     let seed = items[i];
-                    let mut by_off: HashMap<u32, Vec<usize>> = HashMap::new();
-                    by_off.entry(seed.byte_off).or_default().push(i);
+                    let mut cands: Vec<usize> = vec![i];
                     for j in (i + 1)..items.len() {
                         if used[j] {
                             continue;
                         }
-                        if items[j].pos - seed.pos > MAX_WINDOW {
+                        if items[j].pos - seed.pos > max_window {
                             break;
                         }
-                        by_off.entry(items[j].byte_off).or_default().push(j);
+                        cands.push(j);
                     }
-                    if by_off.len() < 2 {
+                    if cands.len() < 2 {
                         continue;
                     }
 
-                    // Expand left up to 3 dwords while keeping `seed.byte_off` in the 4-dword run.
+                    // Greedily merge overlapping/contiguous loads around `seed` into a single
+                    // hole-free 1..=4-dword span `[lo, hi)` (`hi - lo <= 16`).
                     let mut lo = seed.byte_off;
-                    while lo >= 4
-                        && by_off.contains_key(&(lo - 4))
-                        && (seed.byte_off - (lo - 4)) / 4 < 3
-                    {
-                        lo -= 4;
+                    let mut hi = seed.byte_off + seed.lanes * 4;
+                    let mut cluster: Vec<usize> = vec![i];
+                    let mut in_cluster = vec![false; items.len()];
+                    in_cluster[i] = true;
+                    loop {
+                        let mut grew = false;
+                        for &j in &cands {
+                            if in_cluster[j] {
+                                continue;
+                            }
+                            let c_lo = items[j].byte_off;
+                            let c_hi = c_lo + items[j].lanes * 4;
+                            // Overlapping or immediately adjacent (zero holes).
+                            if c_lo <= hi && c_hi >= lo {
+                                let new_lo = lo.min(c_lo);
+                                let new_hi = hi.max(c_hi);
+                                if new_hi - new_lo <= 16
+                                    && i64::from(new_lo) <= MAX_BYTE_OFF
+                                {
+                                    lo = new_lo;
+                                    hi = new_hi;
+                                    in_cluster[j] = true;
+                                    cluster.push(j);
+                                    grew = true;
+                                }
+                            }
+                        }
+                        if !grew {
+                            break;
+                        }
                     }
-                    let mut run_offs: Vec<u32> = Vec::with_capacity(4);
-                    let mut cur = lo;
-                    while run_offs.len() < 4 && by_off.contains_key(&cur) {
-                        run_offs.push(cur);
-                        cur = match cur.checked_add(4) {
-                            Some(next) if i64::from(next) <= MAX_BYTE_OFF + 4 => next,
-                            _ => break,
-                        };
-                    }
-                    if run_offs.len() < 2 {
+                    if cluster.len() < 2 {
                         continue;
                     }
 
-                    let mut run_indices: Vec<(u32, usize)> = Vec::new();
+                    let total_lanes = (hi - lo) / 4;
+                    debug_assert!((1..=4).contains(&total_lanes));
                     let mut first_pos = usize::MAX;
                     let mut min_align = u32::MAX;
-                    for (lane, &off) in run_offs.iter().enumerate() {
-                        for &idx in &by_off[&off] {
-                            used[idx] = true;
-                            first_pos = first_pos.min(items[idx].pos);
-                            min_align = min_align.min(items[idx].align);
-                            run_indices.push((lane as u32, idx));
+                    let mut min_item = items[cluster[0]];
+                    let mut found_lo_item = false;
+                    for &idx in &cluster {
+                        used[idx] = true;
+                        first_pos = first_pos.min(items[idx].pos);
+                        min_align = min_align.min(items[idx].align);
+                        if items[idx].byte_off == lo && (!found_lo_item || items[idx].pos < min_item.pos) {
+                            min_item = items[idx];
+                            found_lo_item = true;
                         }
                     }
 
-                    let min_off = run_offs[0];
-                    let min_item = items[by_off[&min_off][0]];
                     let mut pre_insts: Vec<u32> = Vec::new();
-
                     // Obtain an offset SSA value valid strictly before `first_pos`.
-                    let load_off_v = match min_item.base {
-                        None => self.i32(min_off),
+                    let load_off_v = match seed.base {
+                        None => self.i32(lo),
                         Some(base_v) => {
-                            let off_ready = match min_item.off_v {
-                                V::Inst(oid) => def_in_block
-                                    .get(&oid)
-                                    .is_none_or(|&dpos| dpos < first_pos),
-                                _ => true,
-                            };
+                            let off_ready = found_lo_item
+                                && match min_item.off_v {
+                                    V::Inst(oid) => def_in_block
+                                        .get(&oid)
+                                        .is_none_or(|&dpos| dpos < first_pos),
+                                    _ => true,
+                                };
                             if off_ready {
                                 min_item.off_v
-                            } else if min_off == 0 {
+                            } else if lo == 0 {
                                 base_v
                             } else {
-                                let k = self.i32(min_off);
+                                let k = self.i32(lo);
                                 let add_id = self.insts.len() as u32;
                                 self.insts.push(Inst {
                                     ty: i32t,
@@ -311,16 +418,17 @@ impl Module {
                         }
                     };
 
-                    let mask_bits: u8 = match run_offs.len() {
+                    let mask_bits: u8 = match total_lanes {
+                        1 => 1,
                         2 => 3,
                         3 => 7,
                         4 => 15,
                         _ => unreachable!(),
                     };
-                    let eff_align: u32 = if min_item.base.is_none() {
-                        if run_offs.len() == 4 && min_off.is_multiple_of(16) {
+                    let eff_align: u32 = if seed.base.is_none() {
+                        if total_lanes == 4 && lo.is_multiple_of(16) {
                             16
-                        } else if run_offs.len() >= 2 && min_off.is_multiple_of(8) {
+                        } else if total_lanes >= 2 && lo.is_multiple_of(8) {
                             8
                         } else {
                             4
@@ -345,11 +453,12 @@ impl Module {
                     pre_insts.push(new_load_id);
                     insertions.entry(first_pos).or_default().extend(pre_insts);
 
-                    for (lane, idx) in run_indices {
+                    for &idx in &cluster {
                         let old_id = items[idx].id;
-                        if let Some(users) = extract0_users.get(&old_id) {
-                            for &uid in users {
-                                extract_rewrites.push((uid, new_load_id, lane));
+                        let lane_base = (items[idx].byte_off - lo) / 4;
+                        if let Some(users) = extract_users.get(&old_id) {
+                            for &(uid, src_lane) in users {
+                                extract_rewrites.push((uid, new_load_id, lane_base + src_lane));
                             }
                         }
                     }
@@ -537,5 +646,122 @@ mod tests {
         m.terminate(b0, Term::Ret);
 
         assert!(!m.coalesce_raw_buffer_loads(), "must not coalesce across rawBufferStore");
+    }
+
+    #[test]
+    fn coalesces_disjoint_or_offsets_and_rejects_ambiguous_or() {
+        let (mut m, b0, srv_h, rbl, rbs, base, _) = make_raw_srv_test_module();
+        let i32t = m.int(32);
+        let k139 = m.i32(139);
+        let k140 = m.i32(140);
+        let undef = m.undef(i32t);
+        let m1 = m.i8(1);
+        let m15 = m.i8(15);
+        let a4 = m.i32(4);
+        let k4 = m.i32(4);
+        let k8 = m.i32(8);
+        let k12 = m.i32(12);
+
+        // `aligned = base << 4` has low 4 bits proven zero -> `aligned | 4/8/12` == `+4/+8/+12`.
+        let aligned = m.bin(b0, Bin::Shl, base, k4);
+        let o4 = m.bin(b0, Bin::Or, aligned, k4);
+        let o8 = m.bin(b0, Bin::Or, aligned, k8);
+        let o12 = m.bin(b0, Bin::Or, aligned, k12);
+        let r0 = m.call(b0, rbl, vec![k139, srv_h, aligned, undef, m1, a4]);
+        let r4 = m.call(b0, rbl, vec![k139, srv_h, o4, undef, m1, a4]);
+        let r8 = m.call(b0, rbl, vec![k139, srv_h, o8, undef, m1, a4]);
+        let r12 = m.call(b0, rbl, vec![k139, srv_h, o12, undef, m1, a4]);
+        let (v0, v4, v8, v12) = (
+            m.extract(b0, r0, 0),
+            m.extract(b0, r4, 0),
+            m.extract(b0, r8, 0),
+            m.extract(b0, r12, 0),
+        );
+        m.call(b0, rbs, vec![k140, srv_h, a4, undef, v0, v4, v8, v12, m15, a4]);
+        m.terminate(b0, Term::Ret);
+
+        assert!(m.coalesce_raw_buffer_loads());
+        m.drop_dead_insts();
+        let loads: Vec<i64> = m.blocks[b0]
+            .body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => {
+                    m.int_value(args[4])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, vec![15], "disjoint shl+or loads must coalesce into 1 Load4");
+
+        // Negative control: `base | 4` with arbitrary unknown `base` must NOT coalesce with `base`.
+        let (mut m2, b2, srv2, rbl2, rbs2, base2, _) = make_raw_srv_test_module();
+        let i32t2 = m2.int(32);
+        let k139_2 = m2.i32(139);
+        let k140_2 = m2.i32(140);
+        let undef2 = m2.undef(i32t2);
+        let m1_2 = m2.i8(1);
+        let m15_2 = m2.i8(15);
+        let a4_2 = m2.i32(4);
+        let amb_or = m2.bin(b2, Bin::Or, base2, a4_2);
+        let ra = m2.call(b2, rbl2, vec![k139_2, srv2, base2, undef2, m1_2, a4_2]);
+        let rb = m2.call(b2, rbl2, vec![k139_2, srv2, amb_or, undef2, m1_2, a4_2]);
+        let (va, vb) = (m2.extract(b2, ra, 0), m2.extract(b2, rb, 0));
+        m2.call(b2, rbs2, vec![k140_2, srv2, a4_2, undef2, va, vb, va, vb, m15_2, a4_2]);
+        m2.terminate(b2, Term::Ret);
+        assert!(!m2.coalesce_raw_buffer_loads(), "ambiguous Bin::Or must not coalesce");
+    }
+
+    #[test]
+    fn coalesces_multilane_and_subsumed_overlapping_loads() {
+        let (mut m, b0, srv_h, rbl, rbs, base, _) = make_raw_srv_test_module();
+        let i32t = m.int(32);
+        let k139 = m.i32(139);
+        let k140 = m.i32(140);
+        let undef = m.undef(i32t);
+        let m1 = m.i8(1);
+        let m3 = m.i8(3);
+        let m15 = m.i8(15);
+        let a4 = m.i32(4);
+        let k8 = m.i32(8);
+
+        // Load2 at base+0, duplicate scalar Load1 at base+0, and adjacent scalar Load1 at base+8 -> single Load3!
+        let r01 = m.call(b0, rbl, vec![k139, srv_h, base, undef, m3, a4]);
+        let r0_dup = m.call(b0, rbl, vec![k139, srv_h, base, undef, m1, a4]);
+        let o8 = m.bin(b0, Bin::Add, base, k8);
+        let r2 = m.call(b0, rbl, vec![k139, srv_h, o8, undef, m1, a4]);
+        let (v0, v1, v0d, v2) = (
+            m.extract(b0, r01, 0),
+            m.extract(b0, r01, 1),
+            m.extract(b0, r0_dup, 0),
+            m.extract(b0, r2, 0),
+        );
+        m.call(b0, rbs, vec![k140, srv_h, a4, undef, v0, v1, v0d, v2, m15, a4]);
+        m.terminate(b0, Term::Ret);
+
+        assert!(m.coalesce_raw_buffer_loads());
+        m.drop_dead_insts();
+        let loads: Vec<i64> = m.blocks[b0]
+            .body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => {
+                    m.int_value(args[4])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, vec![7], "Load2(+0) + dup Load1(+0) + Load1(+8) must merge into 1 Load3");
+        let lanes: Vec<u32> = [v0, v1, v0d, v2]
+            .into_iter()
+            .map(|v| match v {
+                V::Inst(id) => match m.insts[id as usize].op {
+                    Op::Extract(_, lane) => lane,
+                    _ => panic!("expected Extract"),
+                },
+                _ => panic!("expected Inst"),
+            })
+            .collect();
+        assert_eq!(lanes, vec![0, 1, 0, 2]);
     }
 }

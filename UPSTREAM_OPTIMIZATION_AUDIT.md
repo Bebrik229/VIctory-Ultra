@@ -845,6 +845,34 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - `A` (`target-base-p11a`, P11A): median `29.90 FPS` (mean `29.58`), p50 `33.31 ms`, p99 `62.83 ms`, 1% low `13.46 FPS`, prep `17.89 ms`, `victory-submit` worked `22.13 ms`, `stood_thin` `7.49 ms`, copyback `8.28 ms`, reaper drop `30.41 ms`, PCIe RX/TX `4,248.9 / 663.9 MB/s`.
   - `B` (`P11B`): median **`30.80 FPS` (`+0.90 FPS`)**, mean **`30.71 FPS` (`+1.13 FPS`, `-1.27 ms/f`)**, p50 **`32.70 ms` (`-0.61 ms`)**, p99 **`62.00 ms` (`-0.83 ms`)**, 1% low **`14.11 FPS` (`+0.65 FPS`)**, prep **`16.36 ms` (`-1.53 ms`, 3/3 faster)**, `victory-submit` worked **`21.16 ms` (`-0.97 ms`, 3/3 faster)**, `stood_thin` **`7.00 ms` (`-0.50 ms`)**, copyback **`7.83 ms` (`-0.45 ms`)**, reaper drop **`28.14 ms` (`-2.28 ms`)**, `sync_heaps` wait **`0.00 ms`**, PCIe RX/TX **`3,971.6 / 615.6 MB/s` (`-277 / -48 MB/s`)**, PSNR/ROI `OK` 3/3.
 
+---
+
+## 28. Batch P11C — Shader Finite-Bound / `nan_guard` / Shift-Pair / Disjoint-OR Multi-Lane `vec_load` Pass (`VICTORY_OPT_P11C`)
+
+### Engineering Changes
+1. **`VICTORY_OPT_P11C=1` (default ON unless `0`) & `VICTORY_HOIST_LOOPS_ONLY` (opt-in `=1`, default OFF) (`crates/victory-shader/src/emit/mod.rs`, `crates/victory-gpu/src/shader_cache.rs`):**
+   - Fingerprinted both flags in `translation_fingerprint()` and keyed both in `shader_cache.rs`.
+   - Kept `VICTORY_HOIST_LOOPS_ONLY` OFF by default after 25-shader analysis showed disabling acyclic hoisting duplicated `t251` loads across sibling branches (`+93` `rbl` on `34fb51b8`/`d9978c76`/`f0c91b4d`/`2dc364df`).
+2. **NaN-Sound Finite Bound Propagation, Shift-Pair Folds & `legacy_mul` Downgrade (`crates/victory-shader/src/emit/bitcode/opt.rs`):**
+   - Extended `is_nonneg_f32_depth` (`Exp`, `Sqrt`, `Rsqrt`, `FMax`, `FMin`, `FAdd`, `FMul`, `FMad`, `Select`, `Bitcast`).
+   - Added NaN-sound `positive_lower_bound_f32` (requiring bounded partner for `FAdd`/`FMad`; `FMax` is NaN-proof via DXIL `maxNum`), `upper_bound_f32` (`FMin` NaN-proof via `minNum`; `Saturate` -> `1.0`; `Cos/Sin/Frac` requiring `bounded`), and tight `uitofp_bits` (`And`/`LShr` bit width).
+   - Wired `Rcp(23)`, `Sqrt(24)`, `Rsqrt(25)`, `Exp(21)` (`upper_bound <= 125.0`), and `uitofp_bits` into `bounded()`.
+   - Added `(x << s) >>u s -> x & (all >> s)` and `(x >>u s) << s -> x & !((1 << s) - 1)` shift-pair folds.
+   - Upgraded `Op::Select` `legacy_mul` fold to unwrap 1-sided `fadd(fmul(ma, mb), +0.0)`, handle finite non-zero constants, and downgrade 2-sided `(ma==0)||(mb==0)` guards to 1-sided when one factor is proven finite (preserving `0.0 * -Inf = 0.0` for `pow(0, 0) = 1`).
+3. **FP32 `nan_guard_ex` & Bounded `scrub_nan` Elision (`crates/victory-shader/src/emit/lower.rs`):**
+   - Skips `scrub_nan` when `bounded(f, 12).is_some()` (`0` insts).
+   - Replaces 11-instruction integer+bitcast `nan_guard` on `EXPORT_CLAMP` with 2-instruction FP32 `FMax(FMin(f, 65504), -65504)` when scrubbed (or `0` insts when `bounded <= 15.0`) and 4-instruction `fcmp uno + select + FMin + FMax` when unscrubbed (100% bit-exact for all $2^{32}$ floats).
+4. **Expanded Multi-Lane & Disjoint-OR `vec_load` Coalescing (`crates/victory-shader/src/emit/bitcode/vec_load.rs`):**
+   - Raised `MAX_WINDOW` `48 -> 128` under `opt_p11c_on()`, added `known_zero_bits_u32` + disjoint `Bin::Or` constant offset decomposition, and generalized coalescing across `mask ∈ {1, 3, 7, 15}` (merging `Load2+Load1 -> Load3`, `Load2+Load2 -> Load4`, and eliminating duplicate/subsumed overlapping loads across all `Extract(_, 0..4)` users).
+
+### Verification & Observed Results
+- **Unit & RTX 5070 Hardware GPU Tests:** `cargo test -p victory-shader --lib` 7/7 PASS (including hardware GPU test `p9_legacy_mul_saturate_fmax_fmin_and_f32tof16_hw_gpu`, 5 `vec_load::tests`, `p11c_finite_bounds_shift_pairs_and_legacy_mul_downgrade`); `cargo test -p victory-gpu --lib -- shader_cache::tests` 3/3 PASS.
+- **25 Hot GTA VI Shaders (`dxil.dll`):** 25/25 VALID; `-1,268` DXIL insts (`-1,385` shifts, `-70` `nanG`; top PS `2af15279 -392`, `19acd330 -396`, `b3d05023 -393`, `mesh_ff2afa5e -99`).
+- **Fresh Exact-Bench Cache Warm (`E:\victory-perf\cache-p11c`):** `3,699/3,699` pipelines made & stored (`0` failed/bad), `host-pipelines-sdk619.bin = 158.8 MB` (`-1.3 MB` vs P11A's `160.1 MB`).
+- **Live Native 1440p `--release` Verification (`p11c2-ab-B1`, `Scale=1.0`, `Settle=60`, `Measure=45`, `q=0`, `rustc_max=0`, `exit=0x00000000`, `drops=0.000`, PNG visually verified 100% lossless via `read_file`, PSNR/ROI `19.8 / 28.1 dB OK`):**
+  - `P11C (B1)`: **`33.30 FPS`** (vs P11B 3-run median `30.20 FPS`), p50 **`30.57 ms`** (vs `33.00 ms`), p99 **`58.89 ms`** (vs `63.63 ms`), 1% low **`14.79 FPS`** (vs `13.76`), SM **`85.1%`** (vs `88.4%`), MEM **`11.6%`** (vs `15.6%`, `-25.6%` VRAM BW), `142.3 W`, `bound=CPU-READBACK` (`gpu_busy=87%`, `starved_by_submit=2.8 ms`). Full multi-pair A/B will be run after runtime Batch P11D on top of `cache-p11c`.
+
+
 
 
 

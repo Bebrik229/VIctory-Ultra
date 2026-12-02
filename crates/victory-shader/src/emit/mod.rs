@@ -517,6 +517,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
         | (u16::from(opt_p10_on()) << 15);
     out.extend_from_slice(&p4_bits.to_le_bytes());
     out.push(u8::from(opt_vec_load_on()));
+    out.push(u8::from(opt_p11c_on()) | (u8::from(opt_hoist_loops_only()) << 1));
     if let Some(lay) = slot_remap_dyn_layout() {
         out.push(1);
         out.extend_from_slice(&lay.virt_base.to_le_bytes());
@@ -641,6 +642,31 @@ pub fn opt_vec_load_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_VEC_LOAD").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_OPT_P11C` (default on unless `0`): bit-exact Blackwell shader pass:
+/// FP32 `FMNMX` `scrub_nan`+`nan_guard` fusion, extended `bounded`/`Rcp`/`Rsqrt`/`Sqrt`/`Exp`
+/// finite-value analysis + one-sided `legacy_mul` unwrap/downgrade, `(x<<k)>>k` shift-pair
+/// masking, and multi-lane / `Bin::Or` / subsuming `rawBufferLoad` coalescing.
+pub fn opt_p11c_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_P11C.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P11C").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_HOIST_LOOPS_ONLY` (opt-in `=1`, default off): `Lower::hoist_block` only
+/// hoists descriptor handles out of natural loops, keeping acyclic branch handles
+/// local (provenance: `re/phase4-blackwell` `27fc5b67`).
+pub fn opt_hoist_loops_only() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOIST_LOOPS_ONLY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOIST_LOOPS_ONLY").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -660,6 +686,8 @@ thread_local! {
     pub(crate) static TEST_OPT_P9: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P10: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_VEC_LOAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_P11C: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_HOIST_LOOPS_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant

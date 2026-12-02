@@ -514,6 +514,10 @@ struct Lower<'a> {
     /// (empty otherwise): handles and stride words of a descriptor are made
     /// at the end of the block that loaded it ([`Self::hoist_block`]).
     idom: Vec<usize>,
+    /// Natural loop nesting depth per IR block (populated alongside `idom` when
+    /// `VICTORY_HOIST_LOOPS_ONLY=1` so acyclic branch handles are not hoisted
+    /// into entry block 0).
+    loop_depth: Vec<u32>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2060,6 +2064,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             idom: Vec::new(),
+            loop_depth: Vec::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -2816,6 +2821,46 @@ impl<'a> Lower<'a> {
                 index[b] = n;
             }
             self.idom = crate::ir::idoms(&p.blocks, &order, &index);
+            if super::opt_hoist_loops_only() {
+                self.loop_depth = vec![0u32; p.blocks.len()];
+                let mut by_header: HashMap<usize, Vec<usize>> = HashMap::new();
+                for &b in &order {
+                    let succs: [Option<usize>; 2] = match p.blocks[b].exit {
+                        crate::ir::Exit::Jump(t) => [Some(t), None],
+                        crate::ir::Exit::Branch { taken, not_taken } => [Some(taken), Some(not_taken)],
+                        _ => [None, None],
+                    };
+                    for s in succs.into_iter().flatten() {
+                        if self.dominates(s, b) {
+                            by_header.entry(s).or_default().push(b);
+                        }
+                    }
+                }
+                for (h, latches) in by_header {
+                    let mut in_loop = vec![false; p.blocks.len()];
+                    in_loop[h] = true;
+                    let mut work = Vec::new();
+                    for l in latches {
+                        if !in_loop[l] {
+                            in_loop[l] = true;
+                            work.push(l);
+                        }
+                    }
+                    while let Some(u) = work.pop() {
+                        for &pred in &p.blocks[u].preds {
+                            if !in_loop[pred] {
+                                in_loop[pred] = true;
+                                work.push(pred);
+                            }
+                        }
+                    }
+                    for (b, &m) in in_loop.iter().enumerate() {
+                        if m {
+                            self.loop_depth[b] += 1;
+                        }
+                    }
+                }
+            }
         }
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
@@ -4445,6 +4490,9 @@ impl<'a> Lower<'a> {
     /// reaching the title's bloom, blur or upscaler spreads into black patches in history.
     fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
+            return f;
+        }
+        if super::opt_p11c_on() && self.s.m.bounded(f, 12).is_some() {
             return f;
         }
         // |f| >= inf, unordered: true for NaN (all payloads) and ±inf.
@@ -8631,6 +8679,10 @@ impl<'a> Lower<'a> {
     }
 
     fn nan_guard(&mut self, f: V, strict: bool) -> V {
+        self.nan_guard_ex(f, strict, false)
+    }
+
+    fn nan_guard_ex(&mut self, f: V, strict: bool, scrubbed: bool) -> V {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")) {
             return f;
@@ -8639,6 +8691,39 @@ impl<'a> Lower<'a> {
         // -65504.0), which the console stores as they are.
         if !strict && !nan_guard_stores() {
             return f;
+        }
+        let clamp = strict && EXPORT_CLAMP.with(|c| c.get());
+        if super::opt_p11c_on() {
+            if scrubbed {
+                // `scrub_nan` already mapped every NaN and ±Inf to 0.0, so `f` is guaranteed finite.
+                if !clamp {
+                    return f;
+                }
+                if self.s.m.bounded(f, 12).is_some_and(|b| b <= 15.0) {
+                    return f;
+                }
+                let pos = self.s.m.f32(65504f32.to_bits());
+                let neg = self.s.m.f32((-65504f32).to_bits());
+                let hi = self.binary(36, f, pos); // FMin(f, +65504)
+                return self.binary(35, hi, neg); // FMax(hi, -65504)
+            }
+            if clamp {
+                if self.s.m.bounded(f, 12).is_some_and(|b| b <= 15.0) {
+                    return f;
+                }
+                // Bit-exact 4-inst FP32 clamp: NaN -> 0.0, ±Inf or |f|>65504 -> ±65504.
+                let c = self.cur;
+                let zero = self.s.m.f32(0);
+                let is_nan = self.s.m.cmp(c, pred::UNO, f, f);
+                let f0 = self.s.m.select(c, is_nan, zero, f);
+                let pos = self.s.m.f32(65504f32.to_bits());
+                let neg = self.s.m.f32((-65504f32).to_bits());
+                let hi = self.binary(36, f0, pos);
+                return self.binary(35, hi, neg);
+            }
+            if self.s.m.bounded(f, 12).is_some() {
+                return f;
+            }
         }
         let c = self.cur;
         let bits = self.as_int(f);
@@ -8655,7 +8740,6 @@ impl<'a> Lower<'a> {
         // are held at ±65504 too. The host turns them into infinities in f16 targets;
         // later passes make NaNs of those (black holes in bright light), and once they
         // reach the exposure average the whole picture goes black.
-        let clamp = strict && EXPORT_CLAMP.with(|c| c.get());
         let inf = if clamp {
             let past = self.s.m.i32(65504f32.to_bits());
             let big = self.s.m.cmp(c, pred::IUGT, abs, past);
@@ -9202,6 +9286,11 @@ impl<'a> Lower<'a> {
             || load.0 == self.cur_ir
             || self.x.res.waterfall.loads.contains(&load)
             || !self.dominates(load.0, self.cur_ir)
+        {
+            return self.cur;
+        }
+        if !self.loop_depth.is_empty()
+            && self.loop_depth[self.cur_ir] <= self.loop_depth[load.0]
         {
             return self.cur;
         }
@@ -12594,11 +12683,12 @@ impl<'a> Lower<'a> {
                 self.nan_meter(v, guard, if float { 0 } else { 1 });
             }
             // (`VICTORY_NAN_SCRUB` on by default; `VICTORY_NAN_GUARD_STORES=1` only)
+            let scrubbed = nan_scrub();
             let vals: Vec<V> = vals
                 .into_iter()
                 .map(|v| {
                     let v = self.scrub_nan(v);
-                    self.nan_guard(v, false)
+                    self.nan_guard_ex(v, false, scrubbed)
                 })
                 .collect();
             let h = self.handle(site, src, false, props)?;
@@ -14065,8 +14155,9 @@ impl<'a> Lower<'a> {
             if target {
                 self.nan_meter(x, None, 2);
             }
-            let x = if colour && comp == 9 { self.scrub_nan(x) } else { x };
-            let x = if target { self.nan_guard(x, true) } else { x };
+            let scrubbed = colour && comp == 9 && nan_scrub();
+            let x = if scrubbed { self.scrub_nan(x) } else { x };
+            let x = if target { self.nan_guard_ex(x, true, scrubbed) } else { x };
             let sig = if primitive { id as u32 } else { self.sig_id(false, id) };
             let mut args = vec![
                 self.s.m.i32(sig),
