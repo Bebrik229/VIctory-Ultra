@@ -214,12 +214,46 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Virtual slot index where multi-bank dynamic descriptor tables begin under
+/// `VICTORY_SLOT_REMAP=1` (shared single source of truth with `victory-gpu`'s
+/// `HostHeap` / `RemapTable`).
+pub const REMAP_TITLE_VIRT_CAP: u32 = 1_310_720;
+/// Portable D3D12 Tier 1/2 shader-visible descriptor heap size cap (NVIDIA = 1M).
+pub const PORTABLE_VIEWS: u32 = 1_000_000;
+
+/// Dynamic descriptor slots per heap bank under `VICTORY_SLOT_REMAP=1`.
+pub const fn remap_dyn_per_bank(banks: usize) -> u32 {
+    match banks {
+        0 | 1 => 475_711,
+        2 => 393_216,
+        _ => 262_144,
+    }
+}
+
+/// Static virtual-to-physical mapping of dynamic descriptor tables under
+/// `VICTORY_SLOT_REMAP=1`: every virtual slot
+/// `v = virt_base + b * dyn_per_bank + d` (`0 <= b < banks`, `0 <= d < dyn_per_bank`)
+/// maps deterministically to physical slot `title_cap + d`, with out-of-range
+/// virtual indices clamped to `null_slot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotRemapDynLayout {
+    pub virt_base: u32,
+    pub title_cap: u32,
+    pub dyn_per_bank: u32,
+    pub banks: u32,
+    pub null_slot: u32,
+}
+
 #[cfg(test)]
 thread_local! {
     /// For a test's thread alone.
     pub(crate) static SLOT_REMAP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// For a test's thread alone: [`fast_wave_base`].
     pub(crate) static FAST_WAVE_BASE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`direct_cbv_tables`].
+    pub(crate) static DIRECT_CBV_TABLES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`heap_banks`].
+    pub(crate) static HEAP_BANKS_HERE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether translated shaders remap virtual view-heap indices through the host's
@@ -231,6 +265,60 @@ pub fn slot_remap() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_REMAP").is_some_and(|v| v == "1"))
+}
+
+/// Number of shader-visible CBV/SRV/UAV descriptor heap banks under
+/// `VICTORY_SLOT_REMAP=1` (`VICTORY_HEAP_BANKS`, default `2`, clamped `1..=3`).
+pub fn heap_banks() -> usize {
+    #[cfg(test)]
+    if let Some(b) = HEAP_BANKS_HERE.get() {
+        return b.clamp(1, 3);
+    }
+    static BANKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BANKS.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_BANKS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 3)
+    })
+}
+
+/// (`VICTORY_DIRECT_CBV_TABLES`, default on unless `0`) Under `VICTORY_SLOT_REMAP=1`,
+/// computes physical heap indices directly with uniform integer ALU for descriptor
+/// tables whose `TableGroup` contains a CBV (always snapshotted into the deterministic
+/// dynamic remap region `[REMAP_TITLE_VIRT_CAP, REMAP_TITLE_VIRT_CAP + banks * dyn_per_bank)`),
+/// eliminating `t251` global memory loads on ~78% of all remapped descriptors.
+pub fn direct_cbv_tables() -> bool {
+    #[cfg(test)]
+    if let Some(v) = DIRECT_CBV_TABLES_HERE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_CBV_TABLES").is_none_or(|v| v != "0"))
+}
+
+/// Active dynamic-table remap geometry when [`direct_cbv_tables`] and
+/// [`slot_remap`] are both enabled on a capped (`< PORTABLE_VIEWS`, `raw_views == 0`)
+/// host heap; `None` otherwise.
+pub fn slot_remap_dyn_layout() -> Option<SlotRemapDynLayout> {
+    if !direct_cbv_tables() || !slot_remap() || raw_views() != 0 {
+        return None;
+    }
+    let null_slot = view_heap_limit();
+    if null_slot == 0 || null_slot >= PORTABLE_VIEWS {
+        return None;
+    }
+    let banks = heap_banks();
+    let dyn_per_bank = remap_dyn_per_bank(banks);
+    let title_cap = null_slot.checked_sub(dyn_per_bank)?;
+    Some(SlotRemapDynLayout {
+        virt_base: REMAP_TITLE_VIRT_CAP,
+        title_cap,
+        dyn_per_bank,
+        banks: banks as u32,
+        null_slot,
+    })
 }
 
 /// (`VICTORY_FAST_WAVE_BASE`, on unless `0`) Derives `wave_base` in registers without LDS or
@@ -625,38 +713,79 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        self.heap_handle_ex(block, index, sampler, nonuniform, props, bounded, false)
+    }
+
+    /// [`Shader::heap_handle_at`]; `direct_dyn`: descriptor comes from a `RootType::Table`
+    /// that contains a CBV, which `draw.rs::TableGroup::snapshot_required` always places
+    /// into the deterministic multi-bank dynamic remap region under `VICTORY_SLOT_REMAP=1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn heap_handle_ex(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        bounded: bool,
+        direct_dyn: bool,
+    ) -> V {
         // Virtual-to-physical descriptor remap via Root SRV t<SLOT_REMAP>
-        // (`VICTORY_SLOT_REMAP=1`): virtual indices up to `SLOT_REMAP_COUNT`
-        // map to physical indices inside the host's GPU heap.
+        // (`VICTORY_SLOT_REMAP=1`), or direct uniform ALU for `direct_dyn` tables
+        // (`VICTORY_DIRECT_CBV_TABLES=1`).
         let remapped = !sampler && !bounded && slot_remap();
         let index = if remapped {
-            let i32t = self.t.i32;
-            let vmax = self.m.i32(SLOT_REMAP_COUNT - 1);
-            let v_idx = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, vmax]);
-            self.m.tag(v_idx, Tag::Clamp);
-            let two = self.m.i32(2);
-            let byte = self.m.bin(block, Bin::Shl, v_idx, two);
-            let remap_h = self.root_srv_handle(SLOT_REMAP);
-            let iu = self.m.undef(i32t);
-            let mask = self.m.i8(1);
-            let align = self.m.i32(4);
-            let r = self.op(
-                block,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                self.t.res_ret,
-                139,
-                &[remap_h, byte, iu, mask, align],
-            );
-            let f = self.m.extract(block, r, 0);
-            self.m.cast(block, Cast::Bitcast, f, i32t)
+            if direct_dyn
+                && let Some(lay) = slot_remap_dyn_layout()
+            {
+                let vbase = self.m.i32(lay.virt_base);
+                let total = self.m.i32(lay.dyn_per_bank * lay.banks);
+                let tcap = self.m.i32(lay.title_cap);
+                let null = self.m.i32(lay.null_slot);
+                let off = self.m.bin(block, Bin::Sub, index, vbase);
+                let ok = self.m.cmp(block, super::bitcode::pred::IULT, off, total);
+                let loc = if lay.banks <= 1 {
+                    off
+                } else if lay.dyn_per_bank.is_power_of_two() {
+                    let mask = self.m.i32(lay.dyn_per_bank - 1);
+                    self.m.bin(block, Bin::And, off, mask)
+                } else {
+                    let dpb = self.m.i32(lay.dyn_per_bank);
+                    let ge = self.m.cmp(block, super::bitcode::pred::IUGE, off, dpb);
+                    let wrapped = self.m.bin(block, Bin::Sub, off, dpb);
+                    self.m.select(block, ge, wrapped, off)
+                };
+                let phys = self.m.bin(block, Bin::Add, tcap, loc);
+                self.m.select(block, ok, phys, null)
+            } else {
+                let i32t = self.t.i32;
+                let vmax = self.m.i32(SLOT_REMAP_COUNT - 1);
+                let v_idx = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, vmax]);
+                self.m.tag(v_idx, Tag::Clamp);
+                let two = self.m.i32(2);
+                let byte = self.m.bin(block, Bin::Shl, v_idx, two);
+                let remap_h = self.root_srv_handle(SLOT_REMAP);
+                let iu = self.m.undef(i32t);
+                let mask = self.m.i8(1);
+                let align = self.m.i32(4);
+                let r = self.op(
+                    block,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.t.res_ret,
+                    139,
+                    &[remap_h, byte, iu, mask, align],
+                );
+                let f = self.m.extract(block, r, 0);
+                self.m.cast(block, Cast::Bitcast, f, i32t)
+            }
         } else {
             index
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        // (the raw twins of buffer views lie past it: such an index comes bounded; entries in
-        // `SLOT_REMAP` are already bounded by `null <= VIEW_LIMIT`)
-        let limit = if bounded || (remapped && fast_wave_base()) {
+        // (the raw twins of buffer views lie past it: such an index comes bounded; every entry
+        // in `SLOT_REMAP` and every `direct_dyn` result is guaranteed `<= null_slot == VIEW_LIMIT`)
+        let limit = if bounded || remapped {
             0
         } else {
             VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)

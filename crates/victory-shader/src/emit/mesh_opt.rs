@@ -1003,6 +1003,24 @@ pub(super) fn find_mesh_alloc(
     if !empty_safe {
         return None;
     }
+    // Reject only if `dom_b` is actually INSIDE a natural loop (not merely
+    // dominated by an earlier loop's header that exits before `dom_b`).
+    let mut cfg_preds: Vec<Vec<usize>> = vec![Vec::new(); p.blocks.len()];
+    for (b, exit) in st.exits.iter().enumerate() {
+        match *exit {
+            LaneExit::Jump(t) => cfg_preds[t].push(b),
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => {
+                cfg_preds[taken].push(b);
+                if not_taken != taken {
+                    cfg_preds[not_taken].push(b);
+                }
+            }
+            LaneExit::End => {}
+            LaneExit::Indirect => return None,
+        }
+    }
     for (b, exit) in st.exits.iter().enumerate() {
         let targets: [Option<usize>; 2] = match *exit {
             LaneExit::Jump(t) => [Some(t), None],
@@ -1014,7 +1032,24 @@ pub(super) fn find_mesh_alloc(
         };
         for t in targets.into_iter().flatten() {
             if idom_dominates(idom, t, b) && idom_dominates(idom, t, dom_b) {
-                return None;
+                if dom_b == t || dom_b == b {
+                    return None;
+                }
+                let mut in_loop = vec![false; p.blocks.len()];
+                in_loop[t] = true;
+                in_loop[b] = true;
+                let mut work = vec![b];
+                while let Some(u) = work.pop() {
+                    for &pred in &cfg_preds[u] {
+                        if !in_loop[pred] {
+                            in_loop[pred] = true;
+                            if pred == dom_b {
+                                return None;
+                            }
+                            work.push(pred);
+                        }
+                    }
+                }
             }
         }
     }

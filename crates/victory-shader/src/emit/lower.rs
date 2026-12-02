@@ -776,11 +776,13 @@ pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         if st.wide.contains(&d) && !st.host_wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
+        // blocks reachable from the lane branch that do not strictly post-dominate it
+        // (a loop latch `d` reached via a back-edge is in its own region: lanes that left
+        // the loop do not run `d` again).
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || (pdom[d][b / 64] >> (b % 64) & 1 == 1 && b != d) {
                 continue;
             }
             seen[b] = true;
@@ -8771,6 +8773,32 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// Whether every descriptor leaf of `src` comes from a `RootType::Table`
+    /// whose root parameter contains a CBV (`TableGroup::has_cbv == true`), which
+    /// `draw.rs::TableGroup::snapshot_required` always places in the deterministic
+    /// multi-bank dynamic remap region under `VICTORY_SLOT_REMAP=1`.
+    fn is_direct_dyn_table(&self, src: &Source) -> bool {
+        let leaves = src.leaves();
+        !leaves.is_empty()
+            && leaves.iter().all(|leaf| {
+                let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                    return false;
+                };
+                let Some(a) = self.scalar.get(load) else {
+                    return false;
+                };
+                let Some(rp) = self.x.native.layout.get(a.param) else {
+                    return false;
+                };
+                rp.root == RootType::Table
+                    && self.x.native.used.iter().any(|u| {
+                        u.root == RootType::Table
+                            && u.kind == ResourceType::Cbv
+                            && u.slot == rp.slot
+                    })
+            })
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -8779,6 +8807,7 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        let direct_dyn = !sampler && self.is_direct_dyn_table(src);
         match src {
             Source::Loaded { load, first } => {
                 let at = self.hoist_block(*load);
@@ -8792,7 +8821,7 @@ impl<'a> Lower<'a> {
                     // A waterfall loop's load at the first lane's offset reads
                     // each lane's own entry (see `resource::Waterfall`).
                     let per_lane = l.x.res.waterfall.loads.contains(load);
-                    Ok(l.s.heap_handle_at(l.cur, index, sampler, per_lane, props, bounded))
+                    Ok(l.s.heap_handle_ex(l.cur, index, sampler, per_lane, props, bounded, direct_dyn))
                 })?;
                 self.handles.insert(key, h);
                 Ok(h)
@@ -8841,7 +8870,7 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.s.heap_handle_ex(self.cur, index, sampler, false, props, bounded, direct_dyn))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8860,7 +8889,7 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.s.heap_handle_ex(self.cur, index, sampler, false, props, bounded, direct_dyn))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -8868,7 +8897,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                Ok(self.s.heap_handle_ex(self.cur, index, sampler, true, props, bounded, direct_dyn))
             }
         }
     }
@@ -10327,8 +10356,9 @@ impl<'a> Lower<'a> {
             "v_permlane16_b32" | "v_permlanex16_b32" => {
                 // RDNA2 ISA 12.12: each nibble of {src2, src1} selects a lane
                 // in this row of 16, or the other row of the same 32-lane half.
-                // OP_SEL[0:1] are fetch-inactive and bound-control, not half selects.
-                if v.abs != 0 || v.neg != 0 || v.opsel & !3 != 0 {
+                // OP_SEL[0:1] are fetch-inactive and bound-control; OP_SEL[2:3] select
+                // nothing in a 32-bit operation (`CS_Tree_BatchCull` sets bit 3).
+                if v.abs != 0 || v.neg != 0 {
                     return Err("permlane input modifiers");
                 }
                 self.cross_lane(false)?;

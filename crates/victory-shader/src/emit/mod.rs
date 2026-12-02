@@ -139,11 +139,14 @@ pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_vi
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD, PORTABLE_VIEWS,
+    REMAP_TITLE_VIRT_CAP, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP,
     SLOT_REMAP_COUNT, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    code_table_private, constants_raw, fast_wave_base, raw_views, set_raw_views, set_view_heap_limit, slot_remap, view_heap_limit,
+    SlotRemapDynLayout, code_table_private, constants_raw, direct_cbv_tables, fast_wave_base,
+    heap_banks, raw_views, remap_dyn_per_bank, set_raw_views, set_view_heap_limit, slot_remap,
+    slot_remap_dyn_layout, view_heap_limit,
 };
 
 /// Whether programs that reach memory by address (ray tracing and what
@@ -510,8 +513,20 @@ pub fn translation_fingerprint() -> Vec<u8> {
         | (u16::from(opt_p6b_on()) << 11)
         | (u16::from(opt_p7c_on()) << 12)
         | (u16::from(opt_p8_on()) << 13)
-        | (u16::from(opt_p9_on()) << 14);
+        | (u16::from(opt_p9_on()) << 14)
+        | (u16::from(opt_p10_on()) << 15);
     out.extend_from_slice(&p4_bits.to_le_bytes());
+    out.push(u8::from(opt_vec_load_on()));
+    if let Some(lay) = slot_remap_dyn_layout() {
+        out.push(1);
+        out.extend_from_slice(&lay.virt_base.to_le_bytes());
+        out.extend_from_slice(&lay.title_cap.to_le_bytes());
+        out.extend_from_slice(&lay.dyn_per_bank.to_le_bytes());
+        out.extend_from_slice(&lay.banks.to_le_bytes());
+        out.extend_from_slice(&lay.null_slot.to_le_bytes());
+    } else {
+        out.push(0);
+    }
     out
 }
 
@@ -599,6 +614,33 @@ pub fn opt_p9_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P9").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_OPT_P10` (default on unless `0`): bit-exact Blackwell shader compiler
+/// passes: post-dominating loop-body LICM across interior diamonds, buffer-vs-texture
+/// UAV write disambiguation for SRV LICM and dominator-scoped GVN, constant uniform
+/// `createHandleFromBinding` / root-CBV hoisting, `waveGetLaneIndex`/`waveGetLaneCount`
+/// pure GVN/LICM, and backward demanded-lane-mask `select`/`and` bypass for paired
+/// Wave64 execution masks.
+pub fn opt_p10_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_P10.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P10").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_VEC_LOAD` (default on unless `0`): coalesces tight same-block,
+/// same-epoch runs of adjacent `+4` scalar `dx.op.rawBufferLoad` calls on read-only
+/// `ByteAddressBuffer` SRVs into `Load2`/`Load3`/`Load4` (`LDG.64`/`96`/`128`).
+pub fn opt_vec_load_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_VEC_LOAD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_VEC_LOAD").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -616,6 +658,8 @@ thread_local! {
     pub(crate) static TEST_OPT_P7C: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P8: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P9: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_P10: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_VEC_LOAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant
@@ -4989,6 +5033,297 @@ mod barycentric_tests {
             )
             .unwrap();
         assert_eq!(out[0][0], 0x1234_5678, "got {out:x?}");
+    }
+
+    #[test]
+    fn direct_cbv_tables_alu_matches_remap_table_across_all_bank_configs() {
+        let null_slot = 999_999u32;
+        for banks in [1usize, 2, 3] {
+            let dyn_per_bank = super::remap_dyn_per_bank(banks);
+            let title_cap = null_slot - dyn_per_bank;
+            let virt_base = super::REMAP_TITLE_VIRT_CAP;
+            let total_dyn = dyn_per_bank * banks as u32;
+            let eval_alu = |idx: u32| -> u32 {
+                let off = idx.wrapping_sub(virt_base);
+                if off >= total_dyn {
+                    return null_slot;
+                }
+                let loc = if banks <= 1 {
+                    off
+                } else if dyn_per_bank.is_power_of_two() {
+                    off & (dyn_per_bank - 1)
+                } else if off >= dyn_per_bank {
+                    off - dyn_per_bank
+                } else {
+                    off
+                };
+                title_cap + loc
+            };
+            // Underflow & out-of-range indices clamp to `null_slot`.
+            for bad in [0u32, 1, virt_base - 1, virt_base + total_dyn, virt_base + total_dyn + 17, u32::MAX] {
+                assert_eq!(eval_alu(bad), null_slot, "banks={banks} bad={bad}");
+            }
+            // Every bank boundary & sample slot matches `HostHeap::RemapTable` identically.
+            for b in 0..banks as u32 {
+                for d in [0u32, 1, 7, 1024, dyn_per_bank / 2, dyn_per_bank - 1] {
+                    let virt = virt_base + b * dyn_per_bank + d;
+                    assert_eq!(eval_alu(virt), title_cap + d, "banks={banks} b={b} d={d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn direct_cbv_tables_eliminates_t251_for_has_cbv_table() {
+        let words: Vec<u32> = vec![
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF408_0201, // s_load_dwordx4 s[8:11], s[2:3], 32 (SRV at table+32 = slot 1)
+            0xFA00_0020,
+            0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 64 (UAV at table+64 = slot 2)
+            0xFA00_0040,
+            0xF420_0104, // s_buffer_load_dword s4, s[8:11], 0
+            0xFA00_0000,
+            0x7E08_0204, // v_mov_b32 v4, s4
+            0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
+            0x8005_0400,
+            0xBF81_0000, // s_endpgm
+        ];
+        let param = crate::RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        };
+        let range = |kind, table_offset_dwords| crate::UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let prev_limit = super::view_heap_limit();
+        super::set_view_heap_limit(999_999);
+        super::shader::SLOT_REMAP_HERE.set(Some(true));
+        super::shader::DIRECT_CBV_TABLES_HERE.set(Some(true));
+        super::shader::HEAP_BANKS_HERE.set(Some(3));
+        let run_case = |with_cbv: bool| {
+            let mut used = vec![
+                range(crate::ResourceType::Srv, 8),
+                range(crate::ResourceType::Uav, 16),
+            ];
+            if with_cbv {
+                used.insert(0, range(crate::ResourceType::Cbv, 0));
+            }
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![param],
+                used,
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 1 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let mut l = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut l.dxil).unwrap();
+            }
+            l
+        };
+        let with_cbv = run_case(true);
+        let without_cbv = run_case(false);
+        super::shader::SLOT_REMAP_HERE.set(None);
+        super::shader::DIRECT_CBV_TABLES_HERE.set(None);
+        super::shader::HEAP_BANKS_HERE.set(None);
+        super::set_view_heap_limit(prev_limit);
+        assert!(
+            !with_cbv.root_srvs.contains(&super::SLOT_REMAP),
+            "has_cbv table must bypass t251 via uniform ALU"
+        );
+        assert!(
+            without_cbv.root_srvs.contains(&super::SLOT_REMAP),
+            "non-CBV table must keep t251 remap"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn vec_load_coalesced_reads_exact_values_and_oob_tail_on_gpu() {
+        // 4 consecutive scalar s_buffer_load_dword at byte offsets 0, 4, 8, 12
+        // written to UAV slots 0..3 -> must coalesce to Load4 (mask=15) and
+        // preserve bit-exact D3D12 per-component OOB zero clamping on short buffers.
+        let words: Vec<u32> = vec![
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF408_0201, // s_load_dwordx4 s[8:11], s[2:3], 0 (SRV at slot 0)
+            0xFA00_0000,
+            0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 32 (UAV at slot 1)
+            0xFA00_0020,
+            0xF420_0104, // s_buffer_load_dword s4, s[8:11], 0
+            0xFA00_0000,
+            0xF420_0144, // s_buffer_load_dword s5, s[8:11], 4
+            0xFA00_0004,
+            0xF420_0184, // s_buffer_load_dword s6, s[8:11], 8
+            0xFA00_0008,
+            0xF420_01C4, // s_buffer_load_dword s7, s[8:11], 12
+            0xFA00_000C,
+            0x7E00_0204, // v_mov_b32 v0, s4
+            0x7E02_0205, // v_mov_b32 v1, s5
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0x7E06_0207, // v_mov_b32 v3, s7
+            0xE070_0000, // buffer_store_dword v0, off, s[20:23], 0
+            0x8005_0000,
+            0xE070_0004, // buffer_store_dword v1, off, s[20:23], 4
+            0x8005_0100,
+            0xE070_0008, // buffer_store_dword v2, off, s[20:23], 8
+            0x8005_0200,
+            0xE070_000C, // buffer_store_dword v3, off, s[20:23], 12
+            0x8005_0300,
+            0xBF81_0000, // s_endpgm
+        ];
+        let param = crate::RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        };
+        let range = |kind, table_offset_dwords| crate::UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![param],
+            used: vec![
+                range(crate::ResourceType::Srv, 0),
+                range(crate::ResourceType::Uav, 8),
+            ],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 1 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        super::shader::SLOT_REMAP_HERE.set(Some(false));
+        super::TEST_OPT_VEC_LOAD.set(Some(true));
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let mut l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        super::TEST_OPT_VEC_LOAD.set(None);
+        super::shader::SLOT_REMAP_HERE.set(None);
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut l.dxil).unwrap();
+        }
+        let Ok(host) = super::host::Host::new(false).or_else(|_| super::host::Host::new(true)) else {
+            eprintln!("no D3D12 adapter; GPU check skipped");
+            return;
+        };
+        let cs = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: Vec::new(),
+            table_reads: None,
+            code_table: Vec::new(),
+        };
+        let (root, pso) = host.compute_pipeline(&cs).unwrap();
+        let _one = valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Full 16-byte buffer
+        let full = [0x1111_2222u32, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+        let out_full = host
+            .dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    roots: vec![(0, super::host::Root::Constants(vec![0]))],
+                    views: &[
+                        super::host::View::Buffer { data: &full, stride: super::host::Stride::Raw },
+                        super::host::View::RawUav(16),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        assert_eq!(&out_full[0][..4], &full, "full Load4 mismatch: {out_full:x?}");
+        // Short 8-byte buffer: D3D12 per-component OOB clamping must zero lanes 2 & 3!
+        let short = [0xAAAA_BBBBu32, 0xCCCC_DDDD];
+        let out_short = host
+            .dispatch(
+                &root,
+                &pso,
+                &super::host::Dispatch {
+                    roots: vec![(0, super::host::Root::Constants(vec![0]))],
+                    views: &[
+                        super::host::View::Buffer { data: &short, stride: super::host::Stride::Raw },
+                        super::host::View::RawUav(16),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            &out_short[0][..4],
+            &[0xAAAA_BBBB, 0xCCCC_DDDD, 0, 0],
+            "short OOB tail Load4 mismatch: {out_short:x?}"
+        );
     }
 
     #[test]

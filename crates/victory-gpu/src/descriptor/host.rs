@@ -1949,17 +1949,10 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
-const REMAP_TITLE_VIRT_CAP: u32 = 1_310_720;
+const REMAP_TITLE_VIRT_CAP: u32 = victory_shader::emit::REMAP_TITLE_VIRT_CAP;
 
 fn heap_banks() -> usize {
-    static BANKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BANKS.get_or_init(|| {
-        std::env::var("VICTORY_HEAP_BANKS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(2)
-            .clamp(1, 3)
-    })
+    victory_shader::emit::heap_banks()
 }
 
 impl HostHeap {
@@ -2004,11 +1997,7 @@ impl HostHeap {
         let use_remap = !sampler && remap_on && null > 0 && null < PORTABLE_VIEWS && raw == 0;
         let (banks_n, virt_count, title_cap, dyn_per_bank, size) = if use_remap {
             let b = req_banks.clamp(1, 3);
-            let dyn_per_bank = match b {
-                1 => 475_711u32,
-                2 => 393_216u32,
-                _ => 262_144u32,
-            };
+            let dyn_per_bank = victory_shader::emit::remap_dyn_per_bank(b);
             let title_cap = null - dyn_per_bank;
             let virt_count = count.min(REMAP_TITLE_VIRT_CAP);
             (b, virt_count, title_cap, dyn_per_bank, null + 1)

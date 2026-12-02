@@ -147,6 +147,11 @@ fn build() -> [u8; 32] {
         } else {
             b"VICTORY_OPT_P9=0\0"
         });
+        bytes.extend_from_slice(if victory_shader::emit::opt_p10_on() {
+            b"VICTORY_OPT_P10=1\0"
+        } else {
+            b"VICTORY_OPT_P10=0\0"
+        });
         // NaN/infinity scrub (`VICTORY_NAN_SCRUB`, on unless `0`): hashed by
         // its boolean decision so unset and `=1` share the same cache key.
         bytes.extend_from_slice(
@@ -174,7 +179,23 @@ fn build() -> [u8; 32] {
         }
         if victory_shader::emit::slot_remap() {
             bytes.extend_from_slice(b"VICTORY_SLOT_REMAP=1");
+            if let Some(lay) = victory_shader::emit::slot_remap_dyn_layout() {
+                bytes.extend_from_slice(b"VICTORY_DIRECT_CBV_TABLES=1:");
+                bytes.extend_from_slice(&lay.virt_base.to_le_bytes());
+                bytes.extend_from_slice(&lay.title_cap.to_le_bytes());
+                bytes.extend_from_slice(&lay.dyn_per_bank.to_le_bytes());
+                bytes.extend_from_slice(&lay.banks.to_le_bytes());
+                bytes.extend_from_slice(&lay.null_slot.to_le_bytes());
+                bytes.push(0);
+            } else {
+                bytes.extend_from_slice(b"VICTORY_DIRECT_CBV_TABLES=0\0");
+            }
         }
+        bytes.extend_from_slice(if victory_shader::emit::opt_vec_load_on() {
+            b"VICTORY_OPT_VEC_LOAD=1\0"
+        } else {
+            b"VICTORY_OPT_VEC_LOAD=0\0"
+        });
         if victory_shader::emit::probe_rays() {
             bytes.extend_from_slice(b"VICTORY_PROBE_RAYS=1\0");
         }

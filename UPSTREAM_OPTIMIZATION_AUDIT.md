@@ -777,6 +777,36 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - Reaching **40 FPS (`25.0 ms`)** or **60 FPS (`16.67 ms`)** native 1440p 100% lossless on RTX 5070 12 GB is therefore **physically bounded by shader execution cost in `crates/victory-shader`** (intentionally frozen during runtime reconstruction to coordinate with the RE shader compiler agent). Combining this runtime (`72db2784`) with the RE agent's shader compiler passes is the required path to 40+ FPS on RTX 5070.
 - **RTX 5090 32 GB Readiness:** All Phase 9 VRAM policies (`VICTORY_ADAPTIVE_VRAM`) scale dynamically from DXGI `QueryVideoMemoryInfo` budgets (zero hardcoded 12 GB caps), allowing RTX 5090 32 GB (~3.5× SMs + full GDDR7 residency for all `LOOSE` windows) to exploit the reconstructed parallel CPU + barrier + multi-queue runtime immediately.
 
+---
+
+## 26. Batch P11A — Blackwell Shader Compiler Mega-Pass (`VICTORY_OPT_P10`, `VICTORY_DIRECT_CBV_TABLES`, `VICTORY_OPT_VEC_LOAD`, Loop-Exact Mesh Alloc)
+
+### Engineering Changes & Provenance
+1. **`VICTORY_OPT_P10=1` (default ON — `crates/victory-shader/src/emit/bitcode/{mesh_hoist,opt}.rs`):**
+   - `p10_mask_select_peepholes()`: backward demanded-lane-mask dataflow collapsing paired Wave64 `select`/`and`/`or` chains.
+   - Domain-disjoint buffer vs texture UAV write disambiguation (`resource_write_domains()`, `srv_handle_class()`, `is_const_uniform_binding_handle()`, `is_root_cbv_handle()`) for LICM/GVN + pure speculatable `waveGetLaneIndex`/`waveGetLaneCount`.
+2. **`VICTORY_DIRECT_CBV_TABLES=1` (default ON under `VICTORY_SLOT_REMAP=1` — `crates/victory-shader/src/emit/{shader,lower,bitcode/mesh_hoist}.rs`, `crates/victory-gpu/src/descriptor/host.rs`):**
+   - Single source of truth for dynamic remap geometry (`REMAP_TITLE_VIRT_CAP`, `PORTABLE_VIEWS`, `remap_dyn_per_bank()`, `heap_banks()`, `SlotRemapDynLayout`) shared between shader emitter and host `RemapTable`.
+   - Emits 5-cycle uniform integer ALU instead of `rawBufferLoad(t251)` for `has_cbv` descriptor tables (`is_direct_dyn_table()`), skips redundant second `UMin(phys, VIEW_LIMIT)` on all remapped handles, and upgrades `sink_handles()` to sink closed pure ALU chains + strictly cross-block (`target != b_def`, provenance: `re/phase4-blackwell` `a0a11961`) immutable `t251` chains.
+   - Ported two lowering fixes from `re/phase4-blackwell` (`27fc5b67`): `lane_regions` back-edge `b != d` and `v_permlane16_b32` `opsel` check.
+3. **`VICTORY_OPT_VEC_LOAD=1` (default ON — `crates/victory-shader/src/emit/bitcode/vec_load.rs`):**
+   - Same-block, same-buffer-epoch coalescing (`MAX_WINDOW = 48`) of adjacent `+4` scalar `rawBufferLoad(mask=1, elem=undef, align>=4)` on title raw buffer SRVs (excluding host tables `t249`/`t251`/`t252`/`t255`) into `Load2`/`Load3`/`Load4`, preserving SSA dominance and per-component OOB clamping.
+4. **Loop-exact `find_mesh_alloc` (`crates/victory-shader/src/emit/mesh_opt.rs`) & Cache Keying (`crates/victory-gpu/src/shader_cache.rs`, `crates/victory-shader/src/emit/mod.rs`):**
+   - Replaced over-broad `idom_dominates(t, dom_b)` check with exact natural-loop membership BFS.
+   - Keyed `VICTORY_OPT_P10`, `VICTORY_OPT_VEC_LOAD`, `VICTORY_DIRECT_CBV_TABLES`, and the exact `SlotRemapDynLayout` 5-tuple into `translation_fingerprint()` + cache key.
+
+### Verification & Observed Results
+- **Unit & RTX 5070 Hardware GPU Tests:** `victory-shader` 8/8 PASS (including GPU execution test `vec_load_coalesced_reads_exact_values_and_oob_tail_on_gpu` verifying full 16B `Load4` and short 8B OOB tail `[w0, w1, 0, 0]`, plus `direct_cbv_tables_alu_matches_remap_table_across_all_bank_configs`); `victory-gpu::shader_cache` 3/3 PASS.
+- **25 Hot GTA VI Shaders (`dxil.dll` validation + `dxc -dumpbin`):** 25/25 VALID; `t251` loads `1,063 -> 239` (`-77.5%`, top CS `df3aef23`/`34fb51b8`/`2dc364df`/`f0c91b4d`/`d9978c76`/`117143a2`/`8bbcbda6` dropped `t251` to `0`); title `rawBufferLoad`s `3,131 -> 1,808` (`-42.3%`); combined L1TEX buffer loads `4,194 -> 2,047` (`-51.2%`); total DXIL insts `246,697 -> 236,822` (`-9,875`).
+- **Fresh Cache Warm (`E:\victory-perf\cache-p11a`):** `3,677/3,677` pipelines made & stored (`0` failures), NVIDIA compiled pipeline library `166.0 -> 159.5 MB` (`-6.54 MB`).
+- **GPU Pass Timing (`p11a-diag1`, `VICTORY_OUR_PASS_TIMING=7`):** Title Compute total `14.00 -> 12.64 ms/f` (`-1.37 ms/f`, `-9.8%`); top draws `fd08d25a+2af15279 -31.1%`, `18bbb989+2af15279 -44.4%`, `b6837618+b3d05023 -43.5%`, `ff2afa5e+3084ebdc -15.9%`.
+- **Clean 3-Pair Alternating Native 1440p `--release` A/B (`p11a-clean-A1..B3`, `Scale=1.0`, `Settle=60`, `Measure=45`, `q=0`, `rustc_max=0`, 6/6 `exit=0x00000000`, 3/3 candidate PNGs visually verified 100% lossless, `drops=0.000`):**
+  - `A` (`72db2784` + `cache-p9a`): median `31.00 FPS` (`30.50` / `32.50` / `31.00`), p50 `31.58 ms`, SM `90.0%`, `151.5 W`, draws `5,956`, PCIe RX/TX `4,500 / 686 MB/s`.
+  - `B` (`P11A` + `cache-p11a`): median **`32.20 FPS`** (`31.70` / `32.90` / `32.20`, **`+1.20 FPS` median**; mean `31.67 -> 32.15 FPS`, `t=+4.46`), p50 **`30.63 ms`**, SM **`86.1%` (`-3.9%`)**, `148.9 W`, draws `5,776`, PCIe RX/TX `4,328 / 623 MB/s`, PSNR/ROI `OK` 3/3.
+  - **Active GPU Time (`ms * gpu_busy_pct`):** **`29.20 -> 27.16 ms/f` (`-2.04 ms/f`, `-7.0%`, `t=-6.03`)** — `B2` reached `26.63 ms` active GPU (~37.5 FPS GPU capacity).
+  - **CPU/GPU Crossover Diagnosed:** `76%` (`+1.56 ms`) of the `2.04 ms` GPU saving leaked directly into `card_idle_ms` (`2.40 -> 3.96 ms`) and `starved_ms` (`1.72 -> 2.83 ms`), dropping GPU busy from `92.5% -> 87.3%`. Eliminating CPU starvation (`P11B`) is now the primary gate before further GPU shader wins (`P11C`) convert 1:1 into headline FPS.
+
+
 
 
 

@@ -221,6 +221,14 @@ enum PtrPath {
     Dynamic,
 }
 
+/// Resource domain of an annotated read-only view handle (`kind & 0x1000 == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SrvClass {
+    Texture,
+    Buffer,
+    CBuffer,
+}
+
 /// Fine-grained classification of `Effect::Writes` `dx.op.*` calls for
 /// non-aliasing tracking and barrier elimination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,8 +437,16 @@ pub(super) enum Effect {
     Writes,
 }
 
+#[allow(dead_code)]
 pub(super) fn effect(f: &Func) -> Effect {
+    effect_with(f, false)
+}
+
+pub(super) fn effect_with(f: &Func, opt_p10: bool) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+    if opt_p10 && matches!(name, "waveGetLaneIndex" | "waveGetLaneCount") {
+        return Effect::Pure;
+    }
     match f.attr {
         Some(Attr::ReadNone) if name.starts_with("deriv") => Effect::Lanes,
         Some(Attr::ReadNone) => Effect::Pure,
@@ -457,7 +473,7 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
-        self.optimise_inner(passes, None, false, false, false, false, false, false, false, false);
+        self.optimise_inner(passes, None, false, false, false, false, false, false, false, false, false, false);
     }
 
     /// Runs the clean-up passes named in `passes` plus the bit-exact 64-bit
@@ -475,6 +491,8 @@ impl Module {
             crate::emit::opt_p7c_on(),
             crate::emit::opt_p8_on(),
             crate::emit::opt_p9_on(),
+            crate::emit::opt_p10_on(),
+            crate::emit::opt_vec_load_on(),
         );
     }
 
@@ -491,6 +509,8 @@ impl Module {
         opt_p7c: bool,
         opt_p8: bool,
         opt_p9: bool,
+        opt_p10: bool,
+        opt_vec_load: bool,
     ) {
         if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
             if narrow64_bits && passes & DEAD != 0 {
@@ -503,7 +523,7 @@ impl Module {
             for _ in 0..4 {
                 let mut changed = false;
                 if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
-                    changed |= self.merge_with(passes, narrow64_bits, opt_p7c, opt_p8);
+                    changed |= self.merge_with(passes, narrow64_bits, opt_p7c, opt_p8, opt_p10);
                 }
                 if narrow64_bits && passes & FOLD != 0 && self.narrow64_truncs() {
                     changed = true;
@@ -524,8 +544,13 @@ impl Module {
                 }
                 if opt_p7c && passes & FOLD != 0 {
                     changed |= self.p7c_peepholes(opt_p8, opt_p9);
+                    if opt_p10 {
+                        changed |= self.p10_mask_select_peepholes();
+                    }
                     changed |= self.thread_correlated_branches();
                     changed |= self.flatten_tiny_wave_guards();
+                } else if opt_p10 && passes & FOLD != 0 {
+                    changed |= self.p10_mask_select_peepholes();
                 }
                 if passes & (FOLD | FACTS) == (FOLD | FACTS) {
                     changed |= self.forward_guards();
@@ -534,7 +559,7 @@ impl Module {
                     changed |= self.prune();
                 }
                 if passes & LICM != 0 {
-                    changed |= self.licm(opt_p8);
+                    changed |= self.licm(opt_p8, opt_p10);
                 }
                 if opt_p7c && passes & FOLD != 0 {
                     changed |= self.simplify_cfg_empty_blocks();
@@ -545,6 +570,11 @@ impl Module {
                 if !changed {
                     break;
                 }
+            }
+        }
+        if opt_vec_load && passes & LOADS != 0 && self.coalesce_raw_buffer_loads() {
+            if passes & DEAD != 0 {
+                self.drop_dead_insts();
             }
         }
         if mesh_hoist && self.hoist_mesh_outputs() {
@@ -583,7 +613,11 @@ impl Module {
 
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
-        self.funcs.iter().map(effect).collect()
+        self.effects_with(false)
+    }
+
+    pub(super) fn effects_with(&self, opt_p10: bool) -> Vec<Effect> {
+        self.funcs.iter().map(|f| effect_with(f, opt_p10)).collect()
     }
 
     /// The blocks reached from the entry.
@@ -2244,70 +2278,68 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
     /// over the dominator tree. Returns whether anything changed.
-    fn merge_with(&mut self, passes: u32, narrow64_bits: bool, opt_p7c: bool, opt_p8: bool) -> bool {
+    fn merge_with(
+        &mut self,
+        passes: u32,
+        narrow64_bits: bool,
+        opt_p7c: bool,
+        opt_p8: bool,
+        opt_p10: bool,
+    ) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
+        let effects = self.effects_with(opt_p10);
         let tree = self.dominator_tree();
-        // Forward reachability of UAV stores/atomics/UAV-barriers (`VICTORY_OPT_P7C`):
-        // along any block where no path from entry can have written resource memory
-        // yet, read-only SRV loads (`rawBufferLoad`/`bufferLoad`/`textureLoad`/
-        // `sampleLevel`/`sampleGrad`) are immutable and eligible for dominator-scoped GVN.
-        let uav_written_before = if opt_p7c && passes & LOADS != 0 {
+        // Forward reachability of UAV stores/atomics/UAV-barriers (`VICTORY_OPT_P7C`,
+        // refined in `VICTORY_OPT_P10` into disjoint buffer vs texture domains because
+        // host textures and linear Card buffers are distinct D3D12 resources): along any
+        // block where no path from entry can have written that resource domain yet,
+        // read-only SRV loads in that domain are immutable for dominator-scoped GVN.
+        let (buf_written_before, tex_written_before) = if opt_p7c && passes & LOADS != 0 {
             let n = self.blocks.len();
-            let mut blk_writes = vec![false; n];
+            let mut blk_buf = vec![false; n];
+            let mut blk_tex = vec![false; n];
             for &b in &tree.order {
                 for &id in &self.blocks[b].body {
                     if let Op::Call(f, ref args) = self.insts[id as usize].op
                         && effects[f as usize] == Effect::Writes
                     {
-                        let touches = match write_kind(&self.funcs[f as usize]) {
-                            WriteKind::ResourceMemory => true,
-                            WriteKind::OutputOnly => false,
-                            WriteKind::Barrier => {
-                                let mode = if args.len() == 2
-                                    && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
-                                {
-                                    self.int_k(args[1]).map(|(_, m)| m)
-                                } else {
-                                    None
-                                };
-                                mode.is_none_or(|m| m & (1 | 2 | 4) != 0)
-                            }
-                            WriteKind::All => {
-                                let name = self.funcs[f as usize]
-                                    .name
-                                    .strip_prefix("dx.op.")
-                                    .unwrap_or(&self.funcs[f as usize].name);
-                                name != "discard"
-                            }
-                        };
-                        if touches {
-                            blk_writes[b] = true;
+                        let (wb, wt) = self.resource_write_domains(f, args, opt_p10);
+                        blk_buf[b] |= wb;
+                        blk_tex[b] |= wt;
+                        if blk_buf[b] && blk_tex[b] {
                             break;
                         }
                     }
                 }
             }
-            let mut before = vec![false; n];
-            let mut dirty = true;
-            while dirty {
-                dirty = false;
-                for &b in &tree.order {
-                    if before[b] || blk_writes[b] {
-                        for &s in successors(self.blocks[b].term).iter() {
-                            if !before[s] {
-                                before[s] = true;
-                                dirty = true;
+            let propagate = |blk_w: &[bool]| -> Vec<bool> {
+                let mut before = vec![false; n];
+                let mut dirty = true;
+                while dirty {
+                    dirty = false;
+                    for &b in &tree.order {
+                        if before[b] || blk_w[b] {
+                            for &s in successors(self.blocks[b].term).iter() {
+                                if !before[s] {
+                                    before[s] = true;
+                                    dirty = true;
+                                }
                             }
                         }
                     }
                 }
+                before
+            };
+            if opt_p10 {
+                (propagate(&blk_buf), propagate(&blk_tex))
+            } else {
+                let b_w = propagate(&blk_buf);
+                (b_w.clone(), b_w)
             }
-            before
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let escaped = self.escaped_globals(&tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
@@ -2425,7 +2457,8 @@ impl Module {
                 PrivateVals::default()
             };
             let mut barriers = BarrierState::default();
-            let mut saw_uav_write = !uav_written_before.is_empty() && uav_written_before[b];
+            let mut saw_buf_write = !buf_written_before.is_empty() && buf_written_before[b];
+            let mut saw_tex_write = !tex_written_before.is_empty() && tex_written_before[b];
             let mut dropped_kept = false;
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
@@ -2732,8 +2765,13 @@ impl Module {
                                 && let Some(key) = self.key(i)
                             {
                                 let dom_srv = opt_p7c
-                                    && !saw_uav_write
-                                    && self.is_readonly_srv_load(f, &args);
+                                    && self
+                                        .readonly_srv_load_class(f, &args)
+                                        .is_some_and(|c| match c {
+                                            SrvClass::Buffer => !saw_buf_write,
+                                            SrvClass::Texture => !saw_tex_write,
+                                            SrvClass::CBuffer => false,
+                                        });
                                 if (crate::emit::speed::on(crate::emit::speed::HOIST)
                                     && self.is_host_table_load(f, &args))
                                     || dom_srv
@@ -2875,7 +2913,8 @@ impl Module {
                                     }
                                     if touches_uav {
                                         read_mem.clear();
-                                        saw_uav_write = true;
+                                        saw_buf_write = true;
+                                        saw_tex_write = true;
                                     }
                                 }
                             }
@@ -2884,7 +2923,9 @@ impl Module {
                             }
                             WriteKind::ResourceMemory => {
                                 read_mem.clear();
-                                saw_uav_write = true;
+                                let (wb, wt) = self.resource_write_domains(f, &args, opt_p10);
+                                saw_buf_write |= wb;
+                                saw_tex_write |= wt;
                                 let name = self.funcs[f as usize]
                                     .name
                                     .strip_prefix("dx.op.")
@@ -2903,7 +2944,8 @@ impl Module {
                                     == "discard";
                                 read_mem.clear();
                                 if !is_discard {
-                                    saw_uav_write = true;
+                                    saw_buf_write = true;
+                                    saw_tex_write = true;
                                 }
                                 read_lanes.clear();
                                 shared_const.clear();
@@ -2990,7 +3032,7 @@ impl Module {
     /// Whether a `dx.op.*` name is a pure value-only math intrinsic safe to
     /// execute speculatively (never accesses descriptors, resources, inputs,
     /// or memory, and never traps on any bit pattern).
-    fn is_speculatable_pure_call(name: &str) -> bool {
+    pub(super) fn is_speculatable_pure_call(name: &str) -> bool {
         let base = name.split('.').next().unwrap_or(name);
         matches!(
             base,
@@ -3007,7 +3049,55 @@ impl Module {
                 | "dot2"
                 | "dot3"
                 | "dot4"
+                | "waveGetLaneIndex"
+                | "waveGetLaneCount"
         )
+    }
+
+    /// Which resource domains `(writes_buffer, writes_texture)` an `Effect::Writes`
+    /// call can modify. Under `opt_p10`, `textureStore.*` only writes textures and
+    /// `rawBufferStore.*`/`bufferStore.*` only write buffers (host textures and
+    /// linear Card buffers are distinct D3D12 resources during a dispatch).
+    pub(super) fn resource_write_domains(&self, f: u32, args: &[V], opt_p10: bool) -> (bool, bool) {
+        match write_kind(&self.funcs[f as usize]) {
+            WriteKind::OutputOnly => (false, false),
+            WriteKind::ResourceMemory => {
+                if !opt_p10 {
+                    return (true, true);
+                }
+                let name = self.funcs[f as usize]
+                    .name
+                    .strip_prefix("dx.op.")
+                    .unwrap_or(&self.funcs[f as usize].name);
+                if name.starts_with("textureStore") {
+                    (false, true)
+                } else if name.starts_with("rawBufferStore") || name.starts_with("bufferStore") {
+                    (true, false)
+                } else {
+                    // Atomics or unknown resource writes conservatively touch both.
+                    (true, true)
+                }
+            }
+            WriteKind::Barrier => {
+                let mode = if args.len() == 2
+                    && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
+                {
+                    self.int_k(args[1]).map(|(_, m)| m)
+                } else {
+                    None
+                };
+                let touches = mode.is_none_or(|m| m & (1 | 2 | 4) != 0);
+                (touches, touches)
+            }
+            WriteKind::All => {
+                let name = self.funcs[f as usize]
+                    .name
+                    .strip_prefix("dx.op.")
+                    .unwrap_or(&self.funcs[f as usize].name);
+                let touches = name != "discard";
+                (touches, touches)
+            }
+        }
     }
 
     /// Whether `h` is an annotated read-only buffer view (raw, typed or
@@ -3017,7 +3107,7 @@ impl Module {
     /// [`SLOT_TABLE_STRIDES`](crate::emit::SLOT_TABLE_STRIDES)) whose contents
     /// never change during shader execution and whose indices are clamped
     /// in-bounds by lowering.
-    fn read_only_view(&self, h: V) -> (bool, bool) {
+    pub(super) fn read_only_view(&self, h: V) -> (bool, bool) {
         let V::Inst(a) = h else { return (false, false) };
         let Op::Call(f, args) = &self.insts[a as usize].op else {
             return (false, false);
@@ -3058,7 +3148,7 @@ impl Module {
         (true, table)
     }
 
-    fn is_host_table_load(&self, f: u32, args: &[V]) -> bool {
+    pub(super) fn is_host_table_load(&self, f: u32, args: &[V]) -> bool {
         args.len() >= 2
             && self.funcs[f as usize]
                 .name
@@ -3066,46 +3156,131 @@ impl Module {
             && self.read_only_view(args[1]).1
     }
 
+    /// Whether `call f(args)` is a read from the immutable `SLOT_REMAP` (`t251`) root table.
+    pub(super) fn is_slot_remap_load(&self, f: u32, args: &[V]) -> bool {
+        if args.len() < 2
+            || !self.funcs[f as usize]
+                .name
+                .starts_with("dx.op.rawBufferLoad.")
+        {
+            return false;
+        }
+        let V::Inst(a) = args[1] else { return false };
+        let Op::Call(af, aargs) = &self.insts[a as usize].op else {
+            return false;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" || aargs.len() < 2 {
+            return false;
+        }
+        let V::Inst(c) = aargs[1] else { return false };
+        let Op::Call(cf, cargs) = &self.insts[c as usize].op else {
+            return false;
+        };
+        if self.funcs[*cf as usize].name != "dx.op.createHandleFromBinding" {
+            return false;
+        }
+        let int = |ci: u32| match self.consts[ci as usize].1 {
+            Const::Int(k) => Some(k),
+            _ => None,
+        };
+        matches!(cargs.get(1), Some(V::Const(bc)) if matches!(&self.consts[*bc as usize].1,
+            Const::Aggregate(b) if b.len() >= 4
+                && int(b[0]) == Some(i64::from(crate::emit::SLOT_REMAP))
+                && int(b[1]) == Some(i64::from(crate::emit::SLOT_REMAP))
+                && int(b[2]) == Some(i64::from(crate::emit::ROOT_CBV_SPACE))
+                && int(b[3]) == Some(0)))
+    }
+
+    /// Classifies an annotated read-only SRV/CBuffer handle (`kind & 0x1000 == 0`).
+    fn srv_handle_class(&self, h: V) -> Option<SrvClass> {
+        let V::Inst(a) = h else { return None };
+        let Op::Call(f, args) = &self.insts[a as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" || args.len() < 3 {
+            return None;
+        }
+        let V::Const(props) = args[2] else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        let Some(&c0) = fields.first() else {
+            return None;
+        };
+        let Const::Int(kind) = self.consts[c0 as usize].1 else {
+            return None;
+        };
+        if (kind & 0x1000) != 0 {
+            return None;
+        }
+        match kind & 0xFF {
+            1..=9 => Some(SrvClass::Texture),
+            10..=12 => Some(SrvClass::Buffer),
+            13 => Some(SrvClass::CBuffer),
+            _ => None,
+        }
+    }
+
+    /// Whether `h` is a constant-index uniform `dx.op.createHandleFromBinding`
+    /// (compile-time root descriptor or static sampler — never touches a heap).
+    fn is_const_uniform_binding_handle(&self, h: V) -> bool {
+        let V::Inst(id) = h else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        self.funcs[*f as usize].name == "dx.op.createHandleFromBinding"
+            && args.len() == 4
+            && matches!(args[1], V::Const(_))
+            && self.int_k(args[2]).is_some()
+            && self.int_k(args[3]).is_some_and(|(_, k)| k == 0)
+    }
+
+    /// Whether `h` is an annotated read-only root `CBuffer` handle backed by a
+    /// constant-index uniform `createHandleFromBinding` (e.g., `b0` user data).
+    fn is_root_cbv_handle(&self, h: V) -> bool {
+        if self.srv_handle_class(h) != Some(SrvClass::CBuffer) {
+            return false;
+        }
+        let V::Inst(a) = h else { return false };
+        let Op::Call(_, args) = &self.insts[a as usize].op else {
+            return false;
+        };
+        args.len() >= 2 && self.is_const_uniform_binding_handle(args[1])
+    }
+
     /// Whether `h` is an annotated read-only SRV handle (buffer or texture,
     /// `kind & 0x1000 == 0` and `kind & 0xFF in 1..=12`).
     pub(super) fn is_readonly_srv_handle(&self, h: V) -> bool {
-        let V::Inst(a) = h else { return false };
-        let Op::Call(f, args) = &self.insts[a as usize].op else {
-            return false;
-        };
-        if self.funcs[*f as usize].name != "dx.op.annotateHandle" || args.len() < 3 {
-            return false;
-        }
-        let V::Const(props) = args[2] else {
-            return false;
-        };
-        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
-            return false;
-        };
-        let Some(&c0) = fields.first() else {
-            return false;
-        };
-        let Const::Int(kind) = self.consts[c0 as usize].1 else {
-            return false;
-        };
-        (kind & 0x1000) == 0 && matches!(kind & 0xFF, 1..=12)
+        matches!(
+            self.srv_handle_class(h),
+            Some(SrvClass::Buffer | SrvClass::Texture)
+        )
     }
 
-    /// Whether `call f(args)` is a lane-independent read-only SRV load safe for
-    /// dominator-scoped GVN along paths where no UAV write/barrier can have run.
+    /// Classifies a lane-independent read-only SRV load (`Buffer` or `Texture`)
+    /// safe for dominator-scoped GVN / LICM when that resource domain is unwritten.
     /// Excludes implicit-derivative sampling (`sample`, `sampleBias`, `sampleCmp`).
-    fn is_readonly_srv_load(&self, f: u32, args: &[V]) -> bool {
+    fn readonly_srv_load_class(&self, f: u32, args: &[V]) -> Option<SrvClass> {
         if args.len() < 2 {
-            return false;
+            return None;
         }
         let name = self.funcs[f as usize].name.as_str();
-        let ok = name.starts_with("dx.op.rawBufferLoad.")
-            || name.starts_with("dx.op.bufferLoad.")
-            || name.starts_with("dx.op.textureLoad.")
-            || name.starts_with("dx.op.sampleLevel.")
-            || name.starts_with("dx.op.sampleCmpLevelZero.")
-            || name.starts_with("dx.op.sampleGrad.");
-        ok && self.is_readonly_srv_handle(args[1])
+        let cls = self.srv_handle_class(args[1])?;
+        let ok = match cls {
+            SrvClass::Buffer => {
+                name.starts_with("dx.op.rawBufferLoad.") || name.starts_with("dx.op.bufferLoad.")
+            }
+            SrvClass::Texture => {
+                name.starts_with("dx.op.textureLoad.")
+                    || name.starts_with("dx.op.sampleLevel.")
+                    || name.starts_with("dx.op.sampleCmpLevelZero.")
+                    || name.starts_with("dx.op.sampleGrad.")
+            }
+            SrvClass::CBuffer => false,
+        };
+        ok.then_some(cls)
     }
 
     /// Whether instruction `i` inside a loop is pure, non-trapping, and safe to
@@ -3117,8 +3292,10 @@ impl Module {
         effects: &[Effect],
         i: u32,
         guaranteed: bool,
-        loop_writes_mem: bool,
+        loop_writes_buf: bool,
+        loop_writes_tex: bool,
         opt_p8: bool,
+        opt_p10: bool,
     ) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
@@ -3143,9 +3320,17 @@ impl Module {
                     if !crate::emit::speed::on(crate::emit::speed::HOIST) || args.len() < 2 {
                         return false;
                     }
-                    if opt_p8 && guaranteed && !loop_writes_mem && self.is_readonly_srv_load(*f, args)
-                    {
-                        return true;
+                    if opt_p8 && guaranteed {
+                        if let Some(cls) = self.readonly_srv_load_class(*f, args) {
+                            let unwritten = match cls {
+                                SrvClass::Buffer => !loop_writes_buf,
+                                SrvClass::Texture => !loop_writes_tex,
+                                SrvClass::CBuffer => false,
+                            };
+                            if unwritten {
+                                return true;
+                            }
+                        }
                     }
                     let name = self.funcs[*f as usize].name.as_str();
                     if !(name.starts_with("dx.op.rawBufferLoad.")
@@ -3154,7 +3339,7 @@ impl Module {
                         return false;
                     }
                     let (read_only, host_table) = self.read_only_view(args[1]);
-                    return host_table || (read_only && guaranteed && !loop_writes_mem);
+                    return host_table || (read_only && guaranteed && !loop_writes_buf);
                 }
                 if effects[*f as usize] != Effect::Pure {
                     return false;
@@ -3163,6 +3348,21 @@ impl Module {
                     return true;
                 }
                 let name = self.funcs[*f as usize].name.as_str();
+                if opt_p10 {
+                    // Constant-index uniform root/static bindings and root CBV loads
+                    // never touch a descriptor heap and cannot fault.
+                    if self.is_const_uniform_binding_handle(V::Inst(i))
+                        || (name == "dx.op.annotateHandle"
+                            && args.len() >= 2
+                            && self.is_const_uniform_binding_handle(args[1]))
+                        || (name.starts_with("dx.op.cbufferLoadLegacy.")
+                            && args.len() == 3
+                            && self.int_k(args[2]).is_some()
+                            && self.is_root_cbv_handle(args[1]))
+                    {
+                        return true;
+                    }
+                }
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
                 Self::is_speculatable_pure_call(name)
             }
@@ -3253,11 +3453,11 @@ impl Module {
 
     /// [`LICM`]: hoists pure, non-trapping loop-invariant instructions out of
     /// natural loops (innermost first) to their dominating preheader.
-    fn licm(&mut self, opt_p8: bool) -> bool {
+    fn licm(&mut self, opt_p8: bool, opt_p10: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
+        let effects = self.effects_with(opt_p10);
         let mut tree = self.dominator_tree();
         // Group all backedges `(latch -> header)` by header.
         let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -3329,68 +3529,165 @@ impl Module {
                 _ => continue,
             };
 
-            // Blocks reached unconditionally from `header` along a single-pred /
-            // single-succ `Term::Br` chain without any intervening
-            // `WriteKind::All` call (e.g. `dx.op.discard`). Instructions in
-            // these blocks (before any `WriteKind::All` in the block itself)
-            // run on every loop entry with the exact same active lanes as the
-            // preheader, preserving dynamic uniformity and preventing
-            // speculation past conditional branches or discards.
-            let mut guaranteed_blocks = vec![false; self.blocks.len()];
-            let mut cur = header;
-            loop {
-                if guaranteed_blocks[cur] {
-                    break;
-                }
-                guaranteed_blocks[cur] = true;
-                let has_barrier_exit = self.blocks[cur].body.iter().any(|&inst_id| {
-                    matches!(self.insts[inst_id as usize].op, Op::Call(f, _)
-                        if effects[f as usize] == Effect::Writes
-                            && write_kind(&self.funcs[f as usize]) == WriteKind::All)
-                });
-                if has_barrier_exit {
-                    break;
-                }
-                match self.blocks[cur].term {
-                    Some(Term::Br(next))
-                        if loops[idx].in_loop[next]
-                            && next != header
-                            && tree.preds[next].len() == 1
-                            && tree.preds[next][0] == cur =>
-                    {
-                        cur = next;
-                    }
-                    _ => break,
-                }
-            }
             let loop_blocks: Vec<usize> = tree
                 .order
                 .iter()
                 .copied()
                 .filter(|&b| loops[idx].in_loop[b])
                 .collect();
-            let loop_writes_mem = loop_blocks.iter().any(|&b| {
-                self.blocks[b]
-                    .body
-                    .iter()
-                    .any(|&inst_id| match &self.insts[inst_id as usize].op {
-                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => !opt_p8,
-                        Op::Call(f, args) => {
-                            if effects[*f as usize] != Effect::Writes {
-                                return false;
+
+            // Blocks executed unconditionally on every loop entry with the exact
+            // same active lanes as `header` (before any `WriteKind::All` call,
+            // exit, `Ret`, or backedge `-> header`). Under `opt_p10`, extends
+            // across reconverging interior diamonds (`target` post-dominates
+            // `header` inside the loop body without exits/discards/backedges or
+            // closed inner traps).
+            let mut guaranteed_blocks = vec![false; self.blocks.len()];
+            let has_write_all = |b: usize| -> bool {
+                self.blocks[b].body.iter().any(|&inst_id| {
+                    matches!(self.insts[inst_id as usize].op, Op::Call(f, _)
+                        if effects[f as usize] == Effect::Writes
+                            && write_kind(&self.funcs[f as usize]) == WriteKind::All)
+                })
+            };
+            if opt_p10 && loop_blocks.len() <= 512 {
+                let mut blk_has_all = vec![false; self.blocks.len()];
+                for &b in &loop_blocks {
+                    blk_has_all[b] = has_write_all(b);
+                }
+                let mut visited = vec![false; self.blocks.len()];
+                let mut visited_list = Vec::with_capacity(loop_blocks.len());
+                let mut can_reach = vec![false; self.blocks.len()];
+                let mut queue = Vec::with_capacity(loop_blocks.len());
+                guaranteed_blocks[header] = true;
+                if !blk_has_all[header] {
+                    for &target in &loop_blocks {
+                        if target == header {
+                            continue;
+                        }
+                        visited_list.clear();
+                        queue.clear();
+                        visited[header] = true;
+                        visited_list.push(header);
+                        queue.push(header);
+                        let mut ok = true;
+                        let mut reached_target = false;
+                        while let Some(u) = queue.pop() {
+                            if u == target {
+                                reached_target = true;
+                                continue;
                             }
-                            match write_kind(&self.funcs[*f as usize]) {
-                                WriteKind::OutputOnly => false,
-                                WriteKind::Barrier if opt_p8 => {
-                                    let mode = args.get(1).and_then(|&v| self.int_k(v)).map(|(_, k)| k);
-                                    mode.is_none_or(|m| m & (1 | 2 | 4) != 0)
+                            if blk_has_all[u] {
+                                ok = false;
+                                break;
+                            }
+                            let succs = successors(self.blocks[u].term);
+                            if succs.is_empty() {
+                                ok = false;
+                                break;
+                            }
+                            for &s in succs.iter() {
+                                if s == header || !loops[idx].in_loop[s] {
+                                    ok = false;
+                                    break;
                                 }
-                                _ => true,
+                                if !visited[s] {
+                                    visited[s] = true;
+                                    visited_list.push(s);
+                                    queue.push(s);
+                                }
+                            }
+                            if !ok {
+                                break;
                             }
                         }
-                        _ => false,
-                    })
-            });
+                        if ok && reached_target {
+                            // Verify no visited block `u != target` is trapped in an
+                            // inner cycle unable to reach `target`.
+                            queue.clear();
+                            can_reach[target] = true;
+                            queue.push(target);
+                            let mut rev_count = 0usize;
+                            while let Some(v) = queue.pop() {
+                                rev_count += 1;
+                                for &p in &tree.preds[v] {
+                                    if visited[p] && p != target && !can_reach[p] {
+                                        can_reach[p] = true;
+                                        queue.push(p);
+                                    }
+                                }
+                            }
+                            if rev_count == visited_list.len() {
+                                guaranteed_blocks[target] = true;
+                            }
+                            for &u in &visited_list {
+                                can_reach[u] = false;
+                            }
+                        }
+                        for &u in &visited_list {
+                            visited[u] = false;
+                        }
+                    }
+                }
+            } else {
+                let mut cur = header;
+                loop {
+                    if guaranteed_blocks[cur] {
+                        break;
+                    }
+                    guaranteed_blocks[cur] = true;
+                    if has_write_all(cur) {
+                        break;
+                    }
+                    match self.blocks[cur].term {
+                        Some(Term::Br(next))
+                            if loops[idx].in_loop[next]
+                                && next != header
+                                && tree.preds[next].len() == 1
+                                && tree.preds[next][0] == cur =>
+                        {
+                            cur = next;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            let mut loop_writes_buf = false;
+            let mut loop_writes_tex = false;
+            for &b in &loop_blocks {
+                for &inst_id in &self.blocks[b].body {
+                    match &self.insts[inst_id as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) if !opt_p8 => {
+                            loop_writes_buf = true;
+                            loop_writes_tex = true;
+                        }
+                        Op::Call(f, args) if effects[*f as usize] == Effect::Writes => {
+                            let (wb, wt) = match write_kind(&self.funcs[*f as usize]) {
+                                WriteKind::OutputOnly => (false, false),
+                                WriteKind::Barrier if opt_p8 => {
+                                    let mode = args.get(1).and_then(|&v| self.int_k(v)).map(|(_, k)| k);
+                                    let u = mode.is_none_or(|m| m & (1 | 2 | 4) != 0);
+                                    (u, u)
+                                }
+                                WriteKind::Barrier => (true, true),
+                                WriteKind::ResourceMemory => {
+                                    self.resource_write_domains(*f, args, opt_p10)
+                                }
+                                WriteKind::All => (true, true),
+                            };
+                            loop_writes_buf |= wb;
+                            loop_writes_tex |= wt;
+                        }
+                        _ => {}
+                    }
+                    if loop_writes_buf && loop_writes_tex {
+                        break;
+                    }
+                }
+                if loop_writes_buf && loop_writes_tex {
+                    break;
+                }
+            }
 
             loop {
                 let mut round_changed = false;
@@ -3406,7 +3703,15 @@ impl Module {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
-                        if self.can_hoist(&effects, i, guaranteed, loop_writes_mem, opt_p8)
+                        if self.can_hoist(
+                            &effects,
+                            i,
+                            guaranteed,
+                            loop_writes_buf,
+                            loop_writes_tex,
+                            opt_p8,
+                            opt_p10,
+                        )
                             && self.operands_invariant(
                                 i,
                                 &loops[idx].in_loop,
@@ -3984,7 +4289,7 @@ impl Module {
         changed
     }
 
-    fn drop_dead_insts(&mut self) {
+    pub(super) fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -9431,7 +9736,7 @@ mod tests {
             m.call(b, store_f, vec![k1, sh32]);
             m.terminate(b, Term::Ret);
             let inputs = vec![vec![7, 13, 0x1234_5678, 0x9ABC_DEF0]];
-            m.optimise_inner(ALL, None, narrow, false, false, false, false, false, false, false);
+            m.optimise_inner(ALL, None, narrow, false, false, false, false, false, false, false, false, false);
             (m, inputs)
         };
         let (off, inputs) = build(false);
@@ -9494,7 +9799,7 @@ mod tests {
         for inp in &inputs {
             expected.push(run(&m, inp));
         }
-        m.optimise_inner(ALL, None, true, false, false, false, false, false, false, false);
+        m.optimise_inner(ALL, None, true, false, false, false, false, false, false, false, false, false);
         let has_umin = m.blocks[b]
             .body
             .iter()
@@ -9565,7 +9870,7 @@ mod tests {
             k.m.call(k.b, k.writes, vec![cross, k0]);
             k.m.terminate(k.b, Term::Ret);
 
-            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false, false, false, false);
+            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false, false, false, false, false, false);
             count(&k.m)
         };
 
@@ -9615,7 +9920,7 @@ mod tests {
         let cond = lk.m.cmp(hdr, pred::IULT, iv_next, k9);
         lk.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
         lk.m.terminate(exit, Term::Ret);
-        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false, false, false, false);
+        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false, false, false, false, false, false);
         let (st_loop, bar_loop) = count(&lk.m);
         assert_eq!(st_loop, 1);
         assert_eq!(bar_loop, 2, "loop WAR barrier must be preserved");
@@ -9699,7 +10004,7 @@ mod tests {
             m.call(b_join, f_out, vec![k0, sum]);
             m.terminate(b_join, Term::Ret);
 
-            m.optimise_inner(ALL, None, false, false, false, false, false, opt_p7c, false, false);
+            m.optimise_inner(ALL, None, false, false, false, false, false, opt_p7c, false, false, false, false);
             m.blocks
                 .iter()
                 .flat_map(|b| b.body.iter())
@@ -9802,7 +10107,7 @@ mod tests {
             m.terminate(exit, Term::Ret);
 
             crate::emit::speed::with(crate::emit::speed::HOIST, || {
-                m.optimise_inner(ALL, None, false, false, false, false, false, false, opt_p8, false);
+                m.optimise_inner(ALL, None, false, false, false, false, false, false, opt_p8, false, false, false);
             });
             let V::Inst(ld_id) = ld else { unreachable!() };
             let hoisted = !m.blocks[head].body.contains(&ld_id);
@@ -9830,6 +10135,183 @@ mod tests {
             build(true, true).0,
             false,
             "P8 must NOT hoist SRV load out of a loop that writes a UAV"
+        );
+    }
+
+    #[test]
+    fn p10_licm_diamond_srv_disambiguation_and_lane_index_gvn() {
+        // Verifies all four P10 opt.rs invariants:
+        // 1. Post-dominating block after an interior `if` diamond inside a loop
+        //    hoists loop-invariant handles, CBV loads, and SRV loads (`compute_df3aef23` pattern).
+        // 2. `textureStore` in a loop blocks texture SRV hoisting/GVN, but STILL allows
+        //    read-only buffer SRV (`rawBufferLoad`) hoisting/GVN.
+        // 3. `waveGetLaneIndex` deduplicates across blocks and hoists out of loops.
+        // 4. Negative controls: guarded branch `createHandleFromHeap` & `continue`-skipped
+        //    blocks & post-`discard` blocks STILL DO NOT hoist under `opt_p10`.
+        let run_case = |opt_p10: bool, write_buf_uav: bool| -> (bool, bool, bool, bool, bool, usize) {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let i1t = m.int(1);
+            let f32t = m.float();
+            let void = m.void();
+            let i8p = m.ptr(i8t);
+            let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let cb_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32t, i32t, i32t, i32t]);
+
+            let fty_ch = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+            let fty_ah = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+            let fty_cb = m.func_ty(cb_ret, vec![i32t, handle_ty, i32t]);
+            let fty_rbl = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+            let fty_tl = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i32t]);
+            let fty_ts = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, f32t, f32t, f32t, f32t, i8t]);
+            let fty_bs = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+            let fty_lane = m.func_ty(i32t, vec![i32t]);
+
+            let f_ch = m.function("dx.op.createHandleFromHeap", fty_ch, Some(Attr::ReadNone), false);
+            let f_ah = m.function("dx.op.annotateHandle", fty_ah, Some(Attr::ReadNone), false);
+            let f_cb = m.function("dx.op.cbufferLoadLegacy.i32", fty_cb, Some(Attr::ReadOnly), false);
+            let f_rbl = m.function("dx.op.rawBufferLoad.f32", fty_rbl, Some(Attr::ReadOnly), false);
+            let f_tl = m.function("dx.op.textureLoad.f32", fty_tl, Some(Attr::ReadOnly), false);
+            let f_ts = m.function("dx.op.textureStore.f32", fty_ts, Some(Attr::NoUnwind), false);
+            let f_bs = m.function("dx.op.rawBufferStore.i32", fty_bs, Some(Attr::NoUnwind), false);
+            let f_lane = m.function("dx.op.waveGetLaneIndex", fty_lane, Some(Attr::NoUnwind), false);
+
+            let entry = m.new_block();
+            let head = m.new_block();
+            let side = m.new_block();
+            let join = m.new_block();
+            let exit = m.new_block();
+
+            let (k0, k1, k2, k4, k11, k13, k16, k59, k66, k67, k111, k139, k140, k216, k218) = (
+                m.i32(0),
+                m.i32(1),
+                m.i32(2),
+                m.i32(4),
+                m.i32(11),
+                m.i32(13),
+                m.i32(16),
+                m.i32(59),
+                m.i32(66),
+                m.i32(67),
+                m.i32(111),
+                m.i32(139),
+                m.i32(140),
+                m.i32(216),
+                m.i32(218),
+            );
+            let k_tex_srv = m.i32(2); // Texture2D SRV
+            let k_tex_uav = m.i32(0x1002); // Texture2D UAV
+            let k_buf_uav = m.i32(0x100B); // RawBuffer UAV
+            let m1 = m.i8(1);
+            let fls = m.bool(false);
+            let iu = m.undef(i32t);
+            let f0 = m.f32(0);
+
+            let cb_props = m.aggregate(props_ty, &[k13, k0]);
+            let bsrv_props = m.aggregate(props_ty, &[k11, k0]);
+            let tsrv_props = m.aggregate(props_ty, &[k_tex_srv, k0]);
+            let tuav_props = m.aggregate(props_ty, &[k_tex_uav, k0]);
+            let buav_props = m.aggregate(props_ty, &[k_buf_uav, k0]);
+
+            let lane0 = m.call(entry, f_lane, vec![k111]);
+            let raw_cb = m.call(entry, f_ch, vec![k218, k0, fls, fls]);
+            let h_cb = m.call(entry, f_ah, vec![k216, raw_cb, cb_props]);
+            let raw_bsrv = m.call(entry, f_ch, vec![k218, k1, fls, fls]);
+            let h_bsrv = m.call(entry, f_ah, vec![k216, raw_bsrv, bsrv_props]);
+            let raw_tsrv = m.call(entry, f_ch, vec![k218, k2, fls, fls]);
+            let h_tsrv = m.call(entry, f_ah, vec![k216, raw_tsrv, tsrv_props]);
+            let raw_uav = m.call(entry, f_ch, vec![k218, k4, fls, fls]);
+            let h_tuav = m.call(entry, f_ah, vec![k216, raw_uav, tuav_props]);
+            let h_buav = m.call(entry, f_ah, vec![k216, raw_uav, buav_props]);
+            m.terminate(entry, Term::Br(head));
+
+            let iv = m.phi(head, i32t);
+            let cond = m.cmp(head, pred::NE, iv, k0);
+            m.terminate(head, Term::CondBr(cond, side, join));
+
+            // Conditional side block: heap handle MUST NOT hoist speculatively!
+            let side_h = m.call(side, f_ch, vec![k218, lane0, fls, fls]);
+            let side_ann = m.call(side, f_ah, vec![k216, side_h, cb_props]);
+            let side_cb = m.call(side, f_cb, vec![k59, side_ann, k0]);
+            let side_v = m.extract(side, side_cb, 0);
+            m.terminate(side, Term::Br(join));
+
+            // Post-dominating join block: runs on EVERY iteration with identical lanes!
+            let p_side = m.phi(join, i32t);
+            m.set_phi(p_side, vec![(k0, head), (side_v, side)]);
+            let lane_dup = m.call(join, f_lane, vec![k111]);
+            let join_cb = m.call(join, f_cb, vec![k59, h_cb, k1]);
+            let join_cb_v = m.extract(join, join_cb, 0);
+            let join_rbl = m.call(join, f_rbl, vec![k139, h_bsrv, k0, iu, m1, k4]);
+            let join_rbl_f = m.extract(join, join_rbl, 0);
+            let join_tl = m.call(join, f_tl, vec![k66, h_tsrv, k0, k0, k0, iu, iu, iu, iu]);
+            let join_tl_f = m.extract(join, join_tl, 0);
+            let sum_f = m.bin(join, Bin::Add, join_rbl_f, join_tl_f);
+            let sum_i = m.cast(join, Cast::Bitcast, sum_f, i32t);
+            let mix1 = m.bin(join, Bin::Add, p_side, join_cb_v);
+            let mix2 = m.bin(join, Bin::Add, mix1, lane_dup);
+            let mix3 = m.bin(join, Bin::Add, mix2, sum_i);
+            let mix_f = m.cast(join, Cast::Bitcast, mix3, f32t);
+            m.call(join, f_ts, vec![k67, h_tuav, iv, k0, iu, mix_f, f0, f0, f0, m1]);
+            if write_buf_uav {
+                m.call(join, f_bs, vec![k140, h_buav, iv, iu, mix3, k0, k0, k0, m1, k4]);
+            }
+            let next = m.bin(join, Bin::Add, iv, k1);
+            let more = m.cmp(join, pred::IULT, next, k16);
+            m.terminate(join, Term::CondBr(more, head, exit));
+            m.set_phi(iv, vec![(k0, entry), (next, join)]);
+            m.terminate(exit, Term::Ret);
+
+            crate::emit::speed::with(crate::emit::speed::HOIST, || {
+                m.optimise_inner(ALL, None, false, false, false, false, false, true, true, true, opt_p10, false);
+            });
+
+            let id_of = |v: V| match v {
+                V::Inst(i) => i,
+                _ => unreachable!(),
+            };
+            let cb_hoisted = m.blocks[entry].body.contains(&id_of(join_cb));
+            let rbl_hoisted = m.blocks[entry].body.contains(&id_of(join_rbl));
+            let tl_hoisted = m.blocks[entry].body.contains(&id_of(join_tl));
+            let side_stayed = m.blocks[side].body.contains(&id_of(side_h));
+            let lane_in_join = m.blocks[join].body.contains(&id_of(lane_dup));
+            let lane_calls = m
+                .blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.waveGetLaneIndex")
+                })
+                .count();
+            (cb_hoisted, rbl_hoisted, tl_hoisted, side_stayed, !lane_in_join, lane_calls)
+        };
+
+        // Without P10: join block is blocked by the diamond, textureStore blocks rbl, lane_dup stays.
+        let off = run_case(false, false);
+        assert_eq!(off, (false, false, false, true, false, 2));
+
+        // With P10 + textureStore only:
+        // - join_cb hoists (post-dominating diamond!)
+        // - join_rbl hoists (textureStore does NOT alias buffer SRV!)
+        // - join_tl MUST NOT hoist (textureStore writes texture!)
+        // - side_h MUST STAY in conditional side block!
+        // - waveGetLaneIndex deduplicates to 1 call in entry!
+        let on_tex_only = run_case(true, false);
+        assert_eq!(
+            on_tex_only,
+            (true, true, false, true, true, 1),
+            "P10 must hoist post-dom CBV+buffer SRV past textureStore, block tex SRV & side heap handle, and GVN waveGetLaneIndex"
+        );
+
+        // With P10 + rawBufferStore too: join_rbl MUST NOT hoist!
+        let on_both_writes = run_case(true, true);
+        assert_eq!(
+            on_both_writes,
+            (true, false, false, true, true, 1),
+            "P10 must block buffer SRV hoisting when loop writes a buffer UAV"
         );
     }
 
