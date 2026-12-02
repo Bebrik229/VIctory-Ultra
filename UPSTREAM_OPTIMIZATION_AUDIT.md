@@ -724,6 +724,60 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - Piece-subrange `wait_direct_for_card_sync` cut `card.sync` WAR waits from `5.0 -> 2.0–2.9/f` (**`60–66%` of `card.sync` calls overlap completely freely**; total `D->C` waits `4.7 -> 3.7–4.3/f`).
   - Active GPU time dropped to **`29.4 ms`** in diag (`28.83–29.40 ms` `submissions_ms` in `p10-async-prof-diag`, down from `32.18 ms` in `p7b-diag`), exposing `--profile diag`'s CPU instrumentation (`starved_by_submit = 3.03 ms`, `busy = 87.3%`) — moving to `--release` 5-pair A/B next to measure true uninstrumented native 1440p gain vs `e04e5a93`.
 
+---
+
+## 25. Post-A/B Stability Fix (`e08140ee`), Phase 7C+ CPU Critical-Path Push (`72db2784`) & Final 5-Pair Native 1440p `--release` A/B Acceptance (2026-12-02)
+
+### Stability Fix (`e08140ee` — Resolved 1-in-5 `0x887A0006` `DXGI_ERROR_DEVICE_HUNG`)
+- **Failure Observed:** During initial 5-pair `--release` A/B (`aa03a413`), run `p7b10-ab-B5` hit `0x887A0005`/`0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) at end-of-measure screenshot capture (`2,759 B` black PNG).
+- **Root Causes & Fixes (Original Implementations, GPL-3.0-or-later):**
+  1. `crates/victory-gpu/src/host.rs` (`mapped_window_buffer`, `mapped_card_buffer`) & `crates/victory-gpu/src/pool.rs` (`cpu_buffer` NVAPI `CpuBuffer::Upload` heap): added missing `crate::host::mapped(&self.device)` WDDM page-table commit immediately after NVAPI GDDR7 buffer/heap creation so live Phase 9 `descriptor::invalidate_buffer_shadows` descriptor-heap rewrites never point in-flight command lists at uncommitted GPU VA page tables.
+  2. `crates/victory-gpu/src/shadow.rs` (`rebalance_card_windows_adaptive`): restricted non-pressure idle BAR eviction to unbound windows (`references(&s.buffer) == 1`), eliminating churn on actively bound descriptor slots.
+  3. `crates/victory-gpu/src/host.rs`, `host/split.rs`, `host/multi_queue.rs`: removed `r.compared` filter in `wait_direct_for_card_writes` and propagated `Step::Placed` carded buffer write piece spans (`Handoff.placed_writes`) into `wait_direct_for_card_writes`.
+
+### Phase 7C+ CPU Critical-Path Push (`72db2784` — Eliminating `Job::unfold` & `THIN` Double-Reset Overhead)
+- **Root Causes Measured on `p10-final-diag` / `p7b10-ab-B1`:** `Job::unfold` consumed `3.71 ms/f` on `victory-submit` while holding `LANE.lock()` calling `fresh_list()` + dummy `fresh.close()` (`210×/f`), followed by a redundant second `host.reset()` (`4.97 ms/f`) on `victory-list-*`; `VICTORY_THIN` `READY` used a single FIFO where speculative unsubmitted chunks sat ahead of submitted lists (`STOOD[1] = 4.6–7.0 ms/f`); `draw::State::build_slots` called `record_at()` + `ListViews` hash lookup + `view_at()` twice for every `View::Constant` slot and heap-allocated `(0..n).collect::<Vec<u32>>()` on every fresh table miss.
+- **Implemented Changes (Original Implementations, GPL-3.0-or-later; `host.rs` untouched at `653,674 B < 640 KiB`, `crates/victory-shader` frozen at `e04e5a93`):**
+  1. `crates/victory-gpu/src/list.rs` (`detach`, `detach_parts`, `reset`, `boxed_back`): deferred `fresh_list()` acquisition from `victory-submit` (`detach` now uses `list.host.take()`) to `list::reset()` on `victory-list-*` workers, eliminating `210×/f` dummy `Close()` calls on `victory-submit` and `210×/f` redundant second `Reset()` calls on `VICTORY_THIN`.
+  2. `crates/victory-gpu/src/queue/behind.rs` (`Lane::step`, `Lane::serve`, `Job::help_ask`): unlocked `LANE.lock()` around `Job::unfold()` while keeping `state.running` serialized per queue, added cooperative `help_ask` work-stealing when `victory-submit` blocks on an unclaimed `Job::Lists` recording, and enabled `retire_in_batches()` + `flush_retired()` on `victory-submit`.
+  3. `crates/victory-gpu/src/list/thin.rs`: replaced single FIFO `READY` with two-tier `ReadyQueue` (`urgent` vs `normal`) promoting submitted and `for_external` recordings ahead of speculative chunks, plus `active`/`queued` mutual exclusion (`Recording::try_help`, `VICTORY_THIN_HELP`).
+  4. `crates/victory-gpu/src/descriptor.rs` & `crates/victory-gpu/src/draw.rs`: added 1-instruction `is_constant_record()` check to skip `ListViews` map misses and duplicate `record_at`/`view_at` calls on CBVs; replaced `(0..n).collect()` heap allocation with `static ALL_SLOTS: [u32; 256]`.
+- **Unit & HW GPU Tests:** **18/18 passed, 0 failed** (`list::thin::tests` 6/6, `queue::behind::tests` 8/8, `host::multi_queue::tests` 4/4 including RTX 5070 hardware D3D12 cross-queue sync test).
+
+### Final 5-Pair Matched Alternating Native 1440p `--release` A/B Verification (`p7b10-final-A1..B5`)
+- **Test Rig & Controls:** RTX 5070 12 GB GDDR7 + Ryzen 7 7800X3D + 32 GB DDR5, Windows 11 23H2, identical Agility SDK `1.619.6` `D3D12Core.dll` (`5,035,320 B`), `Scale=1.0` (native 2560×1440, 100% lossless, zero DLSS/FSR/FG), `Settle=35s`, `Measure=45s`, warmed frozen shader cache `E:\victory-perf\cache-p9a` (`q = 0`), exclusive `RE_AGENT_LOCK.txt` (`QuietSeconds=18`, `rustc_max = 0`), `git diff e04e5a93..72db2784 -- crates/victory-shader` empty.
+  - **`A` (Baseline):** `e04e5a93` (`E:\victory-perf\target-base-e04e5a93\release\victory.exe`).
+  - **`B` (Candidate — Full Phases 7B–10 + 7C+ + Stability Fix):** `72db2784` (`E:\victory-perf\target-audit\release\victory.exe`).
+
+| Pair | Baseline `A` (`e04e5a93`) FPS / 1% / p50 / p95 / p99 | Candidate `B` (`72db2784`) FPS / 1% / p50 / p95 / p99 | Delta FPS | `A -> B` `victory-submit` / `THIN` (ms) | `A -> B` Shared RAM (MB) / PCIe RX (MB/s) | Exit & Visual PNG |
+|---|---|---|---:|---|---|---|
+| **1** | `29.42` / `14.88` / `32.90` / `52.94` / `61.26` | `31.55` / `15.41` / `31.05` / `48.66` / `56.54` | **`+2.13 (+7.3%)`** | `25.04 -> 21.64` / `174.6 -> 153.3` | `4,030 -> 3,051` / `8,831 -> 4,366` | `0 / 0`, `B1` `1,763,022 B` lossless |
+| **2** | `29.82` / `14.57` / `32.35` / `52.86` / `60.54` | `31.67` / `14.14` / `31.15` / `50.40` / `60.47` | **`+1.85 (+6.2%)`** | `24.39 -> 21.55` / `171.3 -> 155.6` | `4,036 -> 3,763` / `6,675 -> 4,726` | `0 / 0`, `B2` `1,748,128 B` lossless |
+| **3** | `29.72` / `14.37` / `32.52` / `51.71` / `60.69` | `31.38` / `14.61` / `31.46` / `49.17` / `60.03` | **`+1.66 (+5.6%)`** | `24.59 -> 21.99` / `163.8 -> 160.6` | `4,098 -> 3,127` / `7,246 -> 4,217` | `0 / 0`, `B3` `1,728,040 B` lossless |
+| **4** | `29.97` / `13.04` / `32.29` / `52.00` / `60.87` | `31.43` / `15.08` / `31.51` / `45.89` / `57.41` | **`+1.45 (+4.9%)`** | `24.68 -> 22.16` / `168.7 -> 159.7` | `4,887 -> 3,318` / `7,707 -> 3,943` | `0 / 0`, `B4` `1,744,144 B` lossless |
+| **5** | `28.03` / `12.95` / `34.57` / `51.97` / `62.06` | `32.84` / `16.24` / `30.00` / `45.97` / `53.20` | **`+4.80 (+17.1%)`** | `26.00 -> 21.28` / `181.0 -> 151.9` | `3,980 -> 3,559` / `8,754 -> 4,320` | `0 / 0`, `B5` `1,733,242 B` lossless |
+| **5-Pair Mean** | **`29.39` / `13.96` / `32.93` / `52.30` / `61.08`** | **`31.77` / `15.10` / `31.04` / `48.02` / `57.53`** | **`+2.38 (+8.10%, t=+3.86)`** | **`24.94 -> 21.73 (-12.9%, t=-7.94)` / `171.9 -> 156.2 (-9.1%, t=-3.45)`** | **`4,206 -> 3,364 (-20.0%, t=-3.65)` / `7,843 -> 4,314 (-45.0%, t=-7.44)`** | **`10/10 exit=0`, `5/5 lossless PNG`** |
+
+- **Additional Verified 5-Pair Means (`A -> B`):**
+  - **PCIe TX (`dmon`):** `1,555.0 -> 651.4 MB/s` (**`-903.6 MB/s` / `-58.11%`, `t = -8.21`**).
+  - **Copyback (`back_ms`):** `8.00 -> 7.26 ms` (**`-0.73 ms` / `-9.17%`, `t = -6.40`**).
+  - **GPU Busy / Idle:** `91.94% -> 93.89%`, `card_idle` **`2.74 -> 1.94 ms` (`-29.5%`)**, `idle_behind` **`2.08 -> 1.24 ms` (`-40.4%`, `t = -3.76`)**.
+  - **GPU Power (`dmon`):** `145.1 -> 152.4 W` (`+7.3 W`, `+5.03%`, `t = +5.92`).
+  - **Draws/frame parity:** `6,114 -> 6,062` (`-0.85%`, `t = -0.23` — zero rendering omissions).
+- **Cumulative Gain vs Mission Starting Point (Batch P7a: `27.36 FPS`, `p50 35.6 ms`, `PCIe RX 7,550 MB/s`, `back 9.0 ms`):**
+  - **FPS:** **`27.36 -> 31.77 FPS` (`+4.41 FPS` / `+16.1%`, peak run `32.84 FPS` avg / `33.67 FPS` window)**.
+  - **p50:** **`35.6 -> 31.04 ms` (`-4.56 ms` / `-12.8%`)**.
+  - **PCIe RX:** **`7,550 -> 4,314 MB/s` (`-3,236 MB/s` / `-42.9%`)**.
+  - **Copyback (`back_ms`):** **`9.0 -> 7.26 ms` (`-1.74 ms` / `-19.3%`)**.
+
+### Honest Accounting of Gap to 40 FPS / 60 FPS Native 1440p Targets
+- **RTX 5070 12 GB Physical Ceiling Under Frozen Shaders (`crates/victory-shader` frozen at `e04e5a93`):**
+  - At `31.77 FPS` (`31.48 ms/f`), the RTX 5070 is **`93.9%` busy (`29.54 ms` active GPU time, `1.94 ms` idle)**.
+  - Hardware GPU pass breakdown (`VICTORY_OUR_PASS_TIMING=7`) proves **`27.9–29.0 ms/f`** (`94%+` of active GPU time) is spent inside the **frozen `e04e5a93` title shaders** (`13.8–14.1 ms` draws + `13.8–14.9 ms` compute on 48 SMs), while all VIctory runtime GPU passes combined take only `~2.5 ms/f` (partially overlapped on `AsyncCompute`).
+  - Reaching **40 FPS (`25.0 ms`)** or **60 FPS (`16.67 ms`)** native 1440p 100% lossless on RTX 5070 12 GB is therefore **physically bounded by shader execution cost in `crates/victory-shader`** (intentionally frozen during runtime reconstruction to coordinate with the RE shader compiler agent). Combining this runtime (`72db2784`) with the RE agent's shader compiler passes is the required path to 40+ FPS on RTX 5070.
+- **RTX 5090 32 GB Readiness:** All Phase 9 VRAM policies (`VICTORY_ADAPTIVE_VRAM`) scale dynamically from DXGI `QueryVideoMemoryInfo` budgets (zero hardcoded 12 GB caps), allowing RTX 5090 32 GB (~3.5× SMs + full GDDR7 residency for all `LOOSE` windows) to exploit the reconstructed parallel CPU + barrier + multi-queue runtime immediately.
+
+
 
 
 
