@@ -611,7 +611,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
-    insert_retired(&mut shard, (started, Retired::Any(Box::new(object))));
+    insert_retired(&mut shard, (started, Retired::Any(Box::new(crate::reaper::tag(object)))));
 }
 
 /// Whether list-translation worker threads accumulate retired `ID3D12Resource`s
@@ -5382,6 +5382,7 @@ pub(crate) mod rec;
 mod recycle;
 #[path = "host/split.rs"]
 mod send_split;
+pub(crate) use send_split::card_busy;
 pub(crate) mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -7024,7 +7025,11 @@ impl Host {
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
-                    self.queue.Signal(&self.fence, *submitted)?;
+                    let r = self.queue.Signal(&self.fence, *submitted);
+                    if r.is_ok() {
+                        send_split::note_sent(*submitted);
+                    }
+                    r?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -7100,7 +7105,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, false);
+        let _ = self.submit(runs, &[], false, false, true);
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -7108,12 +7113,12 @@ impl Host {
     /// when invoked from `VICTORY_THIN=1` worker threads. Settles in-flight
     /// GPU work and waits for the upload list's fence before returning.
     pub(crate) fn execute_sync_internal(&self, list: &HostList) {
-        let _ = self.submit(&[list], &[], false, false);
+        let _ = self.submit(&[list], &[], false, false, false);
     }
 
     pub(crate) fn execute_sync_internal_many(&self, runs: &[&HostList]) {
         if !runs.is_empty() {
-            let _ = self.submit(runs, &[], false, false);
+            let _ = self.submit(runs, &[], false, false, false);
         }
     }
 
@@ -7168,7 +7173,7 @@ impl Host {
         let apart = send_split::on();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true, apart)
+            self.submit(&runs, parts, true, apart, true)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -7258,7 +7263,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, false, false) else {
             return 0;
         };
         let number = sent.number;
@@ -7510,6 +7515,7 @@ impl Host {
         parts: &[usize],
         late: bool,
         publish: bool,
+        sync_heaps: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -7520,6 +7526,7 @@ impl Host {
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         for run in runs {
+            run.take_coming();
             let id = run.take_upscale();
             if id != 0 {
                 crate::streamline::submitted(id);
@@ -7601,10 +7608,10 @@ impl Host {
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
         let heaps_on = crate::port_journal::on();
-        let heaps_synced = match crate::port_journal::needed() {
+        let heaps_synced = sync_heaps.then(|| match crate::port_journal::needed() {
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
-        };
+        });
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -7887,13 +7894,13 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
-        stage.next("submit: waiting for the heaps' records");
-        let heaps_began = std::time::Instant::now();
-        drop(heaps_synced);
-        crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
+        if let Some(heaps_synced) = heaps_synced {
+            stage.next("submit: waiting for the heaps' records");
+            let heaps_began = std::time::Instant::now();
+            drop(heaps_synced);
+            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
+            crate::descriptor::make_waiting();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -7955,7 +7962,11 @@ impl Host {
                     drop(card_order.take());
                     from = to;
                 }
-                self.queue.Signal(&self.fence, *submitted)
+                let r = self.queue.Signal(&self.fence, *submitted);
+                if r.is_ok() {
+                    send_split::note_sent(*submitted);
+                }
+                r
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -8582,7 +8593,7 @@ impl HostList {
         self.batches_common();
         self.between_common();
         self.card_budget_out();
-        self.take_coming();
+        // `take_coming()` runs in `Host::submit` instead of blocking `close()` on `VICTORY_THIN`.
         self.list.before_close();
         passtime::close(self.list.raw());
         #[cfg(feature = "diagnostics")]

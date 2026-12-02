@@ -755,6 +755,14 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
+                if let Some(reason) = low_latency_join_break(
+                    join_low_latency_mode(),
+                    !signals.is_empty(),
+                    crate::host::card_busy(),
+                ) {
+                    STATS[reason].fetch_add(1, Relaxed);
+                    return Err(next);
+                }
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
                 if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
                     return Err(next);
@@ -883,7 +891,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -896,6 +904,39 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+/// Joins cut short because the GPU was idle (`VICTORY_JOIN_LOW_LATENCY`).
+const JOIN_IDLE_KICKS: usize = 11;
+/// Joins cut short at a `Job::Signal` boundary (`VICTORY_JOIN_LOW_LATENCY=2`).
+const JOIN_SIG_STOPS: usize = 12;
+
+/// Low-latency join policy (provenance: ToLIManl/VIctory-Hydra#18 9141d9d13,
+/// justadudeinbulgaria, GPL-3.0-or-later):
+/// - `1` (default): stop joining additional `Job::Run` parts whenever the host
+///   GPU has zero uncompleted submissions in flight (fast-kick idle GPU).
+/// - `2`: also stop joining after a `Job::Signal` is attached.
+/// - `0`: disable low-latency join breaks.
+fn join_low_latency_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_JOIN_LOW_LATENCY").as_deref().map(str::trim) {
+        Ok("0") => 0,
+        Ok("2") => 2,
+        _ => 1,
+    })
+}
+
+#[inline]
+fn low_latency_join_break(mode: u8, has_signals: bool, gpu_busy: bool) -> Option<usize> {
+    if mode == 0 {
+        return None;
+    }
+    if mode >= 2 && has_signals {
+        Some(JOIN_SIG_STOPS)
+    } else if !gpu_busy {
+        Some(JOIN_IDLE_KICKS)
+    } else {
+        None
+    }
+}
 static STOOD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static LATE_FENCE_MET: AtomicU64 = AtomicU64::new(0);
 
@@ -1186,6 +1227,14 @@ pub(super) fn line(frames: f64) {
         stood[1],
         stood[2]
     );
+    if s[JOIN_IDLE_KICKS] > 0.0 || s[JOIN_SIG_STOPS] > 0.0 {
+        tracing::info!(
+            "low-latency join breaks per frame (VICTORY_JOIN_LOW_LATENCY={}): {:.1} idle-GPU fast-kicks, {:.1} signal-boundary stops",
+            join_low_latency_mode(),
+            s[JOIN_IDLE_KICKS] / frames,
+            s[JOIN_SIG_STOPS] / frames,
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let d: [f64; 6] = std::array::from_fn(|i| DIAG_SUBMIT_NS[i].swap(0, Relaxed) as f64 / 1e6 / frames);
@@ -1577,5 +1626,25 @@ mod tests {
         // Unrelated address => `None` (caller falls back to CPU memory / `LINE`).
         let unrelated = [(addr + 16, super::super::Written::Value(0), 4)];
         assert_eq!(write_sequence_meets(unrelated.iter(), &wait_eq_1), None);
+    }
+
+    #[test]
+    fn low_latency_join_stops_on_idle_gpu_and_optional_signal() {
+        // Mode 0: disabled regardless of GPU idle or attached signals.
+        assert_eq!(low_latency_join_break(0, false, false), None);
+        assert_eq!(low_latency_join_break(0, true, false), None);
+        assert_eq!(low_latency_join_break(0, true, true), None);
+
+        // Mode 1 (default): kicks immediately when GPU is idle; keeps joining while GPU is busy.
+        assert_eq!(low_latency_join_break(1, false, false), Some(JOIN_IDLE_KICKS));
+        assert_eq!(low_latency_join_break(1, true, false), Some(JOIN_IDLE_KICKS));
+        assert_eq!(low_latency_join_break(1, false, true), None);
+        assert_eq!(low_latency_join_break(1, true, true), None);
+
+        // Mode 2: also breaks at signal boundaries even when GPU is busy.
+        assert_eq!(low_latency_join_break(2, true, true), Some(JOIN_SIG_STOPS));
+        assert_eq!(low_latency_join_break(2, true, false), Some(JOIN_SIG_STOPS));
+        assert_eq!(low_latency_join_break(2, false, false), Some(JOIN_IDLE_KICKS));
+        assert_eq!(low_latency_join_break(2, false, true), None);
     }
 }

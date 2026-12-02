@@ -1165,13 +1165,22 @@ fn compute_adaptive_budget(
     let evict_line = pct_of(evict_pm).max(admit_line.saturating_add(256 * MIB));
     let hard_line = pct_of(hard_pm).max(evict_line.saturating_add(128 * MIB));
 
-    // Tier 1 BAR cap (NVAPI / GPU_UPLOAD CPU-visible VRAM): 26% of live budget, clamped [1.5 GiB, 10 GiB].
+    // Tier 1 BAR cap (NVAPI / GPU_UPLOAD CPU-visible VRAM): keep 26% on <=12 GiB GPUs
+    // (avoids triggering `tex_pressure` on RTX 5070) and scale smoothly up to 34% on
+    // >=20 GiB GPUs (RTX 5090 32 GB), clamped [1.5 GiB, 11 GiB].
+    let bar_pct: u64 = if budget_gib >= 20 {
+        34
+    } else if budget_gib >= 14 {
+        30
+    } else {
+        26
+    };
     let bar_cap = if !mapped_bar {
         0
     } else if let Some(mb) = bar_override_mb {
         mb << 20
     } else {
-        (budget * 26 / 100).clamp(1536 * MIB, 10240 * MIB)
+        (budget * bar_pct / 100).clamp(1536 * MIB, 11264 * MIB)
     };
 
     // Tier 2 local DEFAULT VRAM cap (with VirtualAlloc CpuBacking):
@@ -8823,7 +8832,9 @@ pub(crate) fn overlapping_host_buffers(
         }
     }
     if OWN_MADE.load(Ordering::Relaxed) != 0
-        && let Some(exact) = &EXACT.lock().unwrap_or_else(|e| e.into_inner()).1
+        && end > EXACT_SPAN[0].load(Ordering::Relaxed)
+        && start < EXACT_SPAN[1].load(Ordering::Relaxed)
+        && let Some(exact) = &*EXACT.read().unwrap_or_else(|e| e.into_inner())
     {
         for (&(e_start, e_len), (shadow, _, _)) in exact {
             if e_start < end
@@ -8911,7 +8922,9 @@ pub(crate) fn overlapping_host_buffers_with_ranges(
         }
     }
     if OWN_MADE.load(Ordering::Relaxed) != 0
-        && let Some(exact) = &EXACT.lock().unwrap_or_else(|e| e.into_inner()).1
+        && end > EXACT_SPAN[0].load(Ordering::Relaxed)
+        && start < EXACT_SPAN[1].load(Ordering::Relaxed)
+        && let Some(exact) = &*EXACT.read().unwrap_or_else(|e| e.into_inner())
     {
         for (&(e_start, e_len), (shadow, _, _)) in exact {
             if e_start < end && e_start.saturating_add(e_len) > start && !push(shadow) {
@@ -8973,7 +8986,9 @@ pub(crate) fn overlapping_host_buffer_raws(
         }
     }
     if OWN_MADE.load(Ordering::Relaxed) != 0
-        && let Some(exact) = &EXACT.lock().unwrap_or_else(|e| e.into_inner()).1
+        && end > EXACT_SPAN[0].load(Ordering::Relaxed)
+        && start < EXACT_SPAN[1].load(Ordering::Relaxed)
+        && let Some(exact) = &*EXACT.read().unwrap_or_else(|e| e.into_inner())
     {
         for (&(e_start, e_len), (shadow, _, _)) in exact {
             if e_start < end
@@ -9707,12 +9722,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -
 /// bytes), each with the asking that last took it; and the askings so far.
 type ExactMap = std::collections::HashMap<
     (u64, u64),
-    (Arc<Shadow>, u64, u64),
+    (Arc<Shadow>, AtomicU64, u64),
     std::hash::BuildHasherDefault<crate::host::AddressHash>,
 >;
 
-#[allow(clippy::type_complexity)]
-static EXACT: Mutex<(u64, Option<ExactMap>)> = Mutex::new((0, None));
+static EXACT: RwLock<Option<ExactMap>> = RwLock::new(None);
+static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
+static EXACT_SPAN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
 
 #[allow(clippy::type_complexity)]
 static EXACT_FREE: Mutex<(Vec<(u64, ID3D12Resource, usize, u64)>, u64)> = Mutex::new((Vec::new(), 0));
@@ -9730,16 +9746,25 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+    // Lock-shared fast path: cache hits never acquire an exclusive lock.
+    {
+        let guard = EXACT.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = &*guard
+            && let Some((shadow, used, _)) = map.get(&(address, len))
+        {
+            used.store(now, Ordering::Relaxed);
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+    }
     let now_ms = crate::host::now_ms();
     let mut evicted_shadows: Vec<(Arc<Shadow>, u64)> = Vec::new();
     {
-        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-        let (tick, slot) = &mut *guard;
-        *tick += 1;
-        let now = *tick;
-        let map = slot.get_or_insert_with(|| ExactMap::with_capacity_and_hasher(MANY, Default::default()));
-        if let Some((shadow, used, _)) = map.get_mut(&(address, len)) {
-            *used = now;
+        let mut guard = EXACT.write().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(|| ExactMap::with_capacity_and_hasher(MANY, Default::default()));
+        if let Some((shadow, used, _)) = map.get(&(address, len)) {
+            used.store(now, Ordering::Relaxed);
             shadow.used.store(crate::host::moment(), Ordering::Relaxed);
             return Some(shadow.clone());
         }
@@ -9747,7 +9772,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             map.retain(|_, (shadow, used, cap)| {
                 let keep = Arc::strong_count(shadow) > 1
                     || crate::host::references(&shadow.buffer) > 1
-                    || *used + LATELY > now;
+                    || used.load(Ordering::Relaxed) + LATELY > now;
                 if !keep {
                     evicted_shadows.push((shadow.clone(), *cap));
                 }
@@ -9810,12 +9835,10 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, slot) = &mut *guard;
-    let now = *tick;
-    let map = slot.get_or_insert_with(|| ExactMap::with_capacity_and_hasher(MANY, Default::default()));
-    if let Some((existing, used, _)) = map.get_mut(&(address, len)) {
-        *used = now;
+    let mut guard = EXACT.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(|| ExactMap::with_capacity_and_hasher(MANY, Default::default()));
+    if let Some((existing, used, _)) = map.get(&(address, len)) {
+        used.store(now, Ordering::Relaxed);
         existing.used.store(crate::host::moment(), Ordering::Relaxed);
         let won = existing.clone();
         drop(guard);
@@ -9829,7 +9852,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         }
         return Some(won);
     }
-    map.insert((address, len), (shadow.clone(), now, cap));
+    map.insert((address, len), (shadow.clone(), AtomicU64::new(now), cap));
+    EXACT_SPAN[0].fetch_min(address, Ordering::Relaxed);
+    EXACT_SPAN[1].fetch_max(address.saturating_add(len), Ordering::Relaxed);
     drop(guard);
     if was_reused {
         EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -9851,7 +9876,7 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.as_ref().map_or(0, ExactMap::len);
+    let kept = EXACT.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, ExactMap::len);
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} copies made + {:.1} reused per frame, {kept} kept",

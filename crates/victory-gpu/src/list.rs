@@ -351,7 +351,7 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 static STATE_IDLE: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(windows)]
-const STATE_IDLE_MOST: usize = 256;
+const STATE_IDLE_MOST: usize = 512;
 
 #[cfg(windows)]
 fn fresh_state() -> crate::draw::State {

@@ -31,7 +31,7 @@ pub(super) struct Handoff {
     pub(super) take: Option<CardTake>,
     pub(super) placed_writes: Vec<multi_queue::BufferAccess>,
     pub(super) flown: bool,
-    pub(super) heaps: crate::descriptor::SyncedHeaps,
+    pub(super) heaps: Option<crate::descriptor::SyncedHeaps>,
     pub(super) heaps_on: bool,
 }
 
@@ -42,8 +42,35 @@ unsafe impl Send for Handoff {}
 static SENDS: Mutex<(VecDeque<Box<Handoff>>, u64, u64)> = Mutex::new((VecDeque::new(), 0, 0));
 static SENDS_MOVED: Condvar = Condvar::new();
 static SENT_FENCE: AtomicU64 = AtomicU64::new(0);
+static PENDING_SENDS: AtomicU64 = AtomicU64::new(0);
 static EVER_PUBLISHED: AtomicBool = AtomicBool::new(false);
 static SEND_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Records a fence value signalled on the direct host queue (lock-free).
+#[inline]
+pub(super) fn note_sent(fence: u64) {
+    SENT_FENCE.fetch_max(fence, Ordering::Release);
+}
+
+/// Returns `true` when the host GPU queue currently has an uncompleted
+/// submission in flight or a published handoff queued on `victory-send`
+/// (non-blocking, zero mutex locks; provenance: ToLIManl/VIctory-Hydra#18
+/// 9141d9d13, justadudeinbulgaria, GPL-3.0-or-later).
+#[inline]
+pub(crate) fn card_busy() -> bool {
+    if PENDING_SENDS.load(Ordering::Acquire) > 0 {
+        return true;
+    }
+    let sent = SENT_FENCE.load(Ordering::Acquire);
+    if sent == 0 {
+        return false;
+    }
+    let Some(h) = host_made() else {
+        return false;
+    };
+    // SAFETY: plain non-blocking user-mode D3D12 fence query.
+    unsafe { h.fence.GetCompletedValue() < sent }
+}
 
 /// Whether preparing and sending run on two consecutive threads
 /// (`VICTORY_SUBMIT_SPLIT=0` disables; on by default when `relay_exact`,
@@ -69,6 +96,7 @@ pub(super) fn publish(handoff: Box<Handoff>) {
         );
     });
     EVER_PUBLISHED.store(true, Ordering::Relaxed);
+    PENDING_SENDS.fetch_add(1, Ordering::Release);
     let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
     sends.0.push_back(handoff);
     sends.1 += 1;
@@ -221,11 +249,13 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
-        stage.next("sending: waiting for the heaps' records");
-        let heaps_began = std::time::Instant::now();
-        drop(h.heaps);
-        crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, h.heaps_on);
-        crate::descriptor::make_waiting();
+        if let Some(heaps) = h.heaps {
+            stage.next("sending: waiting for the heaps' records");
+            let heaps_began = std::time::Instant::now();
+            drop(heaps);
+            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, h.heaps_on);
+            crate::descriptor::make_waiting();
+        }
         if let Some(table_sync) = crate::descriptor::flush_card_tables(&self.device, &self.fence, h.fence) {
             h.lists.insert(0, Some(table_sync));
             h.firsts.iter_mut().for_each(|first| *first += 1);
@@ -287,7 +317,8 @@ impl Host {
         if let Some((c_fence, cmd, spans)) = pending_async_check {
             multi_queue::dispatch_async_check(self, h.fence, c_fence, cmd, spans);
         }
-        SENT_FENCE.store(h.fence, Ordering::Relaxed);
+        note_sent(h.fence);
+        PENDING_SENDS.fetch_sub(1, Ordering::AcqRel);
         #[cfg(feature = "diagnostics")]
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);

@@ -36,6 +36,38 @@ static LIST_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static DROPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static DROP_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+#[cfg(feature = "diagnostics")]
+static DROP_BY_TYPE: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(feature = "diagnostics")]
+pub(crate) struct TaggedDrop<T>(pub(crate) &'static str, pub(crate) Option<T>);
+
+#[cfg(feature = "diagnostics")]
+impl<T> Drop for TaggedDrop<T> {
+    fn drop(&mut self) {
+        let started = std::time::Instant::now();
+        drop(self.1.take());
+        let us = started.elapsed().as_micros() as u64;
+        let mut map = DROP_BY_TYPE.lock().unwrap_or_else(|e| e.into_inner());
+        let e = map.entry(self.0).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += us;
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+#[inline]
+pub(crate) fn tag<T: 'static>(x: T) -> TaggedDrop<T> {
+    TaggedDrop(std::any::type_name::<T>(), Some(x))
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn tag<T: 'static>(x: T) -> T {
+    x
+}
+
 /// Whether the work goes to the reaper thread.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -164,12 +196,22 @@ pub(crate) fn recycle(lists: Vec<crate::list::Detached>, ran: Vec<usize>) {
 
 /// Drops `objects`, retired and due, on the reaper if there is one.
 pub(crate) fn dispose<T: 'static>(objects: T) {
+    #[cfg(feature = "diagnostics")]
+    let ty = std::any::type_name::<T>();
     run(false, move || {
         let started = std::time::Instant::now();
         drop(objects);
+        let us = started.elapsed().as_micros() as u64;
         let c = class();
         DROPS[c].fetch_add(1, Relaxed);
-        DROP_US[c].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        DROP_US[c].fetch_add(us, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut map = DROP_BY_TYPE.lock().unwrap_or_else(|e| e.into_inner());
+            let e = map.entry(ty).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += us;
+        }
     });
 }
 
@@ -192,6 +234,22 @@ pub(crate) fn summary(frames: f64) -> String {
             list_us as f64 / 1e3 / frames,
             drop_us as f64 / 1e3 / frames
         );
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut by_ty: Vec<(&'static str, u64, u64)> = {
+            let mut map = DROP_BY_TYPE.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *map).into_iter().map(|(k, (n, us))| (k, n, us)).collect()
+        };
+        by_ty.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        if !by_ty.is_empty() {
+            let detail: Vec<String> = by_ty
+                .into_iter()
+                .take(8)
+                .map(|(k, n, us)| format!("{k}={:.2}ms({:.1}x)", us as f64 / 1e3 / frames, n as f64 / frames))
+                .collect();
+            tracing::info!("reaper drop breakdown/frame: {}", detail.join(" | "));
+        }
     }
     out
 }

@@ -806,6 +806,46 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - **Active GPU Time (`ms * gpu_busy_pct`):** **`29.20 -> 27.16 ms/f` (`-2.04 ms/f`, `-7.0%`, `t=-6.03`)** — `B2` reached `26.63 ms` active GPU (~37.5 FPS GPU capacity).
   - **CPU/GPU Crossover Diagnosed:** `76%` (`+1.56 ms`) of the `2.04 ms` GPU saving leaked directly into `card_idle_ms` (`2.40 -> 3.96 ms`) and `starved_ms` (`1.72 -> 2.83 ms`), dropping GPU busy from `92.5% -> 87.3%`. Eliminating CPU starvation (`P11B`) is now the primary gate before further GPU shader wins (`P11C`) convert 1:1 into headline FPS.
 
+---
+
+## 27. Batch P11B — Phase 7B–7C CPU Contention, Submit Critical Path & Adaptive BAR Scaling
+
+### Root-Cause Diagnostics (`p11a-p7b-diag` + 5-Frame `p11a-p7b-tl.json` Timeline)
+- Built `--profile diag` (`--features victory-core/diagnostics,victory-hle/diagnostics,victory-loader/diagnostics`, omitting `victory-shader/diagnostics` so `cache-p11a` hit `q=0`).
+- Identified the top CPU critical-path stalls behind P11A's `3.96 ms/f` `card_idle` wall:
+  1. `HostHeap.textures` single-mutex contention: `104.35 ms/f` total thread-wait (`queue_texture` `83.03 ms/f` + `texture_slot_tabled` `21.32 ms/f`) behind `victory-heap`'s 27,891-slot `due_and_census` scans.
+  2. `execute_own` (`Present` compose/copy) calling `begin_sync_heaps`: `5.905 ms` single-frame stall right before `Present` (`2.92 ms/f` avg).
+  3. `HostList::close()` calling `take_coming()` on `victory-list-*` (`7.51–10.96 ms` stalls waiting on `victory-aside` inside `VICTORY_THIN`).
+  4. Global `EXACT` `Mutex` contention in `try_handle_buffer_barriers` (`7.65 ms/f`) and per-4-KiB-span `REMAPPED.lock()` in `watch::landing()` (`4.24 ms/f`).
+  5. `VICTORY_JOIN_PARTS=16` holding ready submissions while the GPU went idle.
+
+### Engineering Changes & Provenance
+1. **`HostHeap.textures` Lock-Decoupled Inbox (`crates/victory-gpu/src/descriptor/host.rs`):**
+   - Added `TexQueueOp` (`Written`, `Remove`, `TakeOut`), leaf lock `tex_inbox: Mutex<Vec<TexQueueOp>>` (strict lock order `textures -> tex_inbox`), atomic `tex_write_seq: AtomicU64`, `QueueMarks::compare_clear()`, `lock_textures()`, `drain_tex_inbox()`, `enqueue_tex_write()`, `enqueue_tex_remove()`, `enqueue_tex_remove_batch()`, and `apply_changed_batch()`.
+   - Eliminates `self.textures` lock acquisition on `queue_texture`, `texture_slot_tabled`, stale-view removal, and lock-free `texture_news()`.
+2. **Batch `REMAPPED` Notification (`crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/watch.rs`):**
+   - Added `descriptor::host::remapped_batch(spans)` pre-filtering against `SPANNED`, coalescing adjacent spans via `join()`, and acquiring `REMAPPED.lock()` once per batch instead of per 4 KiB page.
+3. **Skip `begin_sync_heaps` on `Present`/Internal Lists & Defer `take_coming()` (`crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/host/split.rs`):**
+   - Added `sync_heaps: bool` to `Host::submit()` (`false` for `execute_own` and internal sync uploads), `Handoff.heaps: Option<SyncedHeaps>`.
+   - Deferred `HostList::take_coming()` out of `HostList::close()` into `Host::submit()`, removing `victory-aside` waits from `VICTORY_THIN` `Recording::done()`.
+4. **Idle-GPU Fast-Kick Join Policy (`crates/victory-gpu/src/host/split.rs`, `crates/victory-gpu/src/host.rs`, `crates/victory-gpu/src/queue/behind.rs`):**
+   - Added lock-free `host::card_busy()` (`PENDING_SENDS` / `note_sent()`) and `VICTORY_JOIN_LOW_LATENCY` (default `1`: stop joining when GPU has zero uncompleted flights; `2`: also stop at `Job::Signal`; `0`: off).
+   - Provenance: `ToLIManl/VIctory-Hydra#18` commit `9141d9d13` (`justadudeinbulgaria`, GPL-3.0-or-later).
+5. **`EXACT` `RwLock` + `EXACT_SPAN` Fast Reject & 12–32 GB Adaptive BAR Cap (`crates/victory-gpu/src/shadow.rs`):**
+   - Converted `static EXACT` from `Mutex` to `RwLock<Option<ExactMap>>` with atomic `EXACT_TICK` and `EXACT_SPAN: [AtomicU64; 2]` for lock-free disjoint skips and shared reads on cache hits.
+   - Kept Tier 1 BAR cap at `26%` on `<=12 GiB` GPUs (smoke run `p11b-ab-B1` proved `34%` on RTX 5070 12 GB pushed `bar_mb=3132 MB`, triggering `tex_pressure=true` and `+2.5 ms` GPU latency) while scaling smoothly to `30%` on `14–19 GiB` and `34%` on `>=20 GiB` (RTX 5090 32 GB, up to `11 GiB`).
+6. **Reaper Churn & Shared Zeros (`crates/victory-gpu/src/list.rs`, `crates/victory-gpu/src/texture.rs`, `crates/victory-gpu/src/reaper.rs`):**
+   - Raised `STATE_IDLE_MOST` `256 -> 512` (matching `IDLE_MOST.0`) to reduce `draw::State` drop/realloc churn on `reaper`.
+   - Ported `VICTORY_SHARED_ZEROS` (`shared_zeros()`, provenance: `101Leafy` commit `72af84001`, GPL-3.0-or-later) for `zeros()` and `card_writes()` so texture zero-fills reuse a single card-memory zero buffer.
+   - Added `#[cfg(feature = "diagnostics")]` per-type `DROP_BY_TYPE` / `TaggedDrop` accounting in `reaper.rs` (zero cost in `--release`).
+
+### Verification & Observed Results
+- **Unit Tests:** `victory-gpu` 96/96 + `tex_inbox_fifo_and_done_compare_clear_parity` + `shadow::window_and_wc_tests` 4/4 PASS; `--release` build `0` new warnings; `crates/victory-gpu/src/host.rs` `654,160` bytes (`< 655,360` B cap).
+- **Clean 3-Pair Counter-Balanced Native 1440p `--release` A/B (`p11b2-ab-A1..A3` vs `B1..B3`, order `A1,B1,B2,A2,B3,A3`, `Scale=1.0`, `Settle=60`, `Measure=45`, `cache-p11a`, `q=0`, `rustc_max=0`, 6/6 `exit=0x00000000`, 3/3 candidate PNGs visually verified 100% lossless, `drops=0.000`, `draws_drift=0.19%`, `tex_pressure=false`):**
+  - `A` (`target-base-p11a`, P11A): median `29.90 FPS` (mean `29.58`), p50 `33.31 ms`, p99 `62.83 ms`, 1% low `13.46 FPS`, prep `17.89 ms`, `victory-submit` worked `22.13 ms`, `stood_thin` `7.49 ms`, copyback `8.28 ms`, reaper drop `30.41 ms`, PCIe RX/TX `4,248.9 / 663.9 MB/s`.
+  - `B` (`P11B`): median **`30.80 FPS` (`+0.90 FPS`)**, mean **`30.71 FPS` (`+1.13 FPS`, `-1.27 ms/f`)**, p50 **`32.70 ms` (`-0.61 ms`)**, p99 **`62.00 ms` (`-0.83 ms`)**, 1% low **`14.11 FPS` (`+0.65 FPS`)**, prep **`16.36 ms` (`-1.53 ms`, 3/3 faster)**, `victory-submit` worked **`21.16 ms` (`-0.97 ms`, 3/3 faster)**, `stood_thin` **`7.00 ms` (`-0.50 ms`)**, copyback **`7.83 ms` (`-0.45 ms`)**, reaper drop **`28.14 ms` (`-2.28 ms`)**, `sync_heaps` wait **`0.00 ms`**, PCIe RX/TX **`3,971.6 / 615.6 MB/s` (`-277 / -48 MB/s`)**, PSNR/ROI `OK` 3/3.
+
+
 
 
 

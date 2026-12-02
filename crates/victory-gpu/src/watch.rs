@@ -4002,13 +4002,12 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
     }
-    for &(at, len) in spans {
-        // A placed texture there changes with no descriptor written.
-        crate::descriptor::host::remapped(at, len);
-    }
-    for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
-        crate::descriptor::host::remapped(other, BLOCK);
-    }
+    crate::descriptor::host::remapped_batch(
+        spans
+            .iter()
+            .copied()
+            .chain(elsewhere.into_iter().flat_map(|(_, others)| others).map(|other| (other, BLOCK))),
+    );
     (noted, before)
 }
 
