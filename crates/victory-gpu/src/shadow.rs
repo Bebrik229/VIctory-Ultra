@@ -1107,6 +1107,40 @@ enum PromoteTier {
     Sysmem,
 }
 
+/// Whether Phase 9 adaptive VRAM may evict cold pinned BAR/Card windows (held only
+/// by unused descriptor slots) when BAR or VRAM is near full and hotter active
+/// sysmem windows are waiting (`VICTORY_ADAPTIVE_VRAM_SWAP=0`: disabled).
+fn adaptive_vram_swap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ADAPTIVE_VRAM_SWAP").is_none_or(|v| v != "0"))
+}
+
+/// Selects oldest-used cold pinned BAR/Card windows to unpin and evict within
+/// `(max_count, max_bytes)` so hot sysmem buffers can claim GDDR7 BAR space.
+fn select_cold_pinned_evictions(
+    mut cold_pinned: Vec<((u64, u64), u64)>,
+    max_count: usize,
+    max_bytes: u64,
+) -> Vec<(u64, u64, bool)> {
+    cold_pinned.sort_unstable_by_key(|&(_, used)| used);
+    let mut out = Vec::new();
+    let mut bytes = 0u64;
+    for (k, _) in cold_pinned {
+        if out.len() >= max_count {
+            break;
+        }
+        if !out.is_empty() && bytes.saturating_add(k.1) > max_bytes {
+            continue;
+        }
+        bytes = bytes.saturating_add(k.1);
+        out.push((k.0, k.1, true));
+        if bytes >= max_bytes {
+            break;
+        }
+    }
+    out
+}
+
 /// Computes smooth budget-proportional admission/eviction watermarks and BAR/DEFAULT caps
 /// across 8/12/16/24/32 GB discrete GPUs with a 3.5% hysteresis deadband and automatic
 /// texture-streaming / host-RAM pressure backoff.
@@ -5187,20 +5221,24 @@ fn rebalance_card_windows_adaptive() {
     const EVERY_MS: u64 = 500;
     const COLD_IDLE_MS: u64 = 4_000;
     const COLD_IDLE_FRAMES: u64 = 60;
+    const COLD_PINNED_IDLE_MS: u64 = 8_000;
+    const COLD_PINNED_IDLE_FRAMES: u64 = 120;
     const DWELL_MS: u64 = 10_000;
     const MIN_AGE_MS: u64 = 500;
     const HOT_IDLE_MS: u64 = 1_000;
     const MAX_EVICT_PER_TICK: usize = 64;
+    const MAX_PINNED_EVICT_PER_TICK: usize = 8;
+    const MAX_PINNED_EVICT_BYTES: u64 = 32 << 20;
     const MAX_PRESSURE_EVICT_BYTES: u64 = 32 << 20;
-    const MAX_PROMOTE_PER_TICK: usize = 4;
-    const MAX_PROMOTE_BYTES: u64 = 12 << 20;
+    const MAX_PROMOTE_PER_TICK: usize = 8;
+    const MAX_PROMOTE_BYTES: u64 = 24 << 20;
 
     if !cards() {
         return;
     }
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
-    static ADAPTIVE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [rebound_slots, pressure_evict_bytes, promoted_bar_bytes, promoted_card_bytes]
+    static ADAPTIVE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]; // [rebound_slots, pressure_evict_bytes, promoted_bar_bytes, promoted_card_bytes, pinned_cold_evict_bytes]
     let now = crate::host::now_ms();
     let prev = LAST_MS.load(Ordering::Relaxed);
     if now < prev.saturating_add(EVERY_MS)
@@ -5221,6 +5259,11 @@ fn rebalance_card_windows_adaptive() {
     let under_pressure = effective > policy.evict_line;
     let under_hard_pressure = effective > policy.hard_line;
     let target_after_pressure = (policy.admit_line + policy.evict_line) / 2;
+    let bar_used_pre = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    let want_swap = adaptive_vram_swap_on()
+        && !under_pressure
+        && !policy.tex_pressured
+        && (bar_used_pre >= policy.bar_cap * 80 / 100 || effective >= policy.admit_line);
 
     let (subsumed_keys, cold_keys, pressure_keys): (Vec<(u64, u64)>, Vec<(u64, u64, bool)>, Vec<(u64, u64, bool)>) = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -5237,7 +5280,22 @@ fn rebalance_card_windows_adaptive() {
             .take(MAX_EVICT_PER_TICK)
             .collect();
 
+        let has_hot_sysmem = want_swap
+            && map.values().any(|s| {
+                s.window
+                    && s.card.is_none()
+                    && !s.mapped
+                    && s.place.is_none()
+                    && !s.written.load(Ordering::Acquire)
+                    && !s.has_pending.load(Ordering::Acquire)
+                    && now.saturating_sub(s.created_ms) >= MIN_AGE_MS
+                    && now.saturating_sub(s.placed_ms.load(Ordering::Relaxed)) >= DWELL_MS
+                    && !crate::host::long_ago(s.used.load(Ordering::Relaxed), HOT_IDLE_MS, 0)
+                    && s.gpu_hits.load(Ordering::Relaxed) >= 3
+            });
+
         let mut cold: Vec<((u64, u64), u64, bool)> = Vec::new();
+        let mut cold_pinned: Vec<((u64, u64), u64)> = Vec::new();
         let mut pressure: Vec<((u64, u64), u64, bool)> = Vec::new();
         for (&k, s) in map.iter() {
             if !(s.card.is_some() || (s.mapped && s.window)) {
@@ -5251,16 +5309,30 @@ fn rebalance_card_windows_adaptive() {
             let unref = crate::host::references(&s.buffer) == 1;
             if dwell_ok && unref && crate::host::long_ago(used, COLD_IDLE_MS, COLD_IDLE_FRAMES) {
                 cold.push((k, used, false));
+            } else if has_hot_sysmem
+                && dwell_ok
+                && !unref
+                && crate::host::long_ago(used, COLD_PINNED_IDLE_MS, COLD_PINNED_IDLE_FRAMES)
+            {
+                cold_pinned.push((k, used));
             } else if under_pressure && (dwell_ok || under_hard_pressure) {
                 pressure.push((k, used, !unref));
             }
         }
         cold.sort_unstable_by_key(|&(_, used, _)| used);
-        let cold_out: Vec<(u64, u64, bool)> = cold
+        let mut cold_out: Vec<(u64, u64, bool)> = cold
             .into_iter()
             .take(MAX_EVICT_PER_TICK.saturating_sub(subsumed.len()))
             .map(|(k, _, unpin)| (k.0, k.1, unpin))
             .collect();
+        let rem_slots = MAX_EVICT_PER_TICK.saturating_sub(subsumed.len() + cold_out.len());
+        if !cold_pinned.is_empty() && rem_slots > 0 {
+            cold_out.extend(select_cold_pinned_evictions(
+                cold_pinned,
+                MAX_PINNED_EVICT_PER_TICK.min(rem_slots),
+                MAX_PINNED_EVICT_BYTES,
+            ));
+        }
         let pressure_out: Vec<(u64, u64, bool)> = if under_pressure {
             pressure.sort_unstable_by_key(|&(_, used, _)| used);
             let mut need = effective.saturating_sub(target_after_pressure).min(MAX_PRESSURE_EVICT_BYTES);
@@ -5336,6 +5408,7 @@ fn rebalance_card_windows_adaptive() {
             effective = effective.saturating_sub(shadow.len);
             if unpin && crate::host::references(&shadow.buffer) > 1 {
                 to_invalidate.push(shadow.buffer.as_raw() as usize);
+                ADAPTIVE_STATS[4].fetch_add(shadow.len, Ordering::Relaxed);
             }
             LET_GO[0].fetch_add(1, Ordering::Relaxed);
             LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
@@ -5572,6 +5645,7 @@ fn rebalance_card_windows_adaptive() {
             evicted = WINDOW_REBALANCE_STATS[0].load(Ordering::Relaxed),
             evicted_mb = WINDOW_REBALANCE_STATS[1].load(Ordering::Relaxed) >> 20,
             subsumed_mb = WINDOW_REBALANCE_STATS[5].load(Ordering::Relaxed) >> 20,
+            pinned_cold_evict_mb = ADAPTIVE_STATS[4].load(Ordering::Relaxed) >> 20,
             pressure_evict_mb = ADAPTIVE_STATS[1].load(Ordering::Relaxed) >> 20,
             promoted = WINDOW_REBALANCE_STATS[2].load(Ordering::Relaxed),
             promoted_mb = WINDOW_REBALANCE_STATS[3].load(Ordering::Relaxed) >> 20,
@@ -5751,7 +5825,7 @@ impl Shadow {
             dirty_updates: std::sync::atomic::AtomicU32::new(0),
             dirty_bytes: AtomicU64::new(0),
             created_ms: crate::host::now_ms(),
-            placed_ms: AtomicU64::new(crate::host::now_ms()),
+            placed_ms: AtomicU64::new(0),
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -9626,6 +9700,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -
                 shadow.window = true;
                 shadow.mapped = true;
                 shadow.read_only = read_only;
+                shadow.placed_ms.store(crate::host::now_ms(), Ordering::Relaxed);
                 return Some(Arc::new(shadow));
             }
             // When adaptive VRAM + BAR are active, newly seen windows overflowing BAR start in
@@ -9669,6 +9744,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -
             );
             let mut shadow = Shadow::new(buffer, data, gpu, start, len);
             shadow.window = true;
+            if card.is_some() {
+                shadow.placed_ms.store(crate::host::now_ms(), Ordering::Relaxed);
+            }
             shadow.card = card;
             if let Some(old) = &replacing_readonly {
                 shadow.used.store(old.used.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -10949,5 +11027,22 @@ mod window_and_wc_tests {
         // Higher GPU-read bandwidth / lower dirty churn scores higher.
         assert!(promote_priority_score(4 * MIB, 100, 0) > promote_priority_score(4 * MIB, 100, 10));
         assert!(promote_priority_score(4 * MIB, 100, 0) > promote_priority_score(1 * MIB, 100, 0));
+    }
+
+    #[test]
+    fn select_cold_pinned_evictions_orders_oldest_first_and_respects_caps() {
+        const MIB: u64 = 1 << 20;
+        let items = vec![
+            ((0x3000, 16 * MIB), 300),
+            ((0x1000, 12 * MIB), 100),
+            ((0x2000, 12 * MIB), 200),
+            ((0x4000, 12 * MIB), 400),
+        ];
+        // Max 32 MiB cap picks oldest 0x1000 (12 MiB) + 0x2000 (12 MiB) = 24 MiB, skips 0x3000 (would be 40 > 32) and 0x4000 (36 > 32).
+        let picked = super::select_cold_pinned_evictions(items.clone(), 8, 32 * MIB);
+        assert_eq!(picked, vec![(0x1000, 12 * MIB, true), (0x2000, 12 * MIB, true)]);
+        // Count cap strictly bounds selection.
+        let capped = super::select_cold_pinned_evictions(items, 1, 64 * MIB);
+        assert_eq!(capped, vec![(0x1000, 12 * MIB, true)]);
     }
 }

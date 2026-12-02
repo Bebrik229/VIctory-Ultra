@@ -4497,15 +4497,15 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        let (mut due, census) = host.texture_slots_due_meta(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
-            let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
+            let known: std::collections::HashSet<u32> = due.iter().map(|s| s.index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
             let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-            let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
-            due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
+            let (ahead, _) = host.texture_slots_due_meta(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+            due.extend(ahead.into_iter().filter(|s| !known.contains(&s.index)));
         }
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -4594,8 +4594,23 @@ impl State {
         if sync.is_none() {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
+        use crate::descriptor::host::TexSlotUpdate;
+        struct FlushSlotUpdates<'a> {
+            host: &'a crate::descriptor::host::HostHeap,
+            updates: Vec<TexSlotUpdate>,
+        }
+        impl Drop for FlushSlotUpdates<'_> {
+            fn drop(&mut self) {
+                self.host.apply_texture_slot_updates(&self.updates);
+            }
+        }
+        let mut flush = FlushSlotUpdates {
+            host,
+            updates: Vec::with_capacity(due.len().min(512)),
+        };
         let mut served = true;
-        for (index, write) in due {
+        for slot in due {
+            let (index, write, checked, prev_mapped) = (slot.index, slot.write, slot.checked, slot.mapped);
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
@@ -4629,12 +4644,20 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
-            if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
+            if let Some((at, len, print, looks, uploaded)) = checked {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                            flush.updates.push(TexSlotUpdate::Recheck {
+                                index,
+                                write,
+                                due: frame + wait,
+                                at: (at, len),
+                                print,
+                                looks: looks + 1,
+                                uploaded,
+                            });
                         }
                         // g6-vt2: looked at for good, every last interval
                         // (`VICTORY_HEAP_RECHECK_LONG=0`: done after the
@@ -4642,16 +4665,18 @@ impl State {
                         // textures (skin) long after their first upload;
                         // the host copy kept blocks of the old contents on
                         // faces and arms for the rest of the run.
-                        None if recheck_long() => host.texture_slot_recheck(
-                            index,
-                            write,
-                            frame + RECHECK_FRAMES[RECHECK_FRAMES.len() - 1],
-                            (at, len),
-                            print,
-                            looks,
-                            uploaded,
-                        ),
-                        None => host.texture_slot_done(index, write, None),
+                        None if recheck_long() => {
+                            flush.updates.push(TexSlotUpdate::Recheck {
+                                index,
+                                write,
+                                due: frame + RECHECK_FRAMES[RECHECK_FRAMES.len() - 1],
+                                at: (at, len),
+                                print,
+                                looks,
+                                uploaded,
+                            });
+                        }
+                        None => flush.updates.push(TexSlotUpdate::Done { index, write, again: None }),
                     }
                     continue;
                 }
@@ -4690,7 +4715,7 @@ impl State {
                 Some((_, View::Shader(object, _), _)) if worker => {
                     let held = crate::resource::hold(*object as This);
                     if held.is_none() {
-                        host.texture_slot_done(index, write, None);
+                        flush.updates.push(TexSlotUpdate::Done { index, write, again: None });
                         continue;
                     }
                     held
@@ -4706,15 +4731,15 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
-                    host.texture_slot_later(index, write, frame, most);
+                    flush.updates.push(TexSlotUpdate::Later { index, write, frame, most });
                     continue;
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    if mapped <= prev_mapped {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
-                        host.texture_slot_later(index, write, frame, most);
+                        flush.updates.push(TexSlotUpdate::Later { index, write, frame, most });
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {
@@ -4731,7 +4756,7 @@ impl State {
                 && crate::resource::buffer_bytes(*object as This).is_none()
                 && !crate::resource::title_fills(*object as This)
             {
-                host.texture_slot_done(index, write, None);
+                flush.updates.push(TexSlotUpdate::Done { index, write, again: None });
                 continue;
             }
             if !room {
@@ -4745,7 +4770,7 @@ impl State {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
+                        flush.updates.push(TexSlotUpdate::Held { index, write, due: frame + most });
                         if refused > 1024 {
                             break;
                         }
@@ -4820,7 +4845,7 @@ impl State {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
                     at_once();
-                    host.texture_slot_done(index, write, None);
+                    flush.updates.push(TexSlotUpdate::Done { index, write, again: None });
                     continue;
                 }
             };
@@ -4842,7 +4867,7 @@ impl State {
                     at_once();
                 }
                 // a render target, a depth or unordered access texture: the host's own
-                host.texture_slot_done(index, write, None);
+                flush.updates.push(TexSlotUpdate::Done { index, write, again: None });
                 continue;
             }
             // A texture that has a staging buffer now is one draws read
@@ -4888,9 +4913,17 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        flush.updates.push(TexSlotUpdate::Recheck {
+                            index,
+                            write,
+                            due: frame + again_in,
+                            at: (at, len),
+                            print,
+                            looks: 0,
+                            uploaded: frame,
+                        });
                     }
-                    None => host.texture_slot_done(index, write, again),
+                    None => flush.updates.push(TexSlotUpdate::Done { index, write, again }),
                 }
                 continue;
             }
@@ -5020,7 +5053,7 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, again);
+                flush.updates.push(TexSlotUpdate::Done { index, write, again });
                 continue;
             }
             // Uploaded: the list holds the staging buffer until it has run;
@@ -5051,11 +5084,20 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    flush.updates.push(TexSlotUpdate::Recheck {
+                        index,
+                        write,
+                        due: frame + again_in,
+                        at: (at, len),
+                        print,
+                        looks: 0,
+                        uploaded: frame,
+                    });
                 }
-                None => host.texture_slot_done(index, write, again),
+                None => flush.updates.push(TexSlotUpdate::Done { index, write, again }),
             }
         }
+        drop(flush);
         if frame_pass && texspk_pass_ms().is_some() {
             PASS_FRAME_NANOS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }

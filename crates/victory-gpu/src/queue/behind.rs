@@ -85,6 +85,11 @@ pub(super) trait Work: Send {
     fn help_ask(_: &Self::Ask) -> bool {
         false
     }
+    /// Cooperatively steals one chunk of any queued background work when the
+    /// head blocking entry is already active on another worker.
+    fn help_any() -> bool {
+        false
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -326,9 +331,10 @@ impl<W: Work> Lane<W> {
                         .and_then(|e| e.what.ask());
                     if let Some(ask) = blocking_ask {
                         // Cooperatively help translate an unclaimed recording in the
-                        // head blocking submission instead of sleeping idly on LP 14.
+                        // head blocking submission (or one queued chunk) instead of
+                        // sleeping idly while waiting on `VICTORY_THIN`.
                         drop(state);
-                        let helped = W::help_ask(&ask);
+                        let helped = W::help_ask(&ask) || W::help_any();
                         state = self.lock();
                         if helped {
                             if state.asked != state.served {
@@ -679,6 +685,10 @@ impl Work for Job {
             Ask::Lists(recordings) => recordings.iter().any(|r| r.try_help()),
             _ => false,
         }
+    }
+
+    fn help_any() -> bool {
+        crate::list::thin::try_help_any_chunk()
     }
 
     fn mark_now() -> u64 {

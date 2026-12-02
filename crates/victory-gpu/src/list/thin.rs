@@ -193,6 +193,10 @@ impl ReadyQueue {
         self.urgent.pop_front().or_else(|| self.normal.pop_front())
     }
 
+    fn pop_urgent(&mut self) -> Option<Arc<Recording>> {
+        self.urgent.pop_front()
+    }
+
     /// Moves `rec` from `normal` to `urgent` if currently queued there.
     fn promote(&mut self, rec: &Arc<Recording>) -> bool {
         if let Some(pos) = self.normal.iter().position(|r| Arc::ptr_eq(r, rec)) {
@@ -225,6 +229,14 @@ static HELP_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn help_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_HELP").is_none_or(|v| v != "0"))
+}
+
+/// Whether `victory-submit` also steals one chunk from any queued recording in
+/// [`READY`] (urgent-first) while its head blocking recording is active on a worker
+/// (`VICTORY_SUBMIT_STEAL=0`: off).
+fn submit_steal_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_STEAL").is_none_or(|v| v != "0"))
 }
 #[cfg(feature = "diagnostics")]
 static THIN_OP_NS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
@@ -425,6 +437,90 @@ impl Recording {
         crate::host::flush_retired();
         true
     }
+
+    /// Translates at most ONE pending chunk of `self` while `victory-submit` is
+    /// waiting on `VICTORY_THIN`, then releases `active` and re-queues if more
+    /// chunks remain so `victory-submit` immediately notices ready submissions.
+    fn try_help_one_chunk(self: &Arc<Self>) -> bool {
+        let (chunk, back) = {
+            let mut inner = held(&self.inner);
+            inner.queued = false;
+            if inner.active {
+                return false;
+            }
+            let Some(chunk) = inner.chunks.pop_front() else {
+                return false;
+            };
+            inner.active = true;
+            if inner.back == 0 {
+                #[cfg(feature = "diagnostics")]
+                let bl_t0 = std::time::Instant::now();
+                inner.back = back_list(self.kind) as usize;
+                #[cfg(feature = "diagnostics")]
+                THIN_BACK_LIST_NS.fetch_add(bl_t0.elapsed().as_nanos() as u64, Relaxed);
+            }
+            (chunk, inner.back as This)
+        };
+        let began = std::time::Instant::now();
+        let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+        let us = began.elapsed().as_micros() as u64;
+        STATS[0].fetch_add(calls, Relaxed);
+        STATS[1].fetch_add(us, Relaxed);
+        HELP_STATS[0].fetch_add(1, Relaxed);
+        HELP_STATS[1].fetch_add(us, Relaxed);
+        let (requeue, urgent) = {
+            let mut inner = held(&self.inner);
+            inner.kept.push(chunk);
+            if closed {
+                inner.closed = true;
+                inner.active = false;
+                let kept = std::mem::take(&mut inner.kept);
+                self.done.store(true, Release);
+                self.moved.notify_all();
+                drop(inner);
+                give_back(kept);
+                STATS[2].fetch_add(1, Relaxed);
+                crate::queue::line_moved();
+                (false, false)
+            } else {
+                inner.active = false;
+                if inner.waiting_for_back {
+                    self.moved.notify_all();
+                }
+                if !inner.chunks.is_empty() && !inner.queued {
+                    inner.queued = true;
+                    (true, self.priority.load(Acquire))
+                } else {
+                    (false, false)
+                }
+            }
+        };
+        if requeue {
+            held(&READY).push(Arc::clone(self), urgent);
+            WORK.notify_one();
+        }
+        crate::host::flush_retired();
+        true
+    }
+}
+
+/// Pops one unclaimed urgent (already-submitted) recording from [`READY`] and
+/// translates a single chunk on `victory-submit` while blocked on `VICTORY_THIN`.
+/// Never steals speculative `normal` chunks so `victory-submit` stays responsive
+/// when the blocking recording finishes.
+pub(crate) fn try_help_any_chunk() -> bool {
+    if !help_enabled() || !submit_steal_enabled() {
+        return false;
+    }
+    for _ in 0..4 {
+        let Some(rec) = held(&READY).pop_urgent() else {
+            return false;
+        };
+        if rec.try_help_one_chunk() {
+            return true;
+        }
+    }
+    false
 }
 
 impl Drop for Recording {

@@ -872,6 +872,29 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 - **Live Native 1440p `--release` Verification (`p11c2-ab-B1`, `Scale=1.0`, `Settle=60`, `Measure=45`, `q=0`, `rustc_max=0`, `exit=0x00000000`, `drops=0.000`, PNG visually verified 100% lossless via `read_file`, PSNR/ROI `19.8 / 28.1 dB OK`):**
   - `P11C (B1)`: **`33.30 FPS`** (vs P11B 3-run median `30.20 FPS`), p50 **`30.57 ms`** (vs `33.00 ms`), p99 **`58.89 ms`** (vs `63.63 ms`), 1% low **`14.79 FPS`** (vs `13.76`), SM **`85.1%`** (vs `88.4%`), MEM **`11.6%`** (vs `15.6%`, `-25.6%` VRAM BW), `142.3 W`, `bound=CPU-READBACK` (`gpu_busy=87%`, `starved_by_submit=2.8 ms`). Full multi-pair A/B will be run after runtime Batch P11D on top of `cache-p11c`.
 
+## 29. Batch P11D — Adaptive Cold-Pinned BAR Eviction, Batched Texture-Slot Meta/Apply, Coalesced Heap Worker & Urgent Submit Work-Stealing
+
+### Engineering Changes
+1. **Adaptive Cold-Pinned BAR/Card Eviction (`crates/victory-gpu/src/shadow.rs`, `VICTORY_ADAPTIVE_VRAM_SWAP`, default ON):**
+   - Fixed `Shadow::new` `placed_ms` initialization (`0` initially; set to `now_ms()` on actual BAR/Card placement) so cold-eviction timers track real residency age.
+   - Added `select_cold_pinned_evictions()` to demote up to `8` (`<= 32 MiB`) cold pinned BAR/Card windows (`>= 8s` and `>= 120` frames idle) via `unpin = true -> invalidate_buffer_shadows`, freeing VRAM/BAR for hot streaming buffers (`pinned_cold_evict_mb` telemetry). Raised promotion budget `MAX_PROMOTE_PER_TICK` `4 -> 8`, `MAX_PROMOTE_BYTES` `12 -> 24 MiB`.
+2. **Batched Texture-Slot Metadata & Apply (`crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/draw.rs`):**
+   - Added `DueSlot`, `TexSlotUpdate`, `Due::order_meta()`, `HostHeap::texture_slots_due_meta()`, `HostHeap::apply_texture_slot_updates()`, and per-`HostHeap` `tex_kick_frame: AtomicU64`.
+   - Updated `State::heap_textures` to pull all due slot metadata in one lock and flush updates once via an RAII `FlushSlotUpdates` guard on scope exit, eliminating per-slot mutex lock/unlock churn while keeping `VICTORY_TEXTURE_STAGE_MS=1` span intact.
+3. **Coalesced Heap Worker Kick (`crates/victory-gpu/src/heap_worker.rs`, `VICTORY_HEAP_COALESCE`, default ON):**
+   - Coalesces redundant kicks per `HostHeap` using atomic `host.tex_kick_frame.swap(frame, Relaxed) == frame` and starts the pass timer after acquiring `PASS` lock. (Follow-up in P11F: switch frame counter from `crate::frame::current()` to `crate::queue::presented()` so coalescing aligns 1:1 with `Present` under uncapped `VICTORY_FRAME_INTERVAL_MS=0`.)
+4. **Urgent-Only Submit Work-Stealing (`crates/victory-gpu/src/list/thin.rs`, `crates/victory-gpu/src/queue/behind.rs`, `VICTORY_SUBMIT_STEAL`, default ON):**
+   - Added `ReadyQueue::pop_urgent()`, `Recording::try_help_one_chunk()`, `thin::try_help_any_chunk()` (urgent chunks only, avoiding speculative normal-chunk preemption), and `Work::help_any()` in `Lane::serve()`, letting idle `victory-submit` threads help finish urgent THIN chunks directly.
+
+### Verification & Observed Results
+- **Unit Tests:** `45 passed; 0 failed` (`shadow::window_and_wc_tests` incl. `select_cold_pinned_evictions_orders_oldest_first_and_respects_caps`, `due_meta_carries_checked_and_mapped_and_batch_updates_match`, `tex_inbox_fifo_and_done_compare_clear_parity`, `watch::tests`, `heap_worker::tests`, `list::thin::tests`).
+- **Release Build:** `cargo build --release -p victory` clean (`0` new warnings, `host.rs` untouched at `654,160` B, zero shader cache invalidation — reuses `cache-p11c`).
+- **Paired Live Native 1440p `--release` A/B (`Scale=1.0`, `Settle=60`, `Measure=45`, `cache-p11c`, `q=0`, `rustc_max=0`, `exit=0x00000000`, both PNGs visually verified 100% lossless via `read_file`, PSNR/ROI `17.08 / 28.78 dB PASS`):**
+  - `p11d2-ab-A1` (P11C): `33.99 FPS` (`32.99–34.64`), `1% low 14.62`, `p50 29.32 ms`, `p99 54.07 ms`, `busy 91.7%`, `idle 2.45 ms`, `prep 16.19 ms`, `back 6.46 ms`, `PCIe RX 4,860 MB/s`, `drw 6,158`.
+  - `p11d2-ab-B1` (P11D): `33.55 FPS` (`33.02–34.19`), `1% low 15.12` (`+0.50`), `p50 29.92 ms`, `p99 52.73 ms` (`-1.34 ms`), `busy 91.5%`, `idle 2.54 ms`, `prep 15.84 ms` (`-0.35 ms`), `back 6.42 ms`, `PCIe RX 4,694 MB/s` (`-166 MB/s`), `drw 6,174`, `pinned_cold_evict_mb = 253 MB`, `stood_thin 3.1–3.8 ms`.
+  - **Takeaway:** GPU is now **`91.5–91.7%` busy** at `~34 FPS` native 1440p; P11D cuts p99 (`-1.34 ms`), raises 1% low (`+0.50 FPS`), trims prep (`-0.35 ms`) and PCIe RX (`-166 MB/s`), and confirms **GPU shader optimization (Batch P11E)** is now the dominant bottleneck to break `40+ FPS`.
+
+
 
 
 

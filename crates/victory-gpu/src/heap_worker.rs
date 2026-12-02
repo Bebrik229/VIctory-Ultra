@@ -249,6 +249,13 @@ static JOB: OnceLock<Job> = OnceLock::new();
 static PASS: Mutex<()> = Mutex::new(());
 static URGENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Coalesces repeated `victory-heap` kicks within the same frame per `HostHeap`
+/// (`VICTORY_HEAP_COALESCE=0`: wake on every bindless pass as before).
+pub(crate) fn coalesce_kicks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_COALESCE").is_none_or(|v| v != "0"))
+}
+
 pub(crate) fn kick(heap: &Heap) -> bool {
     if !on() {
         return false;
@@ -278,6 +285,15 @@ pub(crate) fn kick(heap: &Heap) -> bool {
     let Some(job) = JOB.get().filter(|_| started) else {
         return false;
     };
+    if coalesce_kicks() {
+        let frame = crate::frame::current();
+        if frame > 0
+            && let Some(host) = heap.host()
+            && host.tex_kick_frame.swap(frame, Relaxed) == frame
+        {
+            return true;
+        }
+    }
     let _prev = lock(&job.heap).replace(HeldHeap::new(heap));
     job.wake.notify_one();
     true
@@ -317,9 +333,9 @@ fn worker() {
                 }
             }
         };
-        let started = std::time::Instant::now();
         {
             let _pass = lock(&PASS);
+            let started = std::time::Instant::now();
             let heap = heap.heap();
             if let Some(host) = heap.host() {
                 let mut batch = Batch::new(heap);
@@ -330,8 +346,8 @@ fn worker() {
                     None,
                 );
             }
+            STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         }
-        STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         while make_way() {
             std::thread::yield_now();
         }
