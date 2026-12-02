@@ -126,7 +126,7 @@ enum Key {
 /// it, and each block's children in the dominator tree.
 pub(super) struct Tree {
     pub(super) order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     pub(super) preds: Vec<Vec<usize>>,
     /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
@@ -457,7 +457,7 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
-        self.optimise_inner(passes, None, false, false, false, false, false, false);
+        self.optimise_inner(passes, None, false, false, false, false, false, false, false);
     }
 
     /// Runs the clean-up passes named in `passes` plus the bit-exact 64-bit
@@ -473,6 +473,7 @@ impl Module {
             crate::emit::opt_sink_inputs_on(),
             crate::emit::opt_p6b_on(),
             crate::emit::opt_p7c_on(),
+            crate::emit::opt_p8_on(),
         );
     }
 
@@ -487,6 +488,7 @@ impl Module {
         sink_inputs: bool,
         opt_p6b: bool,
         opt_p7c: bool,
+        opt_p8: bool,
     ) {
         if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
             if narrow64_bits && passes & DEAD != 0 {
@@ -499,21 +501,24 @@ impl Module {
             for _ in 0..4 {
                 let mut changed = false;
                 if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
-                    changed |= self.merge_with(passes, narrow64_bits, opt_p7c);
+                    changed |= self.merge_with(passes, narrow64_bits, opt_p7c, opt_p8);
                 }
                 if narrow64_bits && passes & FOLD != 0 && self.narrow64_truncs() {
                     changed = true;
                 }
-                if mesh_hoist && passes & FOLD != 0 && self.fold_mesh_count_ranges(threads, opt_p7c) {
+                if mesh_hoist && passes & FOLD != 0 && self.fold_mesh_count_ranges(threads, opt_p7c, opt_p8) {
                     changed = true;
                 }
                 if opt_p6b && passes & FOLD != 0 {
                     changed |= self.p6b_peepholes();
-                    changed |= self.simplify_legacy_mul_guards(opt_p7c);
+                    changed |= self.simplify_legacy_mul_guards(opt_p7c, opt_p8);
                     changed |= self.fuse_same_cond_diamonds();
                 }
+                if opt_p8 && passes & FOLD != 0 {
+                    changed |= self.simplify_p8_float_guards();
+                }
                 if opt_p7c && passes & FOLD != 0 {
-                    changed |= self.p7c_peepholes();
+                    changed |= self.p7c_peepholes(opt_p8);
                     changed |= self.thread_correlated_branches();
                     changed |= self.flatten_tiny_wave_guards();
                 }
@@ -524,7 +529,7 @@ impl Module {
                     changed |= self.prune();
                 }
                 if passes & LICM != 0 {
-                    changed |= self.licm();
+                    changed |= self.licm(opt_p8);
                 }
                 if opt_p7c && passes & FOLD != 0 {
                     changed |= self.simplify_cfg_empty_blocks();
@@ -1007,6 +1012,10 @@ impl Module {
         }
     }
 
+    pub(super) fn is_bool_not_public(&self, v: V) -> Option<V> {
+        self.is_bool_not(v)
+    }
+
     /// Simplifies `xor(x, true)` for an `i1` instruction `i`: returns a direct
     /// replacement value when possible, or rewrites `self.insts[i].op` in place
     /// to an inverted comparison or `xor(x, true)`.
@@ -1109,7 +1118,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, opt_p8: bool, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -1649,6 +1658,51 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) if opt_p8 && args.len() == 2 => {
+                let (op_v, x_v) = (args[0], args[1]);
+                if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                    && self.funcs[f as usize].name == "dx.op.unary.f32"
+                    && let (Some((32, op)), Some(x)) = (self.int_k(op_v), self.float_k(x_v))
+                {
+                    let bits = x.to_bits();
+                    let sub = x != 0.0 && x.is_subnormal();
+                    let folded_bits = match op {
+                        6 => Some(bits & 0x7FFF_FFFF),
+                        7 => Some(if x.is_nan() || x <= 0.0 {
+                            0u32
+                        } else if x >= 1.0 {
+                            1.0f32.to_bits()
+                        } else {
+                            bits
+                        }),
+                        26 => Some(if x.is_nan() {
+                            bits | 0x0040_0000
+                        } else {
+                            x.round_ties_even().to_bits()
+                        }),
+                        27 if !sub => Some(if x.is_nan() {
+                            bits | 0x0040_0000
+                        } else {
+                            x.floor().to_bits()
+                        }),
+                        28 if !sub => Some(if x.is_nan() {
+                            bits | 0x0040_0000
+                        } else {
+                            x.ceil().to_bits()
+                        }),
+                        29 => Some(if x.is_nan() {
+                            bits | 0x0040_0000
+                        } else {
+                            x.trunc().to_bits()
+                        }),
+                        _ => None,
+                    };
+                    if let Some(fb) = folded_bits {
+                        return Some(self.f32(fb));
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -2185,7 +2239,7 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
     /// over the dominator tree. Returns whether anything changed.
-    fn merge_with(&mut self, passes: u32, narrow64_bits: bool, opt_p7c: bool) -> bool {
+    fn merge_with(&mut self, passes: u32, narrow64_bits: bool, opt_p7c: bool, opt_p8: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -2416,7 +2470,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed).or_else(|| {
+                    && let Some(v) = self.simplify(i, opt_p8, &mut changed).or_else(|| {
                         narrow64_bits
                             .then(|| self.simplify_narrow64_bits(i, &kb, &mut changed))
                             .flatten()
@@ -3009,7 +3063,7 @@ impl Module {
 
     /// Whether `h` is an annotated read-only SRV handle (buffer or texture,
     /// `kind & 0x1000 == 0` and `kind & 0xFF in 1..=12`).
-    fn is_readonly_srv_handle(&self, h: V) -> bool {
+    pub(super) fn is_readonly_srv_handle(&self, h: V) -> bool {
         let V::Inst(a) = h else { return false };
         let Op::Call(f, args) = &self.insts[a as usize].op else {
             return false;
@@ -3059,6 +3113,7 @@ impl Module {
         i: u32,
         guaranteed: bool,
         loop_writes_mem: bool,
+        opt_p8: bool,
     ) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
@@ -3082,6 +3137,10 @@ impl Module {
                 if effects[*f as usize] == Effect::Reads {
                     if !crate::emit::speed::on(crate::emit::speed::HOIST) || args.len() < 2 {
                         return false;
+                    }
+                    if opt_p8 && guaranteed && !loop_writes_mem && self.is_readonly_srv_load(*f, args)
+                    {
+                        return true;
                     }
                     let name = self.funcs[*f as usize].name.as_str();
                     if !(name.starts_with("dx.op.rawBufferLoad.")
@@ -3189,7 +3248,7 @@ impl Module {
 
     /// [`LICM`]: hoists pure, non-trapping loop-invariant instructions out of
     /// natural loops (innermost first) to their dominating preheader.
-    fn licm(&mut self) -> bool {
+    fn licm(&mut self, opt_p8: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -3309,11 +3368,20 @@ impl Module {
                 self.blocks[b]
                     .body
                     .iter()
-                    .any(|&inst_id| match self.insts[inst_id as usize].op {
-                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-                        Op::Call(f, _) => {
-                            effects[f as usize] == Effect::Writes
-                                && write_kind(&self.funcs[f as usize]) != WriteKind::OutputOnly
+                    .any(|&inst_id| match &self.insts[inst_id as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => !opt_p8,
+                        Op::Call(f, args) => {
+                            if effects[*f as usize] != Effect::Writes {
+                                return false;
+                            }
+                            match write_kind(&self.funcs[*f as usize]) {
+                                WriteKind::OutputOnly => false,
+                                WriteKind::Barrier if opt_p8 => {
+                                    let mode = args.get(1).and_then(|&v| self.int_k(v)).map(|(_, k)| k);
+                                    mode.is_none_or(|m| m & (1 | 2 | 4) != 0)
+                                }
+                                _ => true,
+                            }
                         }
                         _ => false,
                     })
@@ -3333,7 +3401,7 @@ impl Module {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
-                        if self.can_hoist(&effects, i, guaranteed, loop_writes_mem)
+                        if self.can_hoist(&effects, i, guaranteed, loop_writes_mem, opt_p8)
                             && self.operands_invariant(
                                 i,
                                 &loops[idx].in_loop,
@@ -8888,6 +8956,304 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        #[ignore = "GPU benchmark: cargo test --release -p victory-shader --locked bench_p8_blackwell_hw_gpu -- --ignored --nocapture"]
+        fn bench_p8_blackwell_hw_gpu() {
+            let _one = crate::emit::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let host = hw_host().expect("hardware SM 6.6 GPU required");
+
+            let make_host_shader = |dxil: Vec<u8>| HostShader {
+                stage: HwStage::Cs,
+                dxil,
+                user_data: (0..4)
+                    .map(|d| crate::emit::UserData {
+                        index: d,
+                        slot: 0,
+                        root: RootType::Constants,
+                        dword: d,
+                    })
+                    .collect(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                table_reads: None,
+                code_table: Vec::new(),
+            };
+
+            let emit_sw_rndne = |s: &mut Shader, b: usize, f: V| -> V {
+                let (i32t, f32t) = (s.t.i32, s.t.f32);
+                let a = s.m.cast(b, Cast::Bitcast, f, i32t);
+                let (sign_mask, mag_mask, qnan_bit, inf_bits) = (
+                    s.m.i32(0x8000_0000),
+                    s.m.i32(0x7FFF_FFFF),
+                    s.m.i32(0x0040_0000),
+                    s.m.i32(0x7F80_0000),
+                );
+                let (two23, half, one_f) =
+                    (s.m.i32(0x4B00_0000), s.m.i32(0x3F00_0000), s.m.i32(0x3F80_0000));
+                let (k0, k1, k23, k31, k150) =
+                    (s.m.i32(0), s.m.i32(1), s.m.i32(23), s.m.i32(31), s.m.i32(150));
+                let sign = s.m.bin(b, Bin::And, a, sign_mask);
+                let mag = s.m.bin(b, Bin::And, a, mag_mask);
+                let exp = s.m.bin(b, Bin::LShr, mag, k23);
+                let shift_raw = s.m.bin(b, Bin::Sub, k150, exp);
+                let shift = s.m.bin(b, Bin::And, shift_raw, k31);
+                let half_shift_raw = s.m.bin(b, Bin::Sub, shift, k1);
+                let half_shift = s.m.bin(b, Bin::And, half_shift_raw, k31);
+                let unit = s.m.bin(b, Bin::Shl, k1, shift);
+                let frac_mask = s.m.bin(b, Bin::Sub, unit, k1);
+                let half_bit = s.m.bin(b, Bin::Shl, k1, half_shift);
+                let rem = s.m.bin(b, Bin::And, mag, frac_mask);
+                let ones = s.m.i32(u32::MAX);
+                let not_frac = s.m.bin(b, Bin::Xor, frac_mask, ones);
+                let trunc = s.m.bin(b, Bin::And, mag, not_frac);
+                let gt_half = s.m.cmp(b, pred::IUGT, rem, half_bit);
+                let eq_half = s.m.cmp(b, pred::EQ, rem, half_bit);
+                let lsb = s.m.bin(b, Bin::And, trunc, unit);
+                let odd = s.m.cmp(b, pred::NE, lsb, k0);
+                let tie_up = s.m.bin(b, Bin::And, eq_half, odd);
+                let inc = s.m.bin(b, Bin::Or, gt_half, tie_up);
+                let add = s.m.select(b, inc, unit, k0);
+                let rounded_mag = s.m.bin(b, Bin::Add, trunc, add);
+                let mid = s.m.bin(b, Bin::Or, sign, rounded_mag);
+                let lt_one = s.m.cmp(b, pred::IULT, mag, one_f);
+                let le_half = s.m.cmp(b, pred::IULE, mag, half);
+                let signed_one = s.m.bin(b, Bin::Or, sign, one_f);
+                let small = s.m.select(b, le_half, sign, signed_one);
+                let r = s.m.select(b, lt_one, small, mid);
+                let ge_two23 = s.m.cmp(b, pred::IUGE, mag, two23);
+                let is_nan = s.m.cmp(b, pred::IUGT, mag, inf_bits);
+                let quiet = s.m.bin(b, Bin::Or, a, qnan_bit);
+                let large = s.m.select(b, is_nan, quiet, a);
+                let bits = s.m.select(b, ge_two23, large, r);
+                s.m.cast(b, Cast::Bitcast, bits, f32t)
+            };
+
+            // --- Part 1: Runtime Round_ne parity on RTX 5070 ---
+            let test_vals: [u32; 32] = [
+                0.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                0.5f32.to_bits(),
+                (-0.5f32).to_bits(),
+                1.5f32.to_bits(),
+                (-1.5f32).to_bits(),
+                2.5f32.to_bits(),
+                (-2.5f32).to_bits(),
+                3.5f32.to_bits(),
+                (-3.5f32).to_bits(),
+                4.5f32.to_bits(),
+                (-4.5f32).to_bits(),
+                0.49999997f32.to_bits(),
+                (-0.49999997f32).to_bits(),
+                0.50000006f32.to_bits(),
+                (-0.50000006f32).to_bits(),
+                1.4999999f32.to_bits(),
+                1.5000001f32.to_bits(),
+                2.4999998f32.to_bits(),
+                2.5000002f32.to_bits(),
+                8388607.5f32.to_bits(),
+                (-8388607.5f32).to_bits(),
+                8388608.0f32.to_bits(),
+                (-8388608.0f32).to_bits(),
+                1e-38f32.to_bits(),
+                (-1e-38f32).to_bits(),
+                0x0000_0001, // min subnormal
+                0x8000_0001, // -min subnormal
+                f32::INFINITY.to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+                0x7FC0_0001, // +qNaN payload
+                0x7F80_0001, // +sNaN payload
+            ];
+            let build_rndne_parity = |hw_op: bool| -> HostShader {
+                let mut s = Shader::new(false);
+                s.threads = Some([32, 1, 1]);
+                s.user_data = 4;
+                let (e, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+                let (k0, k1, k4) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
+                let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+                let h_srv = s.heap_handle(e, k0, false, false, (11, 0));
+                let h_uav = s.heap_handle(e, k1, false, false, (11 | 0x1000, 0));
+                let byte = s.m.bin(e, Bin::Mul, tid, k4);
+                let u = s.m.undef(i32t);
+                let m1 = s.m.i8(1);
+                let ld = s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, byte, u, m1, k4]);
+                let x = s.m.extract(e, ld, 0);
+                let r = if hw_op {
+                    s.op(e, "unary.f32", Attr::ReadNone, f32t, 26, &[x])
+                } else {
+                    emit_sw_rndne(&mut s, e, x)
+                };
+                let bits = s.m.cast(e, Cast::Bitcast, r, i32t);
+                s.op(e, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, byte, u, bits, u, u, u, m1, k4]);
+                s.m.terminate(e, Term::Ret);
+                s.m.optimise(DEFAULT);
+                let dxil = with_shader_opt(0, || s.finish());
+                validate_dxil(&dxil);
+                make_host_shader(dxil)
+            };
+            let run_with_srv = |sh: &HostShader, srv_data: &[u32]| -> Vec<u32> {
+                let (root, pso) = host.compute_pipeline(sh).unwrap();
+                let views = [
+                    View::Buffer {
+                        data: srv_data,
+                        stride: crate::emit::host::Stride::Raw,
+                    },
+                    View::RawUav(srv_data.len() as u32),
+                ];
+                let d = Dispatch {
+                    roots: vec![(0, Root::Constants(vec![0, 0, 0, 0]))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                };
+                let outs = host.dispatch(&root, &pso, &d).unwrap();
+                outs[0].clone()
+            };
+            let sw_out = run_with_srv(&build_rndne_parity(false), &test_vals);
+            let hw_out = run_with_srv(&build_rndne_parity(true), &test_vals);
+            println!("\n=== P8 Parity: Runtime Round_ne (32 edge cases on RTX 5070) ===");
+            let mut finite_mismatches = 0usize;
+            for (idx, &inp) in test_vals.iter().enumerate() {
+                let f = f32::from_bits(inp);
+                let sw = sw_out[idx];
+                let hw = hw_out[idx];
+                if sw != hw {
+                    println!(
+                        "  DIFF idx={idx:2} in={inp:#010x} ({f:?}) | sw={sw:#010x} ({:?}) | hw={hw:#010x} ({:?})",
+                        f32::from_bits(sw),
+                        f32::from_bits(hw)
+                    );
+                    if !f.is_nan() {
+                        finite_mismatches += 1;
+                    }
+                }
+            }
+            println!("  non-NaN bit-exact mismatches: {finite_mismatches}");
+
+            // --- Part 2: Round_ne Throughput (SW 34-inst vs HW 1-inst) ---
+            let build_rndne_bench = |hw_op: bool| -> HostShader {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                s.user_data = 4;
+                let ud = s.user_data_handle();
+                let (e, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+                let (k0, k1, k4) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
+                let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+                let cb0 = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+                let iters = s.m.extract(e, cb0, 0);
+                let step_bits = s.m.extract(e, cb0, 1);
+                let step = s.m.cast(e, Cast::Bitcast, step_bits, f32t);
+                let init = s.m.cast(e, Cast::UiToFp, tid, f32t);
+                let (head, exit) = (s.m.new_block(), s.m.new_block());
+                s.m.terminate(e, Term::Br(head));
+                let ip = s.m.phi(head, i32t);
+                let accp = s.m.phi(head, f32t);
+                let mut x = accp;
+                for _ in 0..8 {
+                    let t = s.m.bin(head, Bin::Add, x, step);
+                    x = if hw_op {
+                        s.op(head, "unary.f32", Attr::ReadNone, f32t, 26, &[t])
+                    } else {
+                        emit_sw_rndne(&mut s, head, t)
+                    };
+                }
+                let next_i = s.m.bin(head, Bin::Add, ip, k1);
+                let more = s.m.cmp(head, pred::IULT, next_i, iters);
+                s.m.terminate(head, Term::CondBr(more, head, exit));
+                s.m.set_phi(ip, vec![(k0, e), (next_i, head)]);
+                s.m.set_phi(accp, vec![(init, e), (x, head)]);
+                let bits = s.m.cast(exit, Cast::Bitcast, x, i32t);
+                let h_uav = s.heap_handle(exit, k0, false, false, (11 | 0x1000, 0));
+                let byte = s.m.bin(exit, Bin::Mul, tid, k4);
+                let u = s.m.undef(i32t);
+                let m1 = s.m.i8(1);
+                s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, byte, u, bits, u, u, u, m1, k4]);
+                s.m.terminate(exit, Term::Ret);
+                s.m.optimise(DEFAULT);
+                let dxil = with_shader_opt(0, || s.finish());
+                validate_dxil(&dxil);
+                make_host_shader(dxil)
+            };
+            println!("\n=== P8 Microbench 1: rndne_f32 (8 chained/iter x 256 iters, 4096x64 threads) ===");
+            let (out_sw, us_sw) = dispatch_timed(&host, &build_rndne_bench(false), &[256, 0.73f32.to_bits(), 0, 0], 4096 * 64, 0, [4096, 1, 1], 5, 25).unwrap();
+            let (out_hw, us_hw) = dispatch_timed(&host, &build_rndne_bench(true), &[256, 0.73f32.to_bits(), 0, 0], 4096 * 64, 0, [4096, 1, 1], 5, 25).unwrap();
+            assert_eq!(out_sw, out_hw, "rndne bench parity mismatch!");
+            println!("  SW 34-inst rndne_f32: {us_sw:8.2} us | HW Round_ne: {us_hw:8.2} us | speedup: {:.2}x", us_sw / us_hw);
+
+            // --- Part 3: Integer med3/min/max (icmp+select vs dx.op.binary.i32 IMin/IMax) ---
+            let build_med3_bench = |use_intrinsic: bool| -> HostShader {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                s.user_data = 4;
+                let ud = s.user_data_handle();
+                let (e, i32t) = (s.entry, s.t.i32);
+                let (k0, k1, k4) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
+                let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+                let cb0 = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+                let iters = s.m.extract(e, cb0, 0);
+                let c1 = s.m.extract(e, cb0, 1);
+                let c2 = s.m.extract(e, cb0, 2);
+                let (head, exit) = (s.m.new_block(), s.m.new_block());
+                s.m.terminate(e, Term::Br(head));
+                let ip = s.m.phi(head, i32t);
+                let ap = s.m.phi(head, i32t);
+                let bp = s.m.phi(head, i32t);
+                let (mut a, mut b) = (ap, bp);
+                let imin = |s: &mut Shader, x: V, y: V| -> V {
+                    if use_intrinsic {
+                        s.op(head, "binary.i32", Attr::ReadNone, i32t, 38, &[x, y])
+                    } else {
+                        let t = s.m.cmp(head, pred::SLT, x, y);
+                        s.m.select(head, t, x, y)
+                    }
+                };
+                let imax = |s: &mut Shader, x: V, y: V| -> V {
+                    if use_intrinsic {
+                        s.op(head, "binary.i32", Attr::ReadNone, i32t, 37, &[x, y])
+                    } else {
+                        let t = s.m.cmp(head, pred::SGT, x, y);
+                        s.m.select(head, t, x, y)
+                    }
+                };
+                for _ in 0..8 {
+                    let d = s.m.bin(head, Bin::Xor, a, b);
+                    let lo = imin(&mut s, a, b);
+                    let hi = imax(&mut s, a, b);
+                    let t = imin(&mut s, hi, d);
+                    let m = imax(&mut s, lo, t);
+                    a = s.m.bin(head, Bin::Add, m, c1);
+                    b = s.m.bin(head, Bin::Sub, d, c2);
+                }
+                let next_i = s.m.bin(head, Bin::Add, ip, k1);
+                let more = s.m.cmp(head, pred::IULT, next_i, iters);
+                s.m.terminate(head, Term::CondBr(more, head, exit));
+                s.m.set_phi(ip, vec![(k0, e), (next_i, head)]);
+                s.m.set_phi(ap, vec![(tid, e), (a, head)]);
+                s.m.set_phi(bp, vec![(c2, e), (b, head)]);
+                let res = s.m.bin(exit, Bin::Add, a, b);
+                let h_uav = s.heap_handle(exit, k0, false, false, (11 | 0x1000, 0));
+                let byte = s.m.bin(exit, Bin::Mul, tid, k4);
+                let u = s.m.undef(i32t);
+                let m1 = s.m.i8(1);
+                s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, byte, u, res, u, u, u, m1, k4]);
+                s.m.terminate(exit, Term::Ret);
+                s.m.optimise(DEFAULT);
+                let dxil = with_shader_opt(0, || s.finish());
+                validate_dxil(&dxil);
+                make_host_shader(dxil)
+            };
+            println!("\n=== P8 Microbench 2: med3_i32 (8/iter x 256 iters, 4096x64 threads) ===");
+            let (out_sel, us_sel) = dispatch_timed(&host, &build_med3_bench(false), &[256, 17, 0x12345, 0], 4096 * 64, 0, [4096, 1, 1], 5, 25).unwrap();
+            let (out_int, us_int) = dispatch_timed(&host, &build_med3_bench(true), &[256, 17, 0x12345, 0], 4096 * 64, 0, [4096, 1, 1], 5, 25).unwrap();
+            assert_eq!(out_sel, out_int, "med3_i32 parity mismatch!");
+            println!("  icmp+select med3_i32: {us_sel:8.2} us | IMin/IMax intrinsic: {us_int:8.2} us | speedup: {:.2}x", us_sel / us_int);
+        }
     }
 
     #[test]
@@ -9060,7 +9426,7 @@ mod tests {
             m.call(b, store_f, vec![k1, sh32]);
             m.terminate(b, Term::Ret);
             let inputs = vec![vec![7, 13, 0x1234_5678, 0x9ABC_DEF0]];
-            m.optimise_inner(ALL, None, narrow, false, false, false, false, false);
+            m.optimise_inner(ALL, None, narrow, false, false, false, false, false, false);
             (m, inputs)
         };
         let (off, inputs) = build(false);
@@ -9123,7 +9489,7 @@ mod tests {
         for inp in &inputs {
             expected.push(run(&m, inp));
         }
-        m.optimise_inner(ALL, None, true, false, false, false, false, false);
+        m.optimise_inner(ALL, None, true, false, false, false, false, false, false);
         let has_umin = m.blocks[b]
             .body
             .iter()
@@ -9194,7 +9560,7 @@ mod tests {
             k.m.call(k.b, k.writes, vec![cross, k0]);
             k.m.terminate(k.b, Term::Ret);
 
-            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false, false);
+            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false, false, false);
             count(&k.m)
         };
 
@@ -9244,7 +9610,7 @@ mod tests {
         let cond = lk.m.cmp(hdr, pred::IULT, iv_next, k9);
         lk.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
         lk.m.terminate(exit, Term::Ret);
-        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false, false);
+        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false, false, false);
         let (st_loop, bar_loop) = count(&lk.m);
         assert_eq!(st_loop, 1);
         assert_eq!(bar_loop, 2, "loop WAR barrier must be preserved");
@@ -9328,7 +9694,7 @@ mod tests {
             m.call(b_join, f_out, vec![k0, sum]);
             m.terminate(b_join, Term::Ret);
 
-            m.optimise_inner(ALL, None, false, false, false, false, false, opt_p7c);
+            m.optimise_inner(ALL, None, false, false, false, false, false, opt_p7c, false);
             m.blocks
                 .iter()
                 .flat_map(|b| b.body.iter())
@@ -9347,5 +9713,118 @@ mod tests {
         assert_eq!(build(true, true, false), 2);
         // With P7c on a UAV handle (`kind = 0x100B`), cross-block GVN is forbidden (3 loads)!
         assert_eq!(build(true, false, true), 3);
+    }
+
+    #[test]
+    fn p8_lds_store_loop_hoists_srv_load_and_const_folds_round_ne() {
+        let build = |opt_p8: bool, uav_write_in_loop: bool| -> (bool, u32) {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let i1t = m.int(1);
+            let f32t = m.float();
+            let void = m.void();
+            let i8p = m.ptr(i8t);
+            let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let arr = m.array(64, i32t);
+            let lds = m.global("lds", arr, 3);
+
+            let fty_ch = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+            let fty_ah = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+            let fty_ld = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+            let fty_st = m.func_ty(
+                void,
+                vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+            );
+            let fty_u = m.func_ty(f32t, vec![i32t, f32t]);
+
+            let f_ch = m.function("dx.op.createHandleFromHeap", fty_ch, Some(Attr::ReadNone), false);
+            let f_ah = m.function("dx.op.annotateHandle", fty_ah, Some(Attr::ReadNone), false);
+            let f_ld = m.function("dx.op.rawBufferLoad.f32", fty_ld, Some(Attr::ReadOnly), false);
+            let f_st = m.function("dx.op.rawBufferStore.i32", fty_st, Some(Attr::NoUnwind), false);
+            let f_u = m.function("dx.op.unary.f32", fty_u, Some(Attr::ReadNone), false);
+
+            let entry = m.new_block();
+            let head = m.new_block();
+            let exit = m.new_block();
+            let (k0, k1, k4, k11, k16, k26, k139, k140, k216, k218, k_uav) = (
+                m.i32(0),
+                m.i32(1),
+                m.i32(4),
+                m.i32(11),
+                m.i32(16),
+                m.i32(26),
+                m.i32(139),
+                m.i32(140),
+                m.i32(216),
+                m.i32(218),
+                m.i32(0x100B),
+            );
+            let m1 = m.i8(1);
+            let fls = m.bool(false);
+            let iu = m.undef(i32t);
+            let srv_props = m.aggregate(props_ty, &[k11, k0]);
+            let uav_props = m.aggregate(props_ty, &[k_uav, k0]);
+            let raw_h = m.call(entry, f_ch, vec![k218, k0, fls, fls]);
+            let h_srv = m.call(entry, f_ah, vec![k216, raw_h, srv_props]);
+            let h_uav = m.call(entry, f_ah, vec![k216, raw_h, uav_props]);
+            // Constant halfway Round_ne(2.5) -> 2.0 (ties to even!)
+            let f25 = m.f32(2.5f32.to_bits());
+            let r_const = m.call(entry, f_u, vec![k26, f25]);
+            let r_bits = m.cast(entry, Cast::Bitcast, r_const, i32t);
+            m.terminate(entry, Term::Br(head));
+
+            let iv = m.phi(head, i32t);
+            let ld = m.call(head, f_ld, vec![k139, h_srv, k0, iu, m1, k4]);
+            let fv = m.extract(head, ld, 0);
+            let bv = m.cast(head, Cast::Bitcast, fv, i32t);
+            let ptr = m.element(head, lds, iv);
+            m.store(head, ptr, bv);
+            if uav_write_in_loop {
+                m.call(head, f_st, vec![k140, h_uav, iv, iu, bv, k0, k0, k0, m1, k4]);
+            }
+            let next = m.bin(head, Bin::Add, iv, k1);
+            let more = m.cmp(head, pred::IULT, next, k16);
+            m.terminate(head, Term::CondBr(more, head, exit));
+            m.set_phi(iv, vec![(k0, entry), (next, head)]);
+
+            let p0 = m.element(exit, lds, k0);
+            let lv = m.load(exit, p0);
+            let sum = m.bin(exit, Bin::Add, lv, r_bits);
+            m.call(exit, f_st, vec![k140, h_uav, k0, iu, sum, k0, k0, k0, m1, k4]);
+            m.terminate(exit, Term::Ret);
+
+            crate::emit::speed::with(crate::emit::speed::HOIST, || {
+                m.optimise_inner(ALL, None, false, false, false, false, false, false, opt_p8);
+            });
+            let V::Inst(ld_id) = ld else { unreachable!() };
+            let hoisted = !m.blocks[head].body.contains(&ld_id);
+            let st_id = *m.blocks[exit].body.last().expect("store");
+            let Op::Call(_, ref args) = m.insts[st_id as usize].op else {
+                panic!("expected store");
+            };
+            let V::Inst(sum_id) = args[4] else {
+                panic!("expected add");
+            };
+            let Op::Bin(Bin::Add, _, rhs) = m.insts[sum_id as usize].op else {
+                panic!("expected add");
+            };
+            let folded_const = m.int_k(rhs).map_or(0, |(_, k)| k as u32);
+            (hoisted, folded_const)
+        };
+
+        assert_eq!(build(false, false), (false, 0));
+        assert_eq!(
+            build(true, false),
+            (true, 2.0f32.to_bits()),
+            "P8 must hoist SRV load out of LDS-store loop and fold Round_ne(2.5) -> 2.0"
+        );
+        assert_eq!(
+            build(true, true).0,
+            false,
+            "P8 must NOT hoist SRV load out of a loop that writes a UAV"
+        );
     }
 }

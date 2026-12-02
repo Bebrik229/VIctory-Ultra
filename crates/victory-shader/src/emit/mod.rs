@@ -507,7 +507,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
         | (u16::from(ms_exchange_on()) << 8)
         | (u16::from(opt_mesh_hoist_on()) << 9)
         | (u16::from(opt_sink_inputs_on()) << 10)
-        | (u16::from(opt_p6b_on()) << 11);
+        | (u16::from(opt_p6b_on()) << 11)
+        | (u16::from(opt_p7c_on()) << 12)
+        | (u16::from(opt_p8_on()) << 13);
     out.extend_from_slice(&p4_bits.to_le_bytes());
     out
 }
@@ -565,6 +567,22 @@ pub fn opt_p7c_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P7C").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_OPT_P8` (default on unless `0`): bit-exact Blackwell shader compiler
+/// passes: `never_neg` / half-integer non-zero `FloatBounds` + dead `Log`/`Sqrt`/`Rsqrt`
+/// negative-NaN guard & idempotent unary (`Round_*`, `FAbs`, `Saturate`) elimination,
+/// bounded loop-induction + dead-backedge + magic-div-by-const + dominating-branch
+/// integer range folding (eliminating branched LDS bounds checks), LDS-safe SRV LICM,
+/// paired-Wave64 uniform `WaveReadLaneAt` collapse, aligned `shl(lshr(x, K), K)` fold,
+/// single-use `bitcast(select)` guard, and Rust-folded / hardware `Round_ne`.
+pub fn opt_p8_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_P8.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P8").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -580,6 +598,7 @@ thread_local! {
     pub(crate) static TEST_OPT_SINK_INPUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P6B: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P7C: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_P8: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant

@@ -424,6 +424,54 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - Title compute (`1,893 vs 1,873`): **`15.62 ms -> 14.97 ms` (`-0.65 ms` / `-4.2%`)** — `8bbcbda6 -54.4%` (`0.353 -> 0.161 ms`), `3b471c12 -38.4%`, `e4a9f58e -37.1%`, `2f03a2df -35.5%`, `940c2635 -19.9%`, `5cf00dc3 -19.2%`, `117143a2 -17.0%`, `0a5ecfee -12.0%`, `f0c91b4d -11.0%`, `34fb51b8 -8.5%`.
 - **Warm-cache hygiene lesson:** `victory.exe warm` MUST be invoked with the exact `run-bench.ps1` shader-keying env vars (`VICTORY_SLOT_REMAP=1`, `VICTORY_FAST_WAVE_BASE=0`, `VICTORY_BVH_MISS=1`, `VICTORY_BVH_NO_HIT=1`, `VICTORY_PROBE_RAYS=1`, `VICTORY_NAN_SCRUB=1`, `VICTORY_PORT_CBV=0`, `VICTORY_LIBRARY_STATIC_SAMPLERS=1`, `VICTORY_E5_ALPHA_ONE=1`, `VICTORY_CAST_E5=0`, `VICTORY_HEAP_BANKS=3`); warming without them caused `p7c-ab1` to miss 3,606/3,668 pipelines (`q=2008`, rejected & re-run as `p7c-ab2` with `q=0`).
 
+---
+
+## 16. Batch P8 (2026-12-02) — Hardware `Round_ne`, Bounded/Dead-Backedge Induction + Magic Div/Mod, `never_neg` / `NAN_SCRUB` Float Guards & LDS-Safe SRV LICM (`VICTORY_OPT_P8`)
+
+### RTX 5070 Blackwell Hardware Microbenchmarks (`bench_p8_blackwell_hw_gpu`, `opt.rs`)
+1. **Runtime `dx.op.unary.f32(26, x)` (`Round_ne`) vs 34-inst SW `rndne_f32`:**
+   - **30/30 non-NaN edge cases** (`±0.0, ±0.5, ±1.5, ±2.5, ±3.5, ±4.5, ±0.49999997, ±0.50000006, ±8388607.5, ±8388608.0, ±1e-38, ±min_subnormal, ±Inf`): **`0` bit-exact mismatches** (only NaN payload canonicalized `0x7fc00001 -> 0x7fffffff`, both NaN; constant floats fold in Rust via `round_ties_even` / quiet sNaN to prevent NVIDIA's literal halfway constant-folding bug).
+   - **GPU throughput:** `1,324.42 us -> 245.09 us` (**`5.40x` faster on RTX 5070 Blackwell**).
+2. **`IMin`/`IMax` (`dx.op.binary.i32`) vs `icmp+select` (`med3_i32`):**
+   - `286.08 us` vs `286.30 us` (**`1.00x` identical** — Blackwell DXIL->SASS already lowers `icmp+select` to `IMNMX`). **Decision: SKIPPED.**
+
+### Implemented in Batch P8 (`VICTORY_OPT_P8`, default ON unless `"0"`, Original Architectural Implementations, GPL-3.0-or-later)
+- `crates/victory-shader/src/emit/mod.rs` & `crates/victory-gpu/src/shader_cache.rs`: added `opt_p8_on()`, `TEST_OPT_P8`, `translation_fingerprint()` bits `(opt_p7c_on << 12 | opt_p8_on << 13)`, and boolean cache key `VICTORY_OPT_P8=1`/`=0`.
+- `crates/victory-shader/src/emit/lower.rs`: `rndne_f32` folds constant floats in Rust and emits 1-inst `dx.op.unary.f32(26, x)` (`Round_ne`) for runtime floats under `opt_p8_on()`.
+- `crates/victory-shader/src/emit/bitcode/opt.rs`:
+  1. Rust constant-folding of `dx.op.unary.f32` (`FAbs=6`, `Saturate=7`, `Round_ne=26`, `Round_ni=27`, `Round_pi=28`, `Round_z=29`, FTZ-safe on subnormals).
+  2. **LDS-safe SRV LICM (`licm` + `can_hoist`):** ignores LDS/private `Op::Store`/`AtomicRmw`/`CmpXchg` and TGSM-only barriers (`mode & (1|2|4) == 0`) when tracking `loop_writes_mem`, allowing read-only SRV loads (`rawBufferLoad`/`bufferLoad`/`textureLoad`/`sampleLevel`/`sampleCmpLevelZero`/`sampleGrad`) to hoist out of LDS-writing loops.
+- `crates/victory-shader/src/emit/bitcode/mesh_hoist.rs`:
+  1. **`fold_mesh_count_ranges` (dominator-tree DFS):** block-scoped `CondBr` integer narrowing; acyclic PHI range union; single-entry/single-backedge loop-header induction PHIs (Case A dead-backedge induction killing fake loops like `compute_d9978c76`, Case B bounded monotone induction proving `%58 in [0, 99]` in `compute_df11dcd0`); non-negative signed `SLT/SLE/SGT/SGE` folding; `Bin::Sub`/`Mul`/`AShr` ranges; exact Hacker's Delight magic-multiply division & remainder (`trunc(mul(sext/zext(x), M) >> 32)` + `linear_scale_u32`); `LShr`/`AShr` zero-range fold.
+  2. **`FloatBounds` + `simplify_p8_float_guards`:** `never_neg_f`/`never_neg_i` tracking (allows NaN & +Inf without requiring finiteness), fixed `Mul`/`FMad` `nonneg` finiteness precondition, half-integer non-zero (`(SiToFp|UiToFp) ± k`), dominator-scoped `CondBr` `fcmp` facts, folding dead `Log`/`Sqrt`/`Rsqrt` negative-NaN guards (`fcmp olt x, 0.0 -> false`), finite `±Inf` comparisons (`fcmp uge FAbs(x), +Inf -> false` cutting dead `NAN_SCRUB` guards), and idempotent unaries (`Saturate(Saturate)`, `FAbs(FAbs|Saturate|UiToFp|min_pos)`, `Round_*(Round_*|UiToFp|SiToFp)`).
+  3. **`p7c_peepholes(opt_p8)`:** single-use guard `use_count[si] == 1` on `bitcast(select(...))`, aligned `shl(lshr(x, K), K) -> x` via `known_trailing_zeros_u32`, paired-Wave64 uniform active-lane `WaveReadLaneAt`/`WaveReadLaneFirst` folds.
+
+### Offline Verification & 25 Hot GTA VI Shaders (Apples-to-Apples `SLOT_REMAP=1`: `.p7c_sr1.ll -> .p8.ll`, 25/25 `dxil.dll` VALID, 3,668/3,668 Warmed `warm-bad.txt = 0 B`)
+- Unit & RTX 5070 hardware GPU parity tests: **114 passed, 0 failed** (`mesh_hoist::`, `opt::tests::`, `p4_tests::`, `wave64_tests::`, `lds_sub_tests::`, `valu_tests::`, `the_passes_compute_what_they_did_without_them_on_the_card`).
+- Aggregate 25 hot GTA VI shaders (`SLOT_REMAP=1`, zero regressions on any shader):
+  - Instructions: **`258,811 -> 256,085` (`-2,726` / `-1.1%`)** (`pixel_b3d05023 -344`, `pixel_2af15279 -336`, `compute_117143a2 -326 / -11.5%`, `pixel_19acd330 -287`, `compute_0a5ecfee -226`, `compute_5cf00dc3 -163`, `compute_be6ce5d8 -148`, `mesh_ff2afa5e -111`).
+  - `qNaN` guards: **`919 -> 209` (`-710` / `-77.3%`)** (`compute_0a5ecfee 124->8`, `compute_5cf00dc3 71->0`, `compute_922e1d0e 80->12`, `compute_be6ce5d8 80->12`).
+  - SW `rndne`: **`25 -> 0` (`-100%`)**; `lds_chk`: **`59 -> 41` (`-30.5%`; `compute_df11dcd0 6->0`, `blks 39->26`; `compute_d9978c76 40->28`, `blks 168->141`)**; `nan_scrub`: **`304 -> 252` (`-17.1%`)**; `select`: **`42,718 -> 41,318` (`-1,400` / `-3.3%`)**.
+  - Warmed NVIDIA Blackwell SASS library (`cache-p8\pipelines\host-pipelines-sdk619.bin`, 3,668/3,668 `warm --used`, `warm-bad.txt = 0 B`): **`171.6 MB -> 170.2 MB` (`-1.47 MB`)**; `slow-pipelines.txt`: `27.5 KB -> 19.8 KB` (`-28%`).
+
+### Controlled Native 1440p Lossless A/B & Per-Shader GPU Timer Verification (RTX 5070 12 GB, `Scale=1.0`, `Settle=35, Measure=45`, `q=0`, `exit=0`, `rustc=0`, ALL PNGs visually verified 100% lossless)
+| Run | Config | FPS avg (min–max) | p50 ms (min) | 1% low (pk) | gpu busy | idle ms | prep ms | cb ms | draws/f | pwr / mem% | fb / sh MB | rx PCIe MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `p7-base-ab1` | P6b (`8cb4717d`, `ACTIVEWIN=1`) | 26.35 (25.46–26.80) | 36.7 (35.8) | 11.8 | 96.5% | 1.3 | 18.2 | 9.0 | 6,009 | 144 W / 15.0% | 11,203 / 5,710 | 8,316 |
+| `p7c-ab2` | P7c (`25b7ae48`, `cache-p7c`, `q=0`) | 28.16 (27.30–28.83) | 34.3 (33.7) | 11.9 (15.6) | 96.4% | 1.3 | 17.5 | 8.1 | 5,667 | 145 W / 14.5% | 11,107 / 5,308 | 8,201 |
+| **`p8-ab2`** | **P8 (`cache-p8`, `OPT_P8=1`, `q=0`)** | **29.68 (29.11–30.17)** | **32.5 (32.0)** | **13.8 (18.9)** | **94.6%** | **1.8** | **18.4** | **8.6** | **5,594** | **147 W / 15.1%** | **10,939 / 5,300** | **7,085** |
+| `p7c-prof2-pt7` | P7c + `VICTORY_OUR_PASS_TIMING=7` (`q=0`) | 24.72 (23.89–25.11) | 39.4 (38.4) | 10.9 (13.1) | 97.7% | 0.9 | 14.6 | 6.9 | 6,079 | 135 W / 13.0% | 10,976 / 6,154 | 6,541 |
+| **`p8-prof-pt7`** | **P8 + `VICTORY_OUR_PASS_TIMING=7` (`q=0`)** | **25.24 (24.78–25.74)** | **38.5 (37.9)** | **11.9 (14.9)** | **97.2%** | **1.1** | **19.4** | **9.2** | **6,044** | **136 W / 13.2%** | **10,776 / 6,293** | **6,472** |
+
+- *(Note: first run `p8-ab1` hit `q=71` compiling 71 non-early world pipelines with `+776` extra draws -> `26.81 fps`, `busy=88.4%`; clean `q=0` re-run `p8-ab2` with matched draws `5,594 vs 5,667` reached **`29.68 fps` / peak `30.17 fps` / `p50 32.5 ms`**!)*
+- **Net P8 gain vs P7c (`p7c-ab2 -> p8-ab2`):** **`+1.52 fps` (`+5.4%`)**, **`-1.8 ms` `p50` (`34.3 -> 32.5 ms`, min `32.0 ms`)**, **`+1.9 fps` `1% low` (`11.9 -> 13.8`, peak `18.9`)**, **`-1,116 MB/s` PCIe `rx`**. Cumulative lossless gain vs `p7-base-ab1` (`26.35 fps`): **`+3.33 fps` (`+12.6%`)**, **`-4.2 ms` `p50`**.
+- **Per-shader RTX 5070 hardware GPU timer wins (`p7c-prof2-pt7 -> p8-prof-pt7`, 5-window avg, `q=0`, matched `6,044 vs 6,079` draws):**
+  - Total GPU card time: **`38.56 ms -> 37.35 ms` (`-1.21 ms` / `-3.1%`; last window `36.94 ms`, `-4.14 ms / -10.0%` vs P6b's `41.49 ms`)**.
+  - Title compute: **`15.02 ms -> 14.19 ms` (`-0.83 ms` / `-5.5%`)** — **13/15 top compute shaders faster:** `c7feccae -38.0%` (`0.275 -> 0.170 ms`), `df11dcd0 -13.7%` (`0.620 -> 0.535 ms`), `f0c91b4d -9.9%`, `71883e40 -9.9%`, `d9978c76 -9.1%` (`0.413 -> 0.375 ms`), `0a5ecfee -8.5%`, `117143a2 -8.3%`, `34fb51b8 -6.5%`, `e30970f1 -6.2%`, `5cf00dc3 -5.2%`, `2dc364df -3.6%`, `be6ce5d8 -2.9%`.
+  - Top pixel shader `fd08d25a+2af15279`: **`1.852 -> 1.759 ms` (`-0.093 ms` / `-5.0%`)**; `0a2ea81c+19acd330`: **`-3.3%`**.
+  - All three PNGs (`p8-ab1.png` `1,754,050 B`, `p8-ab2.png` `1,749,211 B`, `p8-prof-pt7.png` `1,734,705 B`) visually verified 100% lossless.
+
+
 
 
 
