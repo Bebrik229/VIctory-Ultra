@@ -74,8 +74,8 @@ const DRAWN_READ: u8 = 1 << 7;
 pub(crate) struct State(pub(crate) u8);
 
 impl State {
-    /// Initial state at list creation and after reset: earlier lists on the
-    /// queue may have drawn and left graphics stages or indirect fetch owed.
+    /// Initial state at list creation and after reset when `VICTORY_P8_CLOSE_FLUSH_OWED=0`:
+    /// earlier lists on the queue may have drawn and left graphics stages or indirect fetch owed.
     pub(crate) const START: Self = Self(
         DRAWN
             | DRAWN_READ
@@ -85,8 +85,28 @@ impl State {
             | OWED_FETCH_DRAWN,
     );
 
+    /// Initial state at list creation and after reset when `VICTORY_P8_CLOSE_FLUSH_OWED=1`:
+    /// every preceding list finishes all `PENDING | OWED_GRAPHICS | OWED_FETCH` waits inside
+    /// `HostList::close()` (`on_close()`), so new lists start with zero phantom owed barriers
+    /// while still conservatively assuming an earlier list may have drawn (`DRAWN | DRAWN_READ`).
+    pub(crate) const START_CLEAN: Self = Self(DRAWN | DRAWN_READ);
+
+    #[inline]
+    pub(crate) fn initial() -> Self {
+        if p8_close_flush_owed() {
+            Self::START_CLEAN
+        } else {
+            Self::START
+        }
+    }
+
     fn has(self, bits: u8) -> bool {
         self.0 & bits != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_unfinished_wait(self) -> bool {
+        self.has(PENDING | OWED_GRAPHICS | OWED_FETCH)
     }
 
     pub(crate) fn pending(self) -> bool {
@@ -264,6 +284,43 @@ impl State {
         }
     }
 
+    /// Flushes any remaining `PENDING`, `OWED_GRAPHICS`, or `OWED_FETCH` barrier
+    /// immediately before `Close()` (`VICTORY_P8_CLOSE_FLUSH_OWED`), guaranteeing
+    /// subsequent command lists on the queue inherit zero owed waits.
+    pub(crate) fn on_close(self) -> (Self, Option<Scope>) {
+        let pending = self.has(PENDING);
+        let owed_g = self.has(OWED_GRAPHICS);
+        let owed_f = self.has(OWED_FETCH);
+        if !pending && !owed_g && !owed_f {
+            return (self, None);
+        }
+        let drawn = (pending && self.has(PENDING_DRAWN))
+            || (owed_g && self.has(OWED_GRAPHICS_DRAWN))
+            || (owed_f && self.has(OWED_FETCH_DRAWN));
+        let mut after = 0u8;
+        if pending {
+            after |= COMPUTE | GRAPHICS | FETCH;
+        } else {
+            if owed_g {
+                after |= GRAPHICS;
+            }
+            if owed_f {
+                after |= FETCH;
+            }
+        }
+        let mut n = self.0
+            & !(PENDING
+                | PENDING_DRAWN
+                | OWED_GRAPHICS
+                | OWED_GRAPHICS_DRAWN
+                | OWED_FETCH
+                | OWED_FETCH_DRAWN);
+        if pending && drawn {
+            n &= !(DRAWN | DRAWN_READ);
+        }
+        (Self(n), Some(Scope { drawn, after }))
+    }
+
     /// Notes a legacy null-UAV barrier (`ResourceBarrier`) recorded directly.
     /// Since a legacy UAV barrier orders shader stages (`COMPUTE | GRAPHICS`)
     /// but not `EXECUTE_INDIRECT` unless `fetch` is true, `OWED_FETCH` is set
@@ -394,7 +451,16 @@ pub(crate) fn wide_after() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_WAITS_WIDE_AFTER").is_some_and(|v| v == "1"))
 }
 
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// `VICTORY_P8_CLOSE_FLUSH_OWED` (default on unless `"0"`): flush any remaining
+/// `PENDING | OWED_GRAPHICS | OWED_FETCH` waits in `before_close()` so new/reset
+/// command lists start with [`State::START_CLEAN`] (zero phantom `OwedOnly` drains).
+#[inline]
+pub(crate) fn p8_close_flush_owed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_P8_CLOSE_FLUSH_OWED").is_none_or(|v| v != "0"))
+}
+
+static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Count {
@@ -404,6 +470,7 @@ pub(crate) enum Count {
     AtDispatch,
     AtDraw,
     AtOther,
+    AtClose,
     OwedOnly,
     Legacy,
 }
@@ -447,17 +514,19 @@ pub(crate) fn line(frames: f64) {
         .map(|(i, &n)| format!("{} {n:.0}", named(i >= 8, (i % 8) as u8)))
         .collect();
     tracing::info!(
-        "the title's waits narrowed per frame (VICTORY_NARROW_WAITS: now {}, wide after {}): {:.0} held, {:.0} joined to one \
+        "the title's waits narrowed per frame (VICTORY_NARROW_WAITS: now {}, wide after {}, close flush owed {}): {:.0} held, {:.0} joined to one \
          held, {:.0} recorded whole by another wait; {made:.0} barriers made: {:.0} at its dispatches, {:.0} at draws, {:.0} at \
-         other uses, {:.0} for owed stages alone, {:.0} as null barriers; by scope (before->after): {}",
+         other uses, {:.0} at close, {:.0} for owed stages alone, {:.0} as null barriers; by scope (before->after): {}",
         if on() { "on" } else { "off" },
         if wide_after() { "on" } else { "off" },
+        if p8_close_flush_owed() { "on" } else { "off" },
         counts[Count::Held as usize],
         counts[Count::Joined as usize],
         counts[Count::Absorbed as usize],
         counts[Count::AtDispatch as usize],
         counts[Count::AtDraw as usize],
         counts[Count::AtOther as usize],
+        counts[Count::AtClose as usize],
         counts[Count::OwedOnly as usize],
         counts[Count::Legacy as usize],
         if by.is_empty() { "none".to_owned() } else { by.join(", ") },
@@ -708,6 +777,157 @@ mod tests {
                         assert!(
                             done,
                             "{seq:?} (start drawn {start_drawn}): work at {x} not ordered before stage {stage} at {y} (wait {w}); barriers {barriers:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_clean_emits_zero_barriers_on_waitless_lists() {
+        let steps = [
+            Use::Draw { fetch: false, writes_uav: false },
+            Use::Draw { fetch: true, writes_uav: true },
+            Use::Dispatch { wide: false, fetch: false },
+            Use::Dispatch { wide: false, fetch: true },
+            Use::Other,
+        ];
+        let (end, got) = run(State::START_CLEAN, &steps);
+        assert!(got.iter().all(Option::is_none), "waitless list emitted barriers: {got:?}");
+        assert!(!end.has_unfinished_wait());
+        let (closed, close_b) = end.on_close();
+        assert_eq!(close_b, None);
+        assert!(!closed.has_unfinished_wait());
+    }
+
+    #[test]
+    fn on_close_flushes_exact_pending_and_owed_stages() {
+        // Pending wait after draw -> on_close flushes COMPUTE | GRAPHICS | FETCH with drawn=true.
+        let (s, _) = State::START_CLEAN.wait();
+        let (closed, b) = s.on_close();
+        assert_eq!(b, scope(true, ALL | FETCH));
+        assert!(!closed.has_unfinished_wait());
+        assert!(!closed.drawn_since_wait());
+
+        // Compute-only wait, then dispatch -> leaves OWED_GRAPHICS | OWED_FETCH (drawn=false).
+        let (s, _) = State(0).wait_kind(WaitKind::ComputeOnly);
+        let (s, b1) = s.before(Use::Dispatch { wide: false, fetch: false });
+        assert_eq!(b1, scope(false, COMPUTE));
+        let (closed, b2) = s.on_close();
+        assert_eq!(b2, scope(false, GRAPHICS | FETCH));
+        assert!(!closed.has_unfinished_wait());
+
+        // Compute wait -> indirect dispatch -> leaves OWED_GRAPHICS only.
+        let (s, _) = State(0).wait_kind(WaitKind::ComputeOnly);
+        let (s, b1) = s.before(Use::Dispatch { wide: false, fetch: true });
+        assert_eq!(b1, scope(false, COMPUTE | FETCH));
+        let (closed, b2) = s.on_close();
+        assert_eq!(b2, scope(false, GRAPHICS));
+        assert!(!closed.has_unfinished_wait());
+
+        // Legacy full(false) leaves OWED_FETCH only; on_close flushes FETCH.
+        let (s, _) = State::START_CLEAN.full(false);
+        let (closed, b) = s.on_close();
+        assert_eq!(b, scope(true, FETCH));
+        assert!(!closed.has_unfinished_wait());
+        assert!(!closed.drawn_since_wait());
+    }
+
+    #[test]
+    fn start_clean_and_on_close_order_all_two_list_sequences() {
+        // Exhaustively verify every 2-list sequence `[L1 steps] -> on_close -> [L2 steps] -> on_close`
+        // where both L1 and L2 start from `START_CLEAN` (modeling two sequential command lists on
+        // the same D3D12 queue). Also verify `inherit_narrow` (cut-list handoff) between L1 and L2.
+        const MINI_STEPS: [Step; 7] = [
+            Step::Dispatch(false, false),
+            Step::Dispatch(false, true),
+            Step::Draw(false),
+            Step::Draw(true),
+            Step::Other,
+            Step::Wait,
+            Step::Full(false),
+        ];
+        let mut seq = [Step::Wait; 4];
+        let total = MINI_STEPS.len().pow(seq.len() as u32);
+        for n in 0..total {
+            let mut k = n;
+            for slot in &mut seq {
+                *slot = MINI_STEPS[k % MINI_STEPS.len()];
+                k /= MINI_STEPS.len();
+            }
+            for split in 1..seq.len() {
+                for inherit in [false, true] {
+                    check_two_lists(&seq[..split], &seq[split..], inherit);
+                }
+            }
+        }
+    }
+
+    fn check_two_lists(l1: &[Step], l2: &[Step], inherit: bool) {
+        let mut barriers: Vec<(usize, u8, u8)> = Vec::new();
+        let record = |barriers: &mut Vec<(usize, u8, u8)>, at: usize, scope: Option<Scope>| {
+            if let Some(scope) = scope {
+                barriers.push((at, C | if scope.drawn { G } else { 0 }, scope.after));
+            }
+        };
+        let mut work: Vec<(usize, u8, u8)> = Vec::new();
+        let mut waits: Vec<(usize, u8)> = Vec::new();
+        // Prior work before L1 started (un-waited draw & compute on an earlier list).
+        work.push((0, G, 0));
+        work.push((0, C, 0));
+
+        let mut at = 1usize;
+        let mut s = State::START_CLEAN;
+        for (list_idx, steps) in [l1, l2].into_iter().enumerate() {
+            if list_idx == 1 {
+                s = if inherit { s } else { State::START_CLEAN };
+            }
+            for &step in steps {
+                let (use_, stage, stages) = match step {
+                    Step::Dispatch(wide, fetch) => (Use::Dispatch { wide, fetch }, C, C | if fetch { F } else { 0 }),
+                    Step::Draw(fetch) => (Use::Draw { fetch, writes_uav: true }, G, G | if fetch { F } else { 0 }),
+                    Step::Other => (Use::Other, C, C),
+                    Step::Wait => {
+                        s = s.wait().0;
+                        waits.push((at, C | G | F));
+                        at += 1;
+                        continue;
+                    }
+                    Step::Full(fetch) => {
+                        s = s.full(fetch).0;
+                        let after = C | G | if fetch { F } else { 0 };
+                        barriers.push((at, C | G, after));
+                        waits.push((at, after));
+                        at += 1;
+                        continue;
+                    }
+                };
+                let (n, b) = s.before(use_);
+                s = n;
+                record(&mut barriers, at, b);
+                work.push((at, stage, stages));
+                at += 1;
+            }
+            let (closed, close_b) = s.on_close();
+            s = closed;
+            assert!(!s.has_unfinished_wait());
+            record(&mut barriers, at, close_b);
+            at += 1;
+        }
+        // Final consumer after L2 closes (modeling a subsequent list L3).
+        work.push((at, G, C | G | F));
+
+        for &(x, x_stage, _) in &work {
+            for &(w, ordered) in waits.iter().filter(|&&(w, _)| w > x) {
+                for &(y, _, y_stages) in work.iter().filter(|&&(y, _, _)| y > w) {
+                    for stage in [C, G, F].into_iter().filter(|&st| y_stages & ordered & st != 0) {
+                        let done = barriers
+                            .iter()
+                            .any(|&(bat, before, after)| bat > x && bat <= y && before & x_stage != 0 && after & stage != 0);
+                        assert!(
+                            done,
+                            "L1={l1:?} L2={l2:?} (inherit={inherit}): work at {x} not ordered before stage {stage} at {y} (wait {w}); barriers {barriers:?}"
                         );
                     }
                 }

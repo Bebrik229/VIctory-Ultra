@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_NO_ACCESS,
-    D3D12_BARRIER_SYNC, ID3D12Resource,
+    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL,
+    D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+    D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_GLOBAL_BARRIER, ID3D12Resource,
 };
 
 use super::narrow;
@@ -69,6 +72,81 @@ pub(crate) fn p8_uav_split() -> bool {
 pub(crate) fn p8_elide_empty() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_p8("VICTORY_P8_ELIDE_EMPTY", &ON)
+}
+
+/// `VICTORY_P8_COALESCE_GLOBAL` (default on unless `"0"`): elide deferred buffer/texture
+/// barriers strictly subsumed by a co-emitted `D3D12_GLOBAL_BARRIER` and pack any
+/// remaining buffer + global groups into a single `ID3D12GraphicsCommandList7::Barrier`.
+#[inline]
+pub(crate) fn p8_coalesce_global() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_COALESCE_GLOBAL", &ON)
+}
+
+/// `VICTORY_P8_UAV_DRAWN_BUF` (default on unless `"0"`): use `uav_drawn_since_wait()`
+/// instead of `drawn_since_wait()` when narrowing `ALL_SHADING` `SyncBefore` on pure
+/// `UNORDERED_ACCESS` targeted buffer barriers so RTV-only draws do not force graphics drains.
+#[inline]
+pub(crate) fn p8_uav_drawn_buf() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_UAV_DRAWN_BUF", &ON)
+}
+
+#[inline]
+fn expand_shading_sync(raw: u32) -> u32 {
+    const ALL_SHADING: u32 = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+    const NON_PIXEL: u32 = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u32;
+    const VS: u32 = D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
+    const PS: u32 = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+    const CS: u32 = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+    let mut out = raw & !(ALL_SHADING | NON_PIXEL);
+    if (raw & ALL_SHADING) != 0 {
+        out |= VS | PS | CS;
+    }
+    if (raw & NON_PIXEL) != 0 {
+        out |= VS | CS;
+    }
+    out
+}
+
+/// Returns `true` iff a targeted `D3D12_BUFFER_BARRIER` with `(before, after)` is
+/// strictly subsumed by the co-emitted `D3D12_GLOBAL_BARRIER` `g` (which has
+/// `AccessBefore = UNORDERED_ACCESS` and exact shader/indirect `Sync*`/`AccessAfter` bits).
+#[inline]
+pub(crate) fn buf_subsumed_by_global(
+    before: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+    after: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+    g: &D3D12_GLOBAL_BARRIER,
+) -> bool {
+    const SYNC_ALL: u32 = D3D12_BARRIER_SYNC_ALL.0 as u32;
+    let sb = before.0.0 as u32;
+    let sa = after.0.0 as u32;
+    if (sb & SYNC_ALL) != 0 || (sa & SYNC_ALL) != 0 {
+        return false;
+    }
+    if (expand_shading_sync(sb) & !(g.SyncBefore.0 as u32)) != 0 {
+        return false;
+    }
+    if before.1 != D3D12_BARRIER_ACCESS_NO_ACCESS
+        && before.1 != D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+    {
+        return false;
+    }
+    if (expand_shading_sync(sa) & !(g.SyncAfter.0 as u32)) != 0 {
+        return false;
+    }
+    if after.1 == D3D12_BARRIER_ACCESS_NO_ACCESS {
+        return true;
+    }
+    after.1 != D3D12_BARRIER_ACCESS_COMMON
+        && ((after.1.0 as u32) & !(g.AccessAfter.0 as u32)) == 0
+}
+
+/// Returns `true` iff pending pure-UAV texture barriers (no layout change) are
+/// strictly subsumed by a co-emitted `D3D12_GLOBAL_BARRIER` for `scope`.
+#[inline]
+pub(crate) fn tex_subsumed_by_global(scope: narrow::Scope) -> bool {
+    scope.drawn && (scope.after & (narrow::COMPUTE | narrow::GRAPHICS)) == (narrow::COMPUTE | narrow::GRAPHICS)
 }
 
 /// Whether Wave 7A dispatch barrier deferral, non-UAV-draw `DRAWN` scoping,
@@ -1020,6 +1098,22 @@ impl HazardState {
         out
     }
 
+    pub(crate) fn before_close(
+        &mut self,
+        narrow_atomic: &AtomicU8,
+    ) -> Option<(narrow::Scope, bool)> {
+        self.upcoming = None;
+        let state = narrow::State(narrow_atomic.load(Relaxed));
+        let (next, scope) = state.on_close();
+        if next != state {
+            narrow_atomic.store(next.0, Relaxed);
+        }
+        scope.map(|sc| {
+            self.on_barrier_emitted(sc);
+            (sc, !state.pending())
+        })
+    }
+
     pub(crate) fn full_wait(&mut self, narrow_atomic: &AtomicU8, fetch: bool) -> bool {
         self.upcoming = None;
         let state = narrow::State(narrow_atomic.load(Relaxed));
@@ -1039,7 +1133,7 @@ impl HazardState {
 }
 
 static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-static P8_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static P8_COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 #[derive(Clone, Copy)]
 pub(crate) enum P8Count {
@@ -1051,6 +1145,7 @@ pub(crate) enum P8Count {
     TexElidedByTransition,
     SyncCopyElided,
     ElidedEmpty,
+    SubsumedByGlobal,
 }
 
 #[inline]
@@ -1091,9 +1186,9 @@ pub(crate) fn line(frames: f64) {
          {:.0} deferred, {:.0} war-exec-only, {:.0} hazard flushes, {:.0} opaque flushes; \
          dispatch scopes: compute->compute {:.0}, shaders->compute {:.0}; \
          cast_e5 targeted {:.0}; \
-         P8(sub={} dbuf={} scopy={} ttex={} telide={} split={} empty={}): \
+         P8(sub={} dbuf={} scopy={} ttex={} telide={} split={} empty={} coalg={} udrawn={}): \
          buf def={:.0} flush={:.0} coal={:.0}, tex def={:.0} flush={:.0} trans_elide={:.0}, \
-         sync_copy_elide={:.0}, elided_empty={:.0}",
+         sync_copy_elide={:.0}, elided_empty={:.0}, subsumed={:.0}",
         if defer_dispatch_barriers_active() { "on" } else { "off" },
         vals[Count::Deferred as usize],
         vals[Count::WarExecOnly as usize],
@@ -1109,6 +1204,8 @@ pub(crate) fn line(frames: f64) {
         u8::from(p8_tex_uav_elide()),
         u8::from(p8_uav_split()),
         u8::from(p8_elide_empty()),
+        u8::from(p8_coalesce_global()),
+        u8::from(p8_uav_drawn_buf()),
         p8[P8Count::BufDeferred as usize],
         p8[P8Count::BufFlushed as usize],
         p8[P8Count::BufCoalesced as usize],
@@ -1117,6 +1214,7 @@ pub(crate) fn line(frames: f64) {
         p8[P8Count::TexElidedByTransition as usize],
         p8[P8Count::SyncCopyElided as usize],
         p8[P8Count::ElidedEmpty as usize],
+        p8[P8Count::SubsumedByGlobal as usize],
     );
 }
 
@@ -1774,5 +1872,114 @@ mod tests {
             let _ = windows::Win32::Foundation::CloseHandle(event);
         }
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok(), "GPU device removed");
+    }
+
+    #[test]
+    fn buf_and_tex_subsumption_by_global_barrier_is_sound() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let sc_all = Scope {
+            drawn: true,
+            after: COMPUTE | GRAPHICS,
+        };
+        let g_all = narrow::global(sc_all);
+        let sc_fetch = Scope {
+            drawn: true,
+            after: COMPUTE | GRAPHICS | FETCH,
+        };
+        let g_fetch = narrow::global(sc_fetch);
+        let sc_cs = Scope {
+            drawn: false,
+            after: COMPUTE,
+        };
+        let g_cs = narrow::global(sc_cs);
+
+        // ALL_SHADING UAV -> ALL_SHADING SRV is strictly subsumed by shaders->shaders global barrier.
+        assert!(buf_subsumed_by_global(
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            &g_all,
+        ));
+        // NOT subsumed by compute-only global barrier (missing VS/PS in before & after).
+        assert!(!buf_subsumed_by_global(
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            &g_cs,
+        ));
+        // COMPUTE UAV -> COMPUTE UAV IS subsumed by compute->compute global barrier.
+        assert!(buf_subsumed_by_global(
+            (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            &g_cs,
+        ));
+        // UAV -> EXECUTE_INDIRECT INDIRECT_ARG is NOT subsumed without FETCH, IS subsumed with FETCH.
+        assert!(!buf_subsumed_by_global(
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
+            &g_all,
+        ));
+        assert!(buf_subsumed_by_global(
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
+            &g_fetch,
+        ));
+        // WAR (SRV/INDIRECT before -> UAV after) is NEVER subsumed because global AccessBefore is UAV only.
+        assert!(!buf_subsumed_by_global(
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            &g_fetch,
+        ));
+        // COPY sync or COMMON access is NEVER subsumed.
+        assert!(!buf_subsumed_by_global(
+            (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST),
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            &g_fetch,
+        ));
+        assert!(!buf_subsumed_by_global(
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_ACCESS_COMMON),
+            &g_fetch,
+        ));
+
+        // Texture UAV barrier subsumption requires drawn=true AND COMPUTE|GRAPHICS after.
+        assert!(tex_subsumed_by_global(sc_all));
+        assert!(tex_subsumed_by_global(sc_fetch));
+        assert!(!tex_subsumed_by_global(sc_cs));
+        assert!(!tex_subsumed_by_global(Scope {
+            drawn: true,
+            after: GRAPHICS,
+        }));
+    }
+
+    #[test]
+    fn hazard_before_close_flushes_pending_and_owed_without_spurious_barrier() {
+        let narrow = AtomicU8::new(narrow::State::START_CLEAN.0);
+        let mut haz = HazardState::new();
+        // Clean list with no waits -> before_close emits nothing.
+        assert_eq!(haz.before_close(&narrow), None);
+
+        // Compute wait + dispatch -> leaves OWED_GRAPHICS | OWED_FETCH -> before_close emits GRAPHICS | FETCH.
+        haz.title_wait(&narrow, WaitKind::ComputeOnly);
+        haz.set_upcoming(AccessSummary::opaque());
+        assert!(matches!(
+            haz.before_dispatch(&narrow, false, false),
+            DispatchStep::Emit {
+                scope: Scope {
+                    drawn: false,
+                    after: COMPUTE,
+                },
+                owed_only: false,
+            }
+        ));
+        assert_eq!(
+            haz.before_close(&narrow),
+            Some((
+                Scope {
+                    drawn: false,
+                    after: GRAPHICS | FETCH,
+                },
+                true,
+            ))
+        );
+        assert_eq!(haz.before_close(&narrow), None);
     }
 }

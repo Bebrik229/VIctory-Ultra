@@ -1176,7 +1176,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     n += 1;
                 }
                 if overflow {
-                    count_buf_barrier_fallback_global(1);
+                    count_buf_barrier_fallback_global(1, BufFbReason::Cap);
                     host.push(UAV_BARRIER);
                 } else if n > 0
                     && !try_handle_buffer_barriers(
@@ -2880,6 +2880,14 @@ static BUF_BARRIERS_TARGETED: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static BUF_BARRIERS_EMPTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static BUF_BARRIERS_FALLBACK_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static BUF_FB_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static BUF_FB_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static BUF_FB_OVL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static BUF_FB_L7: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(windows)]
 fn maybe_log_native_barriers() {
@@ -2913,6 +2921,10 @@ fn maybe_log_native_barriers() {
         buf_targeted = BUF_BARRIERS_TARGETED.load(Ordering::Relaxed),
         buf_empty = BUF_BARRIERS_EMPTY.load(Ordering::Relaxed),
         buf_fallback_global = BUF_BARRIERS_FALLBACK_GLOBAL.load(Ordering::Relaxed),
+        fb_cap = BUF_FB_CAP.load(Ordering::Relaxed),
+        fb_bytes = BUF_FB_BYTES.load(Ordering::Relaxed),
+        fb_ovl = BUF_FB_OVL.load(Ordering::Relaxed),
+        fb_l7 = BUF_FB_L7.load(Ordering::Relaxed),
         "native barriers"
     );
 }
@@ -2960,8 +2972,23 @@ fn count_buf_barrier_empty(n: u64) {
 }
 
 #[cfg(windows)]
-fn count_buf_barrier_fallback_global(n: u64) {
+#[derive(Clone, Copy)]
+enum BufFbReason {
+    Cap,
+    Bytes,
+    Overlap,
+    NoList7,
+}
+
+#[cfg(windows)]
+fn count_buf_barrier_fallback_global(n: u64, reason: BufFbReason) {
     BUF_BARRIERS_FALLBACK_GLOBAL.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    match reason {
+        BufFbReason::Cap => BUF_FB_CAP.fetch_add(n, std::sync::atomic::Ordering::Relaxed),
+        BufFbReason::Bytes => BUF_FB_BYTES.fetch_add(n, std::sync::atomic::Ordering::Relaxed),
+        BufFbReason::Overlap => BUF_FB_OVL.fetch_add(n, std::sync::atomic::Ordering::Relaxed),
+        BufFbReason::NoList7 => BUF_FB_L7.fetch_add(n, std::sync::atomic::Ordering::Relaxed),
+    };
     maybe_log_native_barriers();
 }
 
@@ -3004,7 +3031,7 @@ mod enhanced_barrier {
     const ACCESS_VERTEX_BUFFER: u32 = D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32;
     const ACCESS_CONSTANT_BUFFER: u32 = D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32;
     const ACCESS_INDEX_BUFFER: u32 = D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32;
-    const ACCESS_UNORDERED_ACCESS: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    pub(super) const ACCESS_UNORDERED_ACCESS: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
     const ACCESS_SHADER_RESOURCE: u32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
     const ACCESS_STREAM_OUTPUT: u32 = D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32;
     const ACCESS_INDIRECT_ARGUMENT: u32 = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
@@ -3500,7 +3527,7 @@ mod enhanced_barrier {
                             }
                             if b.resource.is_null() || buf_len >= buffers.len() {
                                 if !need_global && !cfg!(test) {
-                                    super::count_buf_barrier_fallback_global(1);
+                                    super::count_buf_barrier_fallback_global(1, super::BufFbReason::Cap);
                                 }
                                 need_global = true;
                                 if wait_kind == WaitKind::GraphicsAll {
@@ -3653,7 +3680,7 @@ mod enhanced_barrier {
                             }
                             if b.resource.is_null() || buf_len >= buffers.len() {
                                 if !need_global && !cfg!(test) {
-                                    super::count_buf_barrier_fallback_global(1);
+                                    super::count_buf_barrier_fallback_global(1, super::BufFbReason::Cap);
                                 }
                                 need_global = true;
                                 if wait_kind == WaitKind::GraphicsAll {
@@ -3840,7 +3867,7 @@ fn try_emit_targeted_buffer_barriers(
     };
     use windows::core::Interface;
     let Some(list7) = list.list.list7() else {
-        count_buf_barrier_fallback_global(1);
+        count_buf_barrier_fallback_global(1, BufFbReason::NoList7);
         return false;
     };
     if native_elide() && !list.is_uav_dirty() {
@@ -3848,6 +3875,8 @@ fn try_emit_targeted_buffer_barriers(
         return true;
     }
     let drawn = list.list.drawn_since_wait();
+    let uav_drawn = list.list.uav_drawn_since_wait();
+    let uav_narrow = crate::host::hazard::p8_uav_drawn_buf();
     if crate::host::hazard::p8_defer_buf() && crate::host::hazard::defer_dispatch_barriers_active() {
         let mut pending: Vec<crate::host::hazard::PendingBufBarrier> = Vec::with_capacity(items.len());
         let mut overlap: [Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64, u64)>; 64] =
@@ -3856,7 +3885,7 @@ fn try_emit_targeted_buffer_barriers(
         let mut any_writes_after = false;
         for item in items {
             let Some((ptr, buf_size)) = crate::resource::buffer_bytes(item.raw_resource as This) else {
-                count_buf_barrier_fallback_global(1);
+                count_buf_barrier_fallback_global(1, BufFbReason::Bytes);
                 return false;
             };
             let base = ptr as u64;
@@ -3866,14 +3895,21 @@ fn try_emit_targeted_buffer_barriers(
             let Some(hit_count) =
                 crate::shadow::overlapping_host_buffers_with_ranges(start, end, &mut overlap)
             else {
-                count_buf_barrier_fallback_global(1);
+                count_buf_barrier_fallback_global(1, BufFbReason::Overlap);
                 return false;
             };
             if hit_count == 0 {
                 continue;
             }
+            let item_drawn = if uav_narrow
+                && item.access_before == enhanced_barrier::ACCESS_UNORDERED_ACCESS
+            {
+                uav_drawn
+            } else {
+                drawn
+            };
             let before =
-                enhanced_barrier::map_buffer_sync_before(item.sync_before, item.access_before, drawn);
+                enhanced_barrier::map_buffer_sync_before(item.sync_before, item.access_before, item_drawn);
             let after = enhanced_barrier::map_buffer_sync_access(item.sync_after, item.access_after);
             let writes_before = enhanced_barrier::access_may_write_buffer(item.access_before);
             let writes_after = enhanced_barrier::access_may_write_buffer(item.access_after);
@@ -3919,7 +3955,7 @@ fn try_emit_targeted_buffer_barriers(
     let mut any_writes_after = false;
     for item in items {
         let Some((ptr, buf_size)) = crate::resource::buffer_bytes(item.raw_resource as This) else {
-            count_buf_barrier_fallback_global(1);
+            count_buf_barrier_fallback_global(1, BufFbReason::Bytes);
             return false;
         };
         let base = ptr as u64;
@@ -3928,7 +3964,7 @@ fn try_emit_targeted_buffer_barriers(
         let end = start.saturating_add(span);
         let Some(hit_count) = crate::shadow::overlapping_host_buffers(start, end, &mut overlap)
         else {
-            count_buf_barrier_fallback_global(1);
+            count_buf_barrier_fallback_global(1, BufFbReason::Overlap);
             return false;
         };
         if hit_count == 0 {
@@ -3936,8 +3972,15 @@ fn try_emit_targeted_buffer_barriers(
         }
         any_writes_before |= enhanced_barrier::access_may_write_buffer(item.access_before);
         any_writes_after |= enhanced_barrier::access_may_write_buffer(item.access_after);
+        let item_drawn = if uav_narrow
+            && item.access_before == enhanced_barrier::ACCESS_UNORDERED_ACCESS
+        {
+            uav_drawn
+        } else {
+            drawn
+        };
         let before =
-            enhanced_barrier::map_buffer_sync_before(item.sync_before, item.access_before, drawn);
+            enhanced_barrier::map_buffer_sync_before(item.sync_before, item.access_before, item_drawn);
         let after = enhanced_barrier::map_buffer_sync_access(item.sync_after, item.access_after);
         for slot in &mut overlap[..hit_count] {
             let Some(res) = slot.take() else {
@@ -3959,7 +4002,7 @@ fn try_emit_targeted_buffer_barriers(
                 });
                 resolved_len += 1;
             } else {
-                count_buf_barrier_fallback_global(1);
+                count_buf_barrier_fallback_global(1, BufFbReason::Overlap);
                 return false;
             }
         }
@@ -4011,7 +4054,7 @@ fn try_latch_named_buffer_barriers(
     let mut overlap = [0usize; 64];
     for item in items {
         let Some((ptr, buf_size)) = crate::resource::buffer_bytes(item.raw_resource as This) else {
-            count_buf_barrier_fallback_global(1);
+            count_buf_barrier_fallback_global(1, BufFbReason::Bytes);
             return false;
         };
         let base = ptr as u64;
@@ -4020,7 +4063,7 @@ fn try_latch_named_buffer_barriers(
         let end = start.saturating_add(span);
         let Some(hit_count) = crate::shadow::overlapping_host_buffer_raws(start, end, &mut overlap)
         else {
-            count_buf_barrier_fallback_global(1);
+            count_buf_barrier_fallback_global(1, BufFbReason::Overlap);
             return false;
         };
         if hit_count == 0 {
@@ -4036,7 +4079,7 @@ fn try_latch_named_buffer_barriers(
                 named_reads.insert_buf(raw);
             }
             if named_reads.any_opaque() || named_writes.any_opaque() {
-                count_buf_barrier_fallback_global(1);
+                count_buf_barrier_fallback_global(1, BufFbReason::Overlap);
                 return false;
             }
         }

@@ -957,6 +957,30 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - `p11f-caste5-B1` (`VICTORY_CAST_E5=1`): `34.09 FPS`, `1% low 16.46`, `p95 44.45` (`-1.93 ms`), `p99 51.36` (`-1.31 ms`), `busy 92.4%`, `idle 2.23 ms`, `drw 5,955`, `cast_e5 targeted=131/f`, `PSNR 18.10 / ROI 27.80 dB PASS`.
   - `p11f-p10prof-B1` (`VICTORY_P10_PROFILE=1`): mapped `204.5` Direct + `10.3` Compute + `6.2` Internal lists/frame (`221` lists/f) and exposed the decisive Phase 8 barrier bottleneck: **`87/105` (`83%`) global barriers/frame are phantom `OwedOnly` drains from `narrow::State::START`**, plus `1,096` `D3D12_BUFFER_BARRIER`s and `379` texture UAV barriers/frame.
 
+---
+
+## 32. Batch P11G — Phase 8 Barrier Elision & Global Coalescing Overhaul
+
+### Summary of Changes
+1. **`VICTORY_P8_CLOSE_FLUSH_OWED` (default ON unless `"0"`, `crates/victory-gpu/src/host/{narrow,hazard,rec}.rs`):**
+   - Added `narrow::State::START_CLEAN = Self(DRAWN | DRAWN_READ)` and `narrow::State::on_close()`, plus `HazardState::before_close()` and `Rec::before_close()` fast-path (`!has_unfinished_wait() && !has_pending_targeted` -> zero lock, zero barrier).
+   - Every list now finishes any remaining `PENDING | OWED_GRAPHICS | OWED_FETCH` inside `HostList::close()` (`on_close()` clears `DRAWN | DRAWN_READ` only when `pending && drawn`, verified by exhaustive 2-list formal state-machine proof over `14,406` two-list sequences including `inherit_narrow` cut-list handoff). Eliminates the `87/105` phantom `OwedOnly` global drains across waitless lists.
+2. **`VICTORY_P8_COALESCE_GLOBAL` (default ON unless `"0"`, `crates/victory-gpu/src/host/{hazard,rec}.rs`):**
+   - Added `buf_subsumed_by_global()` and `tex_subsumed_by_global()` plus unified `Rec::emit_targeted_and_wait()` across `before_close`, `before_dispatch_with`, `before_draw`, `wait_due`, and `untracked_action`.
+   - Drops deferred buffer/texture barriers strictly subsumed by a co-emitted `D3D12_GLOBAL_BARRIER` and packs remaining `D3D12_BUFFER_BARRIER` + `D3D12_GLOBAL_BARRIER` groups into a single `list7.Barrier(&[buf_group, global_group])` call.
+3. **`VICTORY_P8_UAV_DRAWN_BUF` (default ON unless `"0"`, `crates/victory-gpu/src/{host/hazard,host/rec,list}.rs`):**
+   - Uses `Rec::uav_drawn_since_wait()` instead of `drawn_since_wait()` when narrowing `SYNC_ALL_SHADING` `SyncBefore` on pure `ACCESS_UNORDERED_ACCESS` targeted buffer barriers so RTV-only draws (`DRAWN_READ`) do not force graphics pipeline drains.
+4. **Zero-Overhead `buf_fallback_global` Reason Counters (`crates/victory-gpu/src/list.rs`):**
+   - Breaks `buf_fallback_global` into `fb_cap`, `fb_bytes`, `fb_ovl`, `fb_l7` in `maybe_log_native_barriers()`.
+
+### Verification & Observed Results (`cache-p11e`, zero shader rewarm, RTX 5070 native 1440p)
+- **Unit & Hardware GPU Tests:** `8/8` `host::narrow::tests` (incl. `start_clean_and_on_close_order_all_two_list_sequences`, `start_clean_emits_zero_barriers_on_waitless_lists`, `on_close_flushes_exact_pending_and_owed_stages`) + `14/14` `host::hazard::tests` (incl. `buf_and_tex_subsumption_by_global_barrier_is_sound`, `hazard_before_close_flushes_pending_and_owed_without_spurious_barrier`, RTX 5070 HW GPU `p8_gpu_adversarial_overlapping_and_non_overlapping_barriers`) PASS; `--release` build clean (`0` new warnings).
+- **Matched Live Native 1440p A/B (`Scale=1.0`, `Settle=60`, `Measure=45`, `cache-p11e`, `q=0`, `rustc_max=0`, `exit=0x00000000`, both PNGs visually verified 100% lossless via `read_file`, `PSNR 17.63 / ROI_PSNR 28.77 dB PASS`):**
+  - `p11g-ab-A1` (P11F baseline, `drw=6,085`): `31.29 FPS`, `1% low 12.34`, `p50 31.60`, `p95 51.46`, `p99 58.86`, `max 90.8 ms`, `actGPU 28.03 ms`, `busy 87.7%`, `idle 3.94 ms`, `starved 2.86 ms`.
+  - `p11g-ab-B1` (P11G, `drw=6,074`): **`33.67 FPS` (`+2.38 FPS`, `+7.6%`)**, **`1% low 17.14` (`+4.80 FPS`, `+38.9%`)**, **`p50 29.68 ms` (`-1.92 ms`)**, **`p95 43.37 ms` (`-8.09 ms`)**, **`p99 51.45 ms` (`-7.41 ms`)**, **`max 59.0 ms` (`-31.8 ms`)**, `actGPU 27.52 ms` (`-0.51 ms`), `busy 92.7%` (`+5.0%`), `idle 2.18 ms` (`-1.76 ms`), `starved 1.63 ms` (`-1.23 ms`).
+  - Global barriers/frame collapsed **`105 -> 19` (`-82%`)**, `OwedOnly` **`87 -> 2` (`-98%`)**, `subsumed=15/f`. `buf_fallback_global` root cause measured: `fb_ovl=47,318 (88%)`, `fb_cap=6,676 (12%)`, `fb_bytes=0`, `fb_l7=0`.
+  - `dmon` hardware profile: `144 W / 250 W` TDP (`58%`), `sm=92%`, `mem=13%`, `rxpci=4.5 GB/s`, `txpci=0.7 GB/s` — confirming substantial GPU occupancy/compute-overlap/shader-codegen headroom remaining.
+
 
 
 
