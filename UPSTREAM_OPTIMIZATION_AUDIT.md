@@ -347,6 +347,26 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 - **Net P7a win vs `p7-base-ab1`:** **`+1.13 fps` (`+4.3%`)**, **`-1.1 ms` `p50`**, **`+0.7` `1% low`**, **`-766 MB/s` (`-9.2%`) PCIe `rx`**, **`-86 MB` `fb`**.
 - **Rejected intermediate sub-experiments:** holding union `merging.read()` outside `land::each` (stalled `merge_under_writes`, `+0.6 ms` prep); `10s` cold sysmem window eviction (`+12 MB/f` re-copying).
 
+---
+
+## 14. Batch P7b (2026-12-02) — `VICTORY_COLD` 2 MiB Cold Write-Watch Guard & `title_memory_allocated` Soundness Fix
+
+### Implemented in Batch P7b (`victory-gpu` only — reuses `cache-p7` with `q=0`)
+| Item | Source / Attribution | Files | Verification |
+|---|---|---|---|
+| `title_memory_allocated` commit-over-guarded-blocks soundness fix | `Corgansm/victory-corgi` `8d943d4f8` (Corgan, GPL-3.0-or-later) | `watch.rs` | `cold_tests::cold_warm_guarded_and_commit_over_guarded_blocks` passes; lock-free `PROTECTED.any` fast path avoids extra exclusive `GUARDS` lock |
+| `mod cold` (`VICTORY_COLD`, default ON unless `"0"`, 2 MiB read-only cold write-watch guard after 300 unwritten frames) | `Corgansm/victory-corgi` `8d943d4f8` (Corgan, GPL-3.0-or-later; adapted to `PORT_GUARD` shared-lock `Guards` + `ask_once_submission`) | `watch.rs`, `host.rs` | All `watch::` unit tests pass; live world run guarded **`422 MB`** of cold write-watched memory with only `1 MB` re-opened over 25s |
+
+### Controlled Native 1440p Lossless A/B (`Scale=1.0`, `Settle=35, Measure=45`, `cache-p7`, `q=0`, `exit=0`, `rustc=0`, PNG verified lossless)
+| Run | Config | FPS avg (min–max) | p50 ms | 1% low | gpu busy | prep ms | draws/f | fb / sh MB | rx PCIe MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `p7-base-ab1` | `8cb4717d` (`ACTIVEWIN=1`) | 26.35 (25.46–26.80) | 36.7 | 11.8 | 96.5% | 18.2 | 6,009 | 11,203 / 5,710 | 8,316 |
+| `p7a-fix-ab1` | Batch P7a (`2ee1ff72`) | 27.13 (26.71–27.77) | 35.6 | 12.5 | 95.9% | 19.3 | 5,870 | 11,117 / 5,738 | 7,550 |
+| **`p7b-ab1`** | **Batch P7b (`VICTORY_COLD=1` + commit fix)** | **26.70 (25.77–27.55, peak 28.11)** | **36.5 (peak 35.1)** | **12.1 (peak 16.1)** | **91.7%** | **19.0** | **6,225** | **11,234 / 5,949** | **7,008** |
+
+- `p7b-ab1` ran `-0.3 ms` faster `prep_ms` (`19.0 vs 19.3 ms`) despite `+355` more draws/frame (`6,225 vs 5,870`), cut PCIe `rx` to **`7,008 MB/s`** (`-15.7%` vs `p7-base-ab1`), and cleanly guarded **`422 MB`** of cold write-watched memory with zero visual defects (`p7b-ab1.png` `1,720,195 B`).
+
+
 
 
 

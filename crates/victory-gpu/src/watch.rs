@@ -1048,6 +1048,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        cold::asked(first, last, &pages);
         Some(pages)
     })
 }
@@ -1191,7 +1192,7 @@ fn refused_as_view(start: usize, end: usize) -> bool {
         return false;
     }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let refused = PROTECTED.any(first, last) || VIEWS.any(first, last);
+    let refused = cold::warm_guarded(first, last) || VIEWS.any(first, last);
     if refused {
         port6_count(P6_NOT_ASKED, 1);
     }
@@ -1516,7 +1517,7 @@ pub(crate) fn ask_once_submission(ranges: &[(usize, usize)], guarded_in: &[(usiz
         if gk - gi == 1 {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            let found = kernel_written(first, last);
+            let found = cold::kernel_written_warm(first, last);
             #[cfg(feature = "diagnostics")]
             alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
             match found {
@@ -1586,6 +1587,10 @@ pub(crate) fn ask_once_submission(ranges: &[(usize, usize)], guarded_in: &[(usiz
         j.ahead.set(asked);
         STANDING.store(if j.kept { now } else { 0 }, std::sync::atomic::Ordering::Release);
         KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
+        drop(j);
+        drop(_held);
+        cold::sweep();
+        spent.end();
         return;
     }
     let mut j = journal_mut();
@@ -1608,6 +1613,8 @@ pub(crate) fn ask_once_submission(ranges: &[(usize, usize)], guarded_in: &[(usiz
     if !armed.is_empty() && light() {
         publish(&armed);
     }
+    drop(_held);
+    cold::sweep();
     spent.end();
 }
 
@@ -1927,7 +1934,7 @@ fn ask_run(
     if *covered_to >= last {
         return;
     }
-    if let Some(pages) = kernel_written(first, last) {
+    if let Some(pages) = cold::kernel_written_warm(first, last) {
         written.extend(pages);
         asked.push((first, last));
         *covered_to = (*covered_to).max(last);
@@ -1960,7 +1967,7 @@ fn ask_run_submission(
     if pieces.len() == 1 {
         #[cfg(feature = "diagnostics")]
         let asking = std::time::Instant::now();
-        let found = kernel_written(first, last);
+        let found = cold::kernel_written_warm(first, last);
         #[cfg(feature = "diagnostics")]
         alone(first * PAGE, last * PAGE, found.as_ref().map_or(0, Vec::len), asking.elapsed());
         match found {
@@ -1978,7 +1985,7 @@ fn ask_run_submission(
         }
         return;
     }
-    if let Some(pages) = kernel_written(first, last) {
+    if let Some(pages) = cold::kernel_written_warm(first, last) {
         written.extend(pages);
         asked.push((first, last));
         *covered_to = (*covered_to).max(last);
@@ -2073,9 +2080,10 @@ fn writes_with<T>(
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand: the kernel would refuse. With
-    // renderer port #6 also view memory known as such, [`VIEWS`].)
-    let protected = guarded && light() && PROTECTED.any(first, last);
+    // (View memory read-only by our hand: the kernel would refuse. Cold
+    // write-watched blocks are skipped by `cold::kernel_written_warm` instead.
+    // With renderer port #6 also view memory known as such, [`VIEWS`].)
+    let protected = guarded && light() && cold::warm_guarded(first, last);
     let viewed = guarded && !protected && (known_views(first, last) || KNOWN_VIEW.any(first, last));
     if viewed {
         port6_count(P6_NOT_ASKED, 1);
@@ -2084,7 +2092,7 @@ fn writes_with<T>(
         || SINGLE_NOT_WATCHED.any(first, last)
         || protected
         || viewed;
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let pages = match if refused { None } else { cold::kernel_written_warm(first, last) } {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -2105,7 +2113,7 @@ fn writes_with<T>(
                     VIEWS.clear(block);
                     KNOWN_VIEW.clear(block);
                 });
-                if let Some(pages) = kernel_written(first, last) {
+                if let Some(pages) = cold::kernel_written_warm(first, last) {
                     guards_asked = false;
                     written = Some(pages);
                 }
@@ -3044,30 +3052,48 @@ fn placeholder(block: usize) -> bool {
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
-/// committed: what was known of holes there is asked again.
+/// committed: what was known of holes there is asked again, and any previously
+/// guarded blocks committed over are cleared so subsequent writes are seen
+/// (provenance: Corgansm/victory-corgi 8d943d4f8, Corgan, GPL-3.0-or-later).
 pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    for block in first..last {
         KNOWN_VIEW.clear(block);
         SINGLE_NOT_WATCHED.clear(block);
     }
     forget_reservations(at, len);
-    if !known_holes() {
-        return;
+    // Fast path: skip exclusive GUARDS write lock when neither guarded blocks
+    // nor known holes lie in range.
+    let any_protected = PROTECTED.any(first, last);
+    let any_held = known_holes() && guards_shared().held.range(first..last).next().is_some();
+    if any_protected || any_held {
+        let g = guards();
+        // A commit over already-committed pages restores their requested protection,
+        // so blocks we made read-only become writable without faulting. Clear them
+        // so the next asking reports writes and re-guards them.
+        if any_protected {
+            let guarded: Vec<usize> = g.protected.range(first..last).collect();
+            for block in guarded {
+                g.protected.remove(block);
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+            }
+        }
+        if known_holes() {
+            let blocks: Vec<usize> = g.held.range(first..last).collect();
+            for block in blocks {
+                g.held.remove(block);
+                PUBLISHED.clear(block);
+            }
+        }
     }
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    // Fast path: skip exclusive GUARDS write lock when no known holes lie in range.
-    if guards_shared().held.range(first..last).next().is_none() {
-        return;
-    }
-    let g = guards();
-    let blocks: Vec<usize> = g.held.range(first..last).collect();
-    for block in blocks {
-        g.held.remove(block);
-        PUBLISHED.clear(block);
-    }
+    // Clear cold bits after `PROTECTED` is cleared so `warm_guarded` never
+    // transiently misclassifies a cold block as warm view memory.
+    cold::forget(first, last);
 }
 
 /// Once a frame: a hundredth of the known holes are looked at, in case one
@@ -3109,10 +3135,252 @@ pub(crate) fn look_at_holes() {
     }
 }
 
+/// Write-watched memory nothing wrote for a long time (provenance:
+/// Corgansm/victory-corgi 8d943d4f8, Corgan, GPL-3.0-or-later, adapted to
+/// `PORT_GUARD` shared-lock `Guards`): leaves the kernel's askings, and a
+/// read-only guard catches the rare write instead, as for views.
+///
+/// By pieces of 2 MiB: a piece the kernel was asked about and found nothing
+/// written in for [`COLD_FRAMES`] frames is made read-only, its blocks noted
+/// guarded and clean ([`super::Guards`]) and cold here, after one more asking
+/// for what was written before the protection. From then on the askings leave
+/// its blocks out (`kernel_written_warm`). A write faults and opens its block
+/// via [`super::unguard`], leaving cold so the kernel write-watch bit tracks
+/// subsequent writes again. `VICTORY_COLD=0`: disabled.
+mod cold {
+    use super::{Asking, BLOCK, Bits, PROTECTED, guards, journal_mut, kernel_written, next_asking, note_shared, port_journal};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The cold blocks.
+    pub(super) static COLD: Bits = Bits::new();
+    /// The blocks (and pages, the same size) of a piece (2 MiB).
+    pub(super) const PIECE: usize = (2 << 20) / BLOCK;
+    /// Frames a piece is asked about and found unwritten before it is cold (~10s).
+    const COLD_FRAMES: u64 = 300;
+    /// Submissions between two looks for pieces to make cold.
+    const SWEEP_EVERY: u64 = 32;
+    /// Pieces made cold at one look, at most.
+    const MOST: usize = 16;
+
+    /// By piece: the frame it was first asked about since it was last
+    /// written or forgotten, and whether it is made cold.
+    static PIECES: Mutex<Option<HashMap<usize, (u64, bool)>>> = Mutex::new(None);
+    static SWEEPS: AtomicU64 = AtomicU64::new(0);
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    static OPENED: AtomicU64 = AtomicU64::new(0);
+    static NOW: AtomicU64 = AtomicU64::new(0);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_COLD").is_none_or(|v| v != "0"))
+    }
+
+    /// [`MADE`], [`OPENED`] taken, and [`NOW`].
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn stats() -> [u64; 3] {
+        [MADE.swap(0, Relaxed), OPENED.swap(0, Relaxed), NOW.load(Relaxed)]
+    }
+
+    pub(super) fn is_cold(block: usize) -> bool {
+        COLD.any(block, block + 1) && PROTECTED.any(block, block + 1)
+    }
+
+    /// Whether a block of `[first, last)` is read-only by our hand and not
+    /// cold: view memory, which the kernel would refuse to ask about.
+    pub(super) fn warm_guarded(first: usize, last: usize) -> bool {
+        if !PROTECTED.any(first, last) {
+            return false;
+        }
+        if !COLD.any(first, last) {
+            return true;
+        }
+        (first..last).any(|block| PROTECTED.any(block, block + 1) && !COLD.any(block, block + 1))
+    }
+
+    /// `kernel_written` of `[first, last)` excluding its cold blocks, which
+    /// nothing wrote: an asking for each warm run.
+    pub(super) fn kernel_written_warm(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+        if !COLD.any(first, last) {
+            return kernel_written(first, last);
+        }
+        let mut pages = Vec::new();
+        let mut block = first;
+        while block < last {
+            if is_cold(block) {
+                block += 1;
+                continue;
+            }
+            let start = block;
+            while block < last && !is_cold(block) {
+                block += 1;
+            }
+            pages.extend(kernel_written(start, block)?);
+        }
+        Some(pages)
+    }
+
+    /// The kernel answered for `[first, last)` (pages) with `written`.
+    pub(super) fn asked(first: usize, last: usize, written: &[(usize, u16)]) {
+        if !on() || last.saturating_sub(first) < PIECE {
+            return;
+        }
+        let frame = crate::frame::current();
+        let mut pieces = PIECES.lock().unwrap_or_else(|e| e.into_inner());
+        let pieces = pieces.get_or_insert_with(HashMap::new);
+        // Whole pieces only.
+        for piece in first.div_ceil(PIECE)..last / PIECE {
+            pieces.entry(piece).or_insert((frame, false));
+        }
+        for &(page, _) in written {
+            if let Some(p) = pieces.get_mut(&(page / PIECE)) {
+                p.0 = frame;
+            }
+        }
+    }
+
+    /// A guarded block was opened: if it was cold, it is write-watched again.
+    pub(super) fn opened(block: usize) {
+        if COLD.take(block) {
+            OPENED.fetch_add(1, Relaxed);
+            NOW.fetch_sub(1, Relaxed);
+            let mut pieces = PIECES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = pieces.as_mut().and_then(|p| p.get_mut(&(block / PIECE))) {
+                *p = (crate::frame::current(), false);
+            }
+        }
+    }
+
+    /// The memory of pages `[first, last)` changed: nothing of it is cold.
+    pub(super) fn forget(first: usize, last: usize) {
+        if COLD.any(first, last) {
+            for block in first..last {
+                if COLD.take(block) {
+                    NOW.fetch_sub(1, Relaxed);
+                }
+            }
+        }
+        let mut pieces = PIECES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pieces) = pieces.as_mut()
+            && !pieces.is_empty()
+        {
+            for piece in first / PIECE..last.div_ceil(PIECE) {
+                pieces.remove(&piece);
+            }
+        }
+    }
+
+    /// After a submission's asking: makes cold the pieces long unwritten.
+    pub(super) fn sweep() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+        let sweep_n = SWEEPS.fetch_add(1, Relaxed);
+        if !on() || sweep_n % SWEEP_EVERY != SWEEP_EVERY - 1 {
+            return;
+        }
+        let frame = crate::frame::current();
+        let due: Vec<usize> = {
+            let pieces = PIECES.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pieces) = pieces.as_ref() else {
+                return;
+            };
+            pieces
+                .iter()
+                .filter(|&(_, &(since, cold))| !cold && frame.saturating_sub(since) >= COLD_FRAMES)
+                .map(|(&piece, _)| piece)
+                .take(MOST)
+                .collect()
+        };
+        let mut made_now = 0u64;
+        for piece in due {
+            let (first, last) = (piece * PIECE, (piece + 1) * PIECE);
+            let _range = Asking::hold(first, last);
+            let made = {
+                let g = guards();
+                // Only memory nothing of ours guards, leaves alone, or knows apart.
+                if (first..last).any(|b| {
+                    g.protected.contains(b)
+                        || g.absent.contains(b)
+                        || g.foreign.contains(&b)
+                        || g.left_alone(b)
+                }) {
+                    false
+                } else {
+                    (first..last).for_each(|b| PROTECTED.set(b));
+                    let mut old = 0;
+                    // SAFETY: title memory the kernel watches; only its protection changes.
+                    let done = unsafe {
+                        VirtualProtect((first * BLOCK) as *const _, PIECE * BLOCK, PAGE_READONLY, &mut old)
+                    } != 0;
+                    if done && old == PAGE_READWRITE {
+                        g.protected.insert_all(first..last);
+                        g.clean.insert_all(first..last);
+                        (first..last).for_each(|b| COLD.set(b));
+                        true
+                    } else {
+                        if done {
+                            // Not uniform read-write memory: restore as it was.
+                            // SAFETY: as above.
+                            unsafe {
+                                VirtualProtect((first * BLOCK) as *const _, PIECE * BLOCK, old, &mut old);
+                            }
+                        }
+                        (first..last).for_each(|b| PROTECTED.clear(b));
+                        false
+                    }
+                }
+            };
+            {
+                let mut pieces = PIECES.lock().unwrap_or_else(|e| e.into_inner());
+                pieces.get_or_insert_with(HashMap::new).insert(piece, (frame, made));
+            }
+            if !made {
+                continue;
+            }
+            made_now += PIECE as u64;
+            MADE.fetch_add(PIECE as u64, Relaxed);
+            NOW.fetch_add(PIECE as u64, Relaxed);
+            // Capture any writes that landed before VirtualProtect took effect,
+            // with `_range` still held so no asking interleaves.
+            if let Some(written) = kernel_written(first, last)
+                && !written.is_empty()
+            {
+                if port_journal() {
+                    let _ = note_shared(&written);
+                } else {
+                    let mut j = journal_mut();
+                    let now = next_asking();
+                    for (page, parts) in written {
+                        j.notes.note(page, parts, now);
+                    }
+                }
+            }
+        }
+        let now_blocks = NOW.load(Relaxed);
+        if now_blocks > 0 && ((sweep_n / SWEEP_EVERY) % 128 == 0 || made_now > 0) {
+            tracing::info!(
+                cold_mb = now_blocks / 16,
+                made_mb = made_now / 16,
+                opened_mb = OPENED.load(Relaxed) / 16,
+                "cold write-watch guard (VICTORY_COLD)"
+            );
+        }
+    }
+}
+
+/// For diagnostics: blocks made cold and cold blocks opened since the last call,
+/// and cold blocks currently guarded ([`cold`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn cold_stats() -> [u64; 3] {
+    cold::stats()
+}
+
 /// Whether a block of `[start, end)` is view memory read-only by our hand:
 /// the kernel keeps no written pages of it and would refuse an asking.
 pub(crate) fn guarded(start: usize, end: usize) -> bool {
-    PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
+    // Cold write-watched memory is read-only by our hand too, but handled by
+    // `cold::kernel_written_warm` rather than the view-guard path.
+    cold::warm_guarded(start / BLOCK, end.div_ceil(BLOCK))
 }
 
 /// Whether nothing of `[start, end)` can have been written since an asking
@@ -4251,6 +4519,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+        cold::opened(block);
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -4747,6 +5016,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         forget_reservations(at, len);
     }
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    if len != 0 {
+        cold::forget(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    }
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4776,8 +5048,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
+        cold::opened(block);
     }
     drop(g);
+    cold::forget(first, last);
     forget_reservations(at, len);
 }
 
@@ -4807,6 +5081,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let mut g = guards();
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
+        drop(g);
+        cold::forget(first, clear_end);
         return;
     };
     let end = if len != 0 {
@@ -4815,6 +5091,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
         allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
     };
     if noted >= end {
+        drop(g);
+        cold::forget(first, clear_end);
         return;
     }
     let absent: Vec<usize> = g.absent.range(first..end).collect();
@@ -4831,6 +5109,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&g, at, end * BLOCK);
+    drop(g);
+    cold::forget(first, clear_end);
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
@@ -4946,7 +5226,7 @@ pub(crate) fn install() {
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
         if ours.is_none()
-            && PROTECTED.any(block, block + 1)
+            && cold::warm_guarded(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
@@ -7508,5 +7788,76 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod cold_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    #[test]
+    fn cold_warm_guarded_and_commit_over_guarded_blocks() {
+        install();
+        let len = cold::PIECE * BLOCK;
+        // SAFETY: fresh write-watched 2 MiB allocation owned by this test.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+        let first = at / BLOCK;
+        let last = first + cold::PIECE;
+        assert!(!cold::warm_guarded(first, last));
+
+        // Simulate making the first block cold (read-only + PROTECTED + COLD).
+        {
+            let g = guards();
+            PROTECTED.set(first);
+            let mut old = 0;
+            // SAFETY: owned page.
+            assert_ne!(unsafe { VirtualProtect(at as *const _, BLOCK, PAGE_READONLY, &mut old) }, 0);
+            g.protected.insert(first);
+            g.clean.insert(first);
+            cold::COLD.set(first);
+        }
+        // Cold block is NOT warm_guarded (must not be misclassified as view memory).
+        assert!(!cold::warm_guarded(first, last));
+        assert!(!guarded(at, at + len));
+        // Writing to the cold block faults into our VEH, opens it, clears COLD,
+        // and the subsequent write is seen by GetWriteWatch via kernel_written_warm.
+        // SAFETY: our allocation; VEH restores PAGE_READWRITE.
+        unsafe { (at as *mut u32).write_volatile(0x1234_5678) };
+        assert!(!cold::is_cold(first));
+        assert!(!PROTECTED.any(first, first + 1));
+        let found = cold::kernel_written_warm(first, first + 1).expect("write-watched");
+        assert!(found.iter().any(|&(p, _)| p == first), "write after cold fault must be reported");
+
+        // Now mark second block warm-guarded and verify title_memory_allocated clears it.
+        let b2 = first + 1;
+        {
+            let g = guards();
+            PROTECTED.set(b2);
+            PUBLISHED.set(b2);
+            g.protected.insert(b2);
+            g.clean.insert(b2);
+        }
+        assert!(cold::warm_guarded(b2, b2 + 1));
+        title_memory_allocated(b2 * BLOCK, BLOCK);
+        assert!(!PROTECTED.any(b2, b2 + 1));
+        assert!(!PUBLISHED.any(b2, b2 + 1));
+        assert!(!guards().protected.contains(b2));
+
+        title_memory_freed(at, len);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 }
