@@ -544,6 +544,63 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - **`p50`**: `35.6 (min 34.9) -> 35.4 ms (min 34.5)`, GPU card time `34.75 -> 34.52 ms`, peak PT7 FPS `27.80 -> 27.85 fps` (`avg 26.86`, `drw=5,783`).
   - Telemetry confirmed `0 war-exec-only` out of `185` `compute->compute` hazard flushes (100% of GTA VI compute hazards are true RAW/WAW dependencies).
 
+---
+
+## 19. Phase 7B (2026-12-02) — Complete CPU Critical Path Reconstruction & Dependency Graph
+
+### Shader Baseline Freeze & RE Commit Audit
+- **Frozen Shader Baseline:** `HEAD = e04e5a93` (P7c/P8/P9a shaders, warmed `E:\victory-perf\cache-p9a` 3,668/3,668 pipelines, `q = 0` compile queue). All Phase 7B–10 runtime A/B benchmarks reuse `cache-p9a` with zero shader edits. Earlier experimental Batch P10 shader WIP saved to `E:\victory-perf\tmp\p10-shader-wip.patch`.
+- **RE Agent Commits Reviewed (`E:\victory-perf\RE_FINDINGS_FOR_BARRIER_AGENT.md`):**
+  1. `30088427` (rebased `ce4f1ac2` on `re/phase4-blackwell`): pure `victory-gpu` runtime memory coherence (`subrange.rs`, `shadow.rs`, `watch.rs`, `land.rs`, `host.rs`, `card_batch.rs`, `xmem.rs`), zero shader changes, proven `-95.5%` `card_steps` ops (`2,148 -> 98`), `-23.2%` `card-compare`, `-1.48 ms` `back_ms`, `-7.13 ms` p95. Selected for semantic review & integration in Phase 7D.
+  2. `f76c4ec3`: shader-only commit overlapping our frozen P7c/P8/P9a passes (`e04e5a93` already `34.52 ms` GPU vs `38.22 ms` on `a0a11961`); NOT cherry-picked to preserve the `cache-p9a` freeze.
+- **Shared Benchmark Lock & Harness:** Added `E:\victory-perf\bench\with-bench-lock.ps1` (atomic `CreateNew` lock on `E:\victory-perf\RE_AGENT_LOCK.txt`, 18 s quiet clean-host window), upgraded `run-diag-single.ps1` with lock + `cache_dir` metadata, fixed `run-bench.ps1` env defaults (`VICTORY_ACTIVE_CARD_WINDOWS=1` and caller override preservation), and added `analyze-run.py`.
+
+### Zero-Release-Overhead Phase 7B Instrumentation
+- `crates/victory-gpu/src/list/thin.rs`: added `#[cfg(feature = "diagnostics")]` per-opcode exclusive timers (`THIN_OP_NS[64]`, `THIN_OP_CNT[64]`, `THIN_BACK_LIST_NS`) covering all 46 thin-list opcodes.
+- `crates/victory-gpu/src/queue/behind.rs`: added `#[cfg(feature = "diagnostics")]` per-job exclusive timers (`DIAG_SUBMIT_NS[6]`: `unfold`, `run`, `joined`, `present`, `signal`, `wait_met`).
+- Built `--profile diag` with `--features victory-core/diagnostics,victory-hle/diagnostics,victory-loader/diagnostics` (omitting `victory-shader/diagnostics` so `translation_fingerprint()` matches `cache-p9a` 100%, `q = 0`).
+
+### Measured Phase 7B Baseline (`p7b-diag`, Native 2560×1440 `Scale=1.0`, `cache-p9a`, `q=0`, `exit=0`, `rustc=0`, PNG `1,740,144 B` verified lossless)
+- **Frame Metrics:** `fps=29.25 (28.76–29.65)`, `1% low=13.9`, `p50=33.07 ms`, `p95=50.79 ms`, `p99=63.2 ms`, `gpu_busy=94.0%`, `gpu_idle=2.06 ms`, `prep=18.17 ms`, `back=7.52 ms`, `draws=6,147/f`, `vram=9,606 MB`, `shared=4,646 MB`, `rx=8,837 MB/s`, `tx=1,691 MB/s`, `pwr=144.5 W`.
+- **Total Per-Frame CPU Execution Demand (>450 ms across 8C/16T 7800X3D -> Core Oversubscription & `1.11–5.51 ms` Scheduler Starvation):**
+  1. **`VICTORY_THIN` (`7` `victory-list-0..6` threads): `174.9 ms` exclusive (`201.4 ms` active OS CPU = `27.3–29.9 ms/thread`, saturating ~5.5 cores!)**
+     - `execute_indirect`: **`87.62 ms`** (`5,729x`, `15.30 us/call`; `41.16 ms` in `181.2` calls `>=50 us`)
+     - `dispatch`: **`36.50 ms`** (`1,720x`, `21.22 us/call` — `+5.6 us/call` over `dispatch_mesh` due to `collect_compute_upcoming` double-walking descriptor tables)
+     - `dispatch_mesh`: **`20.24 ms`** (`1,295x`, `15.63 us/call`)
+     - `close`: `6.18 ms` (`208x`, `29.77 us`; `3.7 ms` waiting on `VICTORY_HEAP_PASS_ASIDE`), `barrier_groups`: `4.90 ms` (`747x`), `reset`: `4.76 ms` (`208x`), `draw`: `3.68 ms` (`196x`), `graphics_table`: `1.63 ms` (`13,364x`), `draw_indexed`: `1.08 ms` (`64x`), remaining 37 opcodes `< 8.3 ms`.
+     - **Top Lock Contention inside `victory-list-*` (`p7b-diag-tl.json` 531.8 ms trace):**
+       - `host::retire_resource < HostHeap::constant_at < draw::State::build_slots`: **`57.4 ms`** blocked across 7 threads (`VICTORY_BATCH_RETIRE` off by default; dynamic CBV slot replacement retires 20,000+ `ID3D12Resource`s/frame one by one under `RETIRED` shard mutexes).
+       - `HostHeap::texture_slot_tabled` + `HostHeap::queue_texture`: **`48.4 ms`** blocked on single `HostHeap.textures` mutex (`0x2411e9438a0`).
+       - `shadow::loose` + `list::try_handle_buffer_barriers`: **`27.1 ms`** blocked on global `LOOSE` `RwLock`.
+       - `watch::RangeLock::read < draw::readable_with`: **`11.9 ms`**; `resource::hosted < HostList::twin_use`: **`6.6 ms`**.
+     - **Core Per-Draw Hotspots (`9,004` draws+dispatches/frame * `16.5 us`):** `tables_with_extents` + `build_slots` (`CreateConstantBufferView` + `CreateShaderResourceView` + per-slot `CopyDescriptorsSimple(1, ...)` + `keep_ref` + `readable_with`), `collect_compute_upcoming` re-reading descriptor tables on compute, `host_signature` global mutex + COM `Clone` (`5,729x/f`), redundant `pipeline::is_skipped`/`is_builder`/`host_pipeline` lookups.
+  2. **`victory-submit` (`25.8 ms` worked + `2.26 ms` `unfold` + `4.4 ms` waiting for `VICTORY_THIN` + `0.6 ms` title idle = `33.1 ms/f`):**
+     - Exclusive job breakdown (`DIAG_SUBMIT_NS`): `joined = 24.02 ms`, `unfold = 2.26 ms`, `present = 1.74 ms`, `run = 0.02 ms`, `signal = 0.00 ms`.
+     - Exclusive `SPLIT` inside `joined`:
+       - `lists' steps = 10.1 ms` (`refreshes = 4.9 ms` in 15 flushes of 1,356 [338 known empty], `copies & fills = 2.1 ms`, `run_deferred`/prelude planning `3.1 ms`).
+       - `planning steps done on the card (card_steps) = 5.1 ms` (up to **`6.72 ms`** in a single submit on the GPU-idle critical path: `3,050.9` GPU fills/f from `0x10d30000+0xae00000`, `44` compare passes over `3,123` pieces!).
+       - `asking write watch = 4.6 ms` (`646` kernel `GetWriteWatch` calls over `198 MB` = `1.2 ms`, `2,086` dirty pages; **`5.7 ms` `VirtualProtect`** across all threads, `542` blocks made RO, `1,203` block-by-block view ranges, `9,635` claim spins/f).
+       - `copies in card's memory (card_take/before) = 3.3 ms`.
+       - `title bytes under flights' writes = 1.4 ms`.
+       - `waiting for heaps' records = 0.9 ms` (`victory-heap-sync` + 7 `victory-records-*` spend `10.97 ms` mirroring `19,808` new views across `373.3` changed pages / `764,587` slots; `victory-aside` + 7 `victory-views-*` spend `3.91 ms`).
+       - `sending lists = 0.8 ms` (`victory-send` works `2.7 ms` off-thread).
+  3. **`victory-reaper-1..3`: `23.75 ms/frame`** dropping retired COM objects (`0.0` lists resetting; `victory-late-wait` handles the `2.41 ms` list resets). Driven by ~20,000+ per-frame `ID3D12Resource` retirements from `HostHeap::keep_ref`/`keep_with`.
+  4. **`victory-relay` + `victory-land-1..3`: `7.5–10.5 ms/frame`** (`merging fetched = 3.50 ms` wall / `7.29 ms` all threads in 19 jobs, of which **`5.34 ms`** is opening/noting guards [`VirtualProtect` + `GUARDS`]; `read-backs & lists = 1.88 ms`, `rest = 1.49 ms`, `gather = 0.65 ms`). `0x10d30000+0xae00000` accounts for `75%` (`19.17 / 25.5 MB`) of host uploads and `40%` (`1.60 / 4.0 MB`) of readbacks.
+  5. **Memory & Residency (`VICTORY_MEMORY_CATEGORIES=1` — Phase 9 Target):**
+     - `working set = 20,541 MB`, `private total = 26,072 MB`, `free physical RAM = 1,383 MB / 32 GB`, `private growth making lists = 4,520 MB` (`3,832 MB` at startup).
+     - `title window copies = 5,259 MB` (`window held by lists = 3,637 MB`, `window without a length = 1,816 MB`), `made shared buffers = 4,485 MB` -> `shared_used_mb = 4,646 MB` and **`rx = 8,837 MB/s` PCIe**.
+     - `VICTORY_ACTIVE_CARD_WINDOWS`: only `window_card_mb = 80 MB` + `window_mapped_mb = 1,729 MB` in GDDR7 (`promoted = 12 MB`), leaving `~1.3–2.3 GB` local VRAM headroom unused on RTX 5070 12 GB (and massive headroom on 32 GB RTX 5090).
+
+### Per-Frame CPU->GPU Critical Path Dependency Graph (`p7b-diag-tl.txt`)
+- **Measured GPU-Idle Chain (`10.52 ms` GPU idle across 4.8 submissions in the 5-frame trace; `2.06 ms` steady-state avg):**
+  - Truly sequential bottlenecks on the critical path:
+    1. `victory-list-*` (`a long list call 1.10 ms` + `recording 0.73 ms`) -> unblocks `victory-submit` (`4.4 ms` THIN wait).
+    2. `woken, not running yet` (`1.11 ms` avg, up to `5.51 ms` spike) -> direct consequence of >12 runnable threads competing for 8 physical cores.
+    3. `victory-submit`: `card_steps` (`1.30 ms` avg, up to `6.72 ms` spike: `chosen + bytes + list + slots`) -> `card_take` (`0.56 ms`) -> `lists' steps` (`0.54 ms`) -> `asking: guards & journal` (`0.46 ms`) -> `work spread` (`0.59 ms`) -> `victory-send` (`0.33 ms`) -> `ExecuteCommandLists` -> GPU.
+    4. `victory-relay` landing (`0.53 ms` spread + `0.37 ms` job) -> unblocks title frame pacing (`WaitOnAddress` / `Present`).
+  - Parallelizable / eliminable work: `card_steps` WC subrange exclusion (`30088427` -> Phase 7D), `VirtualProtect` & guard-lock churn (Phase 7D), `retire_resource` + `HostHeap.textures` + `LOOSE` lock contention & per-draw descriptor/compute overhead in `VICTORY_THIN` + `victory-submit` (Phase 7C), barrier reduction (Phase 8), adaptive VRAM residency for the `5,259 MB` `LOOSE` windows (Phase 9), and explicit multi-queue overlap (Phase 10).
+
+
 
 
 

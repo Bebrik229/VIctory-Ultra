@@ -602,6 +602,8 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
+        #[cfg(feature = "diagnostics")]
+        let u_t0 = Instant::now();
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
         };
@@ -612,6 +614,8 @@ impl Work for Job {
         QUEUED.fetch_add(runs, Relaxed);
         QUEUED.fetch_sub(1, Relaxed);
         STATS[RUNS].fetch_add(runs, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        DIAG_SUBMIT_NS[0].fetch_add(u_t0.elapsed().as_nanos() as u64, Relaxed);
         jobs
     }
 
@@ -746,6 +750,14 @@ impl Work for Job {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a queue still stood at a wait at a present: it was not met"));
         }
+        #[cfg(feature = "diagnostics")]
+        let kind_slot: usize = match self {
+            Job::Run(..) => 1,
+            Job::Joined(..) => 2,
+            Job::Present(..) => 3,
+            Job::Signal(..) => 4,
+            _ => 5,
+        };
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
@@ -798,9 +810,15 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let elapsed = began.elapsed();
+        STATS[BUSY].fetch_add(elapsed.as_micros() as u64, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        DIAG_SUBMIT_NS[kind_slot].fetch_add(elapsed.as_nanos() as u64, Relaxed);
     }
 }
+
+#[cfg(feature = "diagnostics")]
+static DIAG_SUBMIT_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 static LANE: Lane<Job> = Lane::new();
 
@@ -1115,6 +1133,14 @@ pub(super) fn line(frames: f64) {
         stood[1],
         stood[2]
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        let d: [f64; 6] = std::array::from_fn(|i| DIAG_SUBMIT_NS[i].swap(0, Relaxed) as f64 / 1e6 / frames);
+        tracing::info!(
+            "victory-submit job breakdown per frame: unfold={:.2}ms run={:.2}ms joined={:.2}ms present={:.2}ms signal={:.2}ms wait_met={:.2}ms",
+            d[0], d[1], d[2], d[3], d[4], d[5]
+        );
+    }
 }
 
 #[cfg(test)]

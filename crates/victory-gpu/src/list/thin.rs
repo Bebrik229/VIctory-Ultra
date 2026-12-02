@@ -171,6 +171,65 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "diagnostics")]
+static THIN_OP_NS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+#[cfg(feature = "diagnostics")]
+static THIN_OP_CNT: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+#[cfg(feature = "diagnostics")]
+static THIN_BACK_LIST_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+fn op_name(op: u64) -> &'static str {
+    match op {
+        n if n == Plain::TOPOLOGY as u64 => "topology",
+        n if n == Plain::STENCIL_REF as u64 => "stencil_ref",
+        n if n == Plain::DEPTH_BOUNDS as u64 => "depth_bounds",
+        n if n == Plain::COMPUTE_TABLE as u64 => "compute_table",
+        n if n == Plain::GRAPHICS_TABLE as u64 => "graphics_table",
+        n if n == Plain::COMPUTE_CONSTANT as u64 => "compute_const",
+        n if n == Plain::GRAPHICS_CONSTANT as u64 => "graphics_const",
+        n if n == Plain::COMPUTE_VIEW as u64 => "compute_view",
+        n if n == Plain::GRAPHICS_VIEW as u64 => "graphics_view",
+        n if n == Plain::SET_PIPELINE as u64 => "set_pipeline",
+        n if n == Plain::DRAW as u64 => "draw",
+        n if n == Plain::DRAW_INDEXED as u64 => "draw_indexed",
+        n if n == Plain::DISPATCH as u64 => "dispatch",
+        n if n == Plain::DISPATCH_X as u64 => "dispatch_x",
+        n if n == Plain::DISPATCH_MESH as u64 => "dispatch_mesh",
+        n if n == Plain::DISPATCH_MESH_X as u64 => "dispatch_mesh_x",
+        n if n == Plain::COPY_BUFFER as u64 => "copy_buffer",
+        n if n == Plain::COPY_RESOURCE as u64 => "copy_resource",
+        n if n == Plain::COPY_RESOURCE_X as u64 => "copy_resource_x",
+        n if n == Plain::COPY_MEMORY as u64 => "copy_memory",
+        n if n == Plain::RESOLVE as u64 => "resolve",
+        n if n == Plain::RESOLVE_QUERIES as u64 => "resolve_queries",
+        n if n == Plain::EXECUTE_INDIRECT as u64 => "execute_indirect",
+        n if n == Plain::WRITE32 as u64 => "write32",
+        n if n == Plain::WRITE64 as u64 => "write64",
+        n if n == Plain::WAIT_VALUE as u64 => "wait_value",
+        n if n == Plain::WAIT_VALUE64 as u64 => "wait_value64",
+        n if n == Plain::SYNC as u64 => "sync",
+        RESET => "reset",
+        CLOSE => "close",
+        UPLOAD => "upload",
+        BARRIER => "barrier",
+        BARRIER_GROUPS => "barrier_groups",
+        VIEWPORTS => "viewports",
+        SCISSORS => "scissors",
+        BLEND_FACTOR => "blend_factor",
+        HEAPS => "heaps",
+        COMPUTE_CONSTANTS => "compute_consts",
+        GRAPHICS_CONSTANTS => "graphics_consts",
+        INDEX_BUFFER => "index_buffer",
+        VERTEX_BUFFERS => "vertex_buffers",
+        TARGETS => "targets",
+        CLEAR_RTV => "clear_rtv",
+        CLEAR_DSV => "clear_dsv",
+        COPY_TEXTURE => "copy_texture",
+        EXTERNAL => "external",
+        _ => "other",
+    }
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -243,7 +302,11 @@ impl Recording {
                     return;
                 };
                 if inner.back == 0 {
+                    #[cfg(feature = "diagnostics")]
+                    let bl_t0 = std::time::Instant::now();
                     inner.back = back_list(self.kind) as usize;
+                    #[cfg(feature = "diagnostics")]
+                    THIN_BACK_LIST_NS.fetch_add(bl_t0.elapsed().as_nanos() as u64, Relaxed);
                 }
                 (chunk, inner.back as This)
             };
@@ -376,6 +439,36 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut ops: Vec<(u64, u64, usize)> = (0..64)
+            .filter_map(|i| {
+                let ns = THIN_OP_NS[i].swap(0, Relaxed);
+                let cnt = THIN_OP_CNT[i].swap(0, Relaxed);
+                (cnt > 0).then_some((ns, cnt, i))
+            })
+            .collect();
+        ops.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let top: Vec<String> = ops
+            .into_iter()
+            .take(14)
+            .map(|(ns, cnt, i)| {
+                format!(
+                    "{}={:.2}ms({:.0}x,{:.2}us)",
+                    op_name(i as u64),
+                    ns as f64 / 1e6 / frames,
+                    cnt as f64 / frames,
+                    ns as f64 / 1e3 / cnt.max(1) as f64
+                )
+            })
+            .collect();
+        let bl_ms = THIN_BACK_LIST_NS.swap(0, Relaxed) as f64 / 1e6 / frames;
+        tracing::info!(
+            "VICTORY_THIN opcode breakdown (all threads/frame, back_list={:.2}ms): {}",
+            bl_ms,
+            top.join(" ")
+        );
+    }
 }
 
 #[inline]
@@ -890,28 +983,28 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
-        if op == UPLOAD {
+        #[cfg(feature = "diagnostics")]
+        let op_t0 = std::time::Instant::now();
+        let handled_early = if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
-            continue;
-        }
-        if op == EXTERNAL {
+            true
+        } else if op == EXTERNAL {
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
             if !skip {
                 super::run_external(list, work);
             }
-            continue;
-        }
-        if skip && op != CLOSE && op != RESET {
-            continue;
-        }
-        if run_plain(op, list, w) {
-            continue;
-        }
+            true
+        } else if skip && op != CLOSE && op != RESET {
+            true
+        } else {
+            run_plain(op, list, w)
+        };
+        if !handled_early {
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
@@ -1023,6 +1116,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             _ => {}
+        }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let slot = (op as usize).min(63);
+            THIN_OP_NS[slot].fetch_add(op_t0.elapsed().as_nanos() as u64, Relaxed);
+            THIN_OP_CNT[slot].fetch_add(1, Relaxed);
         }
     }
     (calls, closed)
