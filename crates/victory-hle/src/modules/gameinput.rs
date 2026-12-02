@@ -2228,12 +2228,28 @@ mod host {
             });
             (Instant::now(), keys.collect())
         });
+        static UNTIL: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
+            std::env::var_os("VICTORY_KEYS_UNTIL")
+                .filter(|v| !v.is_empty())
+                .map(Into::into)
+        });
+        static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let (start, keys) = &*SCRIPT;
+        if keys.is_empty() || OVER.load(std::sync::atomic::Ordering::Relaxed) {
+            return Vec::new();
+        }
         let now = start.elapsed();
-        keys.iter()
+        let down: Vec<u8> = keys
+            .iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
-            .collect()
+            .collect();
+        if !down.is_empty() && UNTIL.as_ref().is_some_and(|file| file.exists()) {
+            OVER.store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!("VICTORY_KEYS: VICTORY_KEYS_UNTIL file present, stopping scripted keys");
+            return Vec::new();
+        }
+        down
     }
 
     /// Screen-space client rectangle and its center for `hwnd`, if non-degenerate.

@@ -894,6 +894,40 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - `p11d2-ab-B1` (P11D): `33.55 FPS` (`33.02–34.19`), `1% low 15.12` (`+0.50`), `p50 29.92 ms`, `p99 52.73 ms` (`-1.34 ms`), `busy 91.5%`, `idle 2.54 ms`, `prep 15.84 ms` (`-0.35 ms`), `back 6.42 ms`, `PCIe RX 4,694 MB/s` (`-166 MB/s`), `drw 6,174`, `pinned_cold_evict_mb = 253 MB`, `stood_thin 3.1–3.8 ms`.
   - **Takeaway:** GPU is now **`91.5–91.7%` busy** at `~34 FPS` native 1440p; P11D cuts p99 (`-1.34 ms`), raises 1% low (`+0.50 FPS`), trims prep (`-0.35 ms`) and PCIe RX (`-166 MB/s`), and confirms **GPU shader optimization (Batch P11E)** is now the dominant bottleneck to break `40+ FPS`.
 
+## 30. Batch P11E — Lossless Shader Pass (`PAIRED_KNOWN`, `waterfall_shape`, `EXCHANGE_SITES`, `1D_WAVE_BASE`, `SUMS` FMA, Entry `sampler_handle`, Budgeted `bounded`) + `VICTORY_KEYS_UNTIL`
+
+### Engineering Changes (with GPL-3.0-or-later Provenance)
+1. **`PAIRED_KNOWN` additions (`crates/victory-shader/src/emit/mod.rs`, `VICTORY_PAIRED_KNOWN`, default ON):**
+   - Provenance: `Corgansm/victory-corgi` `82eb4fc42` + `7c04633d0` (Corgan, GPL-3.0-or-later). Adds `0a5ecfee6b79e13b` (`CS_GenerateShadowMasks_HairOnly`), `1f1fbd86759b3da2` (decals tile classification), and `c4183d3cbee28e8e` (`CS_ProjDecalResolve_Vectorized`) to the default paired Wave64 list.
+2. **`Tracer::waterfall_shape` (`crates/victory-shader/src/resource.rs`, `VICTORY_WATERFALL_SHAPE`, default ON):**
+   - Provenance: `KyleS98/VIctory-Neo` `37b0acebc4` (Kyle Soderlund, GPL-3.0-or-later). Proves console first-lane offset waterfall loops by exact CFG/instruction shape where the per-lane BDD proof refuses, plus 6 unit tests.
+3. **Compute Acyclic `EXCHANGE_SITES` & Multi-Value `exchange_many` (`crates/victory-shader/src/emit/lower.rs`, `mesh_opt.rs`, `float64.rs`, `wave64_tests.rs`, `VICTORY_EXCHANGE_SITES=24`):**
+   - Provenance: `ProjectLeonida/mandy` `395f4bf1e0` (NotRexed, GPL-3.0-or-later). Allocates per-site LDS exchange dword pairs for non-cyclic Wave64 compute blocks (iterative Tarjan SCC `in_cycle`) so each acyclic exchange needs one group barrier instead of two, and batches multi-value exchanges (`v_readfirstlane_b32` `has`+`mine`, 64-bit reductions `rl`+`rh`). Verified bit-exact on RTX 5070 hardware GPU (`exchanges_that_run_once_meet_once`).
+4. **1-D & Multi-Wave Paired `WAVE_BASE` No-Ticket (`crates/victory-shader/src/emit/lower.rs`, `VICTORY_1D_WAVE_BASE`, default ON):**
+   - Provenance: `ProjectLeonida/mandy` `903e3731ec` (bobcatchris, GPL-3.0-or-later). Elides the LDS entry ticket counter, barrier, and atomic for 1-D compute groups (`threads[1] == 1 && threads[2] == 1`) and `[32 * waves, 1, 1]` paired groups while keeping 2-D/3-D groups on the LDS counter, and ensures `flags::WAVE_OPS` is set on the flat-ID fallback.
+5. **`SUMS` Legacy Multiply-Add FMA Contraction (`crates/victory-shader/src/emit/bitcode/opt.rs`, `lower.rs`, `SUMS = 512`):**
+   - Provenance: `Corgansm/victory-corgi` `a4be1d69d` (Corgan, GPL-3.0-or-later). Lowers `v_mac_legacy_f32` / `v_mad_legacy_f32` via `legacy_mad` and rewrites `select(z, +0, a * b) + c -> select(z, c + 0, a * b + c)` in `Module::contract_sums()` so Blackwell fuses `a * b + c` into one `FFMA`. Also fixed P11C `opt.rs` `not_zero` signed-zero preservation when `host_rdna() & LEGACY == 0`. Verified bit-exact across 1,000 edge cases (`legacy_sums_keep_their_bits`).
+6. **Entry-Block `sampler_handle` Cache & Budgeted `Module::bounded()` (`shader.rs`, `opt.rs`):**
+   - Provenance: `ProjectLeonida/mandy` `acae5b8797` + `ce91bce594` (djrolfes, GPL-3.0-or-later). Caches immediate sampler handles in `self.entry` and adds zero-identity `Add`/`Sub` + 64-visit budgeted deduplicated `Phi` traversal to `Module::bounded()`.
+7. **`VICTORY_KEYS_UNTIL=<file>` (`crates/victory-hle/src/modules/gameinput.rs`, `E:\victory-perf\bench\run-diag-single.ps1`):**
+   - Provenance: `DoubleGhosty/cool_fox` `3115a291e0` (PR #202, GPL-3.0-or-later). Stops scripted Enter presses the instant the benchmark harness sees `draws > 1000`, eliminating both first-launch menu timeouts and accidental in-world keypresses.
+8. **Cache Keying (`crates/victory-gpu/src/shader_cache.rs`, `crates/victory-shader/src/emit/mod.rs`):**
+   - Fingerprinted & keyed `VICTORY_PAIRED_KNOWN`, `VICTORY_WATERFALL_SHAPE`, `VICTORY_EXCHANGE_SITES`, `VICTORY_1D_WAVE_BASE`, and updated `VICTORY_SHADER_OPT` (`SUMS = 512`, `ALL = 1023`).
+
+### Verification & Observed Results
+- **Unit & Hardware GPU Tests:** `400/400` `victory-shader --lib` PASS (including RTX 5070 hardware GPU `exchanges_that_run_once_meet_once`, `p9_legacy_mul_*`, `fast_wave_base_*`, `legacy_sums_keep_their_bits`, 6 `waterfall_shape` tests, `sampler_handle_*`, `bounded_tracks_*`), `3/3` `shader_cache::tests` PASS, `35/35` `gameinput` tests PASS.
+- **Release Build & Fresh Warm (`E:\victory-perf\cache-p11e`):** `cargo build --release -p victory` clean (`0` new warnings); `3,699/3,699` used pipelines warmed & stored (`0` bad, `not_stored=0`), `host-pipelines-sdk619.bin = 158.5 MB`, `slow-pipelines.txt` dropped **`122.1 KB -> 20.6 KB` (`-83.1%`)**.
+- **Live Native 1440p `--release` Verification (`p11e-ab-B2`, `Scale=1.0`, `Settle=60`, `Measure=45`, `cache-p11e`, `q=0`, `rustc_max=0`, `exit=0x00000000`, PNG visually verified 100% lossless via `read_file`):**
+  - `p11e-ab-B2`: `33.13 FPS` (`32.49–33.76`), `1% low 15.31` (new best vs `15.12` P11D / `14.62` P11C), `p50 30.36 ms`, `busy 91.9%`, `idle 2.44 ms`, `back 5.84 ms`, `pwr 143.6 W`, `drw 6,011`.
+- **Deep GPU Pass Profile (`p11e-prof-pass7`, `VICTORY_OUR_PASS_TIMING=7`, RTX 5070 native 1440p):**
+  - Revealed the exact wall keeping RTX 5070 at `143.6 W` (`57%` TDP) / `11.6%` MEM:
+    - Our card passes: `2.12 ms` (`card-send 0.600 ms`, `alias-copy 0.478 ms`, `ambient-resolve 0.333 ms`, `twin-copy 0.173 ms`, `reflect-hold 0.106 ms`, `plane-pass 0.085 ms`, `card-hash 0.079 ms`, `placed-copy 0.063 ms`, `texture-back 0.061 ms`).
+    - Title compute (`2,060` dispatches / `548` shaders): `12.50 ms` (`0a5ecfee` hair shadow already down to `0.182 ms`, #1 CS `34fb51b8 = 0.563 ms` — completely flat long tail!).
+    - Title graphics/mesh (`6,293` draws / `654` pipelines): `14.34 ms` (top PS `2af15279 = 1.682 ms`, `19acd330 = 1.107 ms`).
+    - Inter-pass GPU barriers/bubbles: **`3.04 ms`** (`32.00 ms` card total minus `28.96 ms` span sum) + **`2.44 ms`** CPU starvation (`prep 16.5 ms`, `back 5.8–6.6 ms`).
+  - **Next Priority:** Batch P11F (zero-copy `VICTORY_ALIAS_VIEW`, `VICTORY_PLACED_FILLS`, copyback elision / `VICTORY_COPY_SCOPED`, `VICTORY_GUARD_LATER`, `VICTORY_METER_THREAD`, `presented()` heap coalescing, cross-recording `ListViews` cache, depth-twin UAV fix) followed by Phase 8 barrier elision (`3–4 ms` GPU) & Phase 10 async compute overlap.
+
+
 
 
 

@@ -156,7 +156,9 @@ fn a_loop_of_four_loses_its_counter_and_its_handle_moves_out() {
         let io = io::raise(&p, &mut native).unwrap();
         let st = structure::structure(&p).unwrap();
         speed::take_sites();
+        let prev_p9 = TEST_OPT_P9.replace(Some(false));
         let s = speed::with(passes, || emit(&c, &native, &p, &st, &io, &res)).unwrap();
+        TEST_OPT_P9.set(prev_p9);
         (s.dxil, speed::take_sites())
     };
     let (h_off, _) = heap_loop(0);

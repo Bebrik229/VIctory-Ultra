@@ -46,8 +46,8 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand,
+    pred, successors,
 };
 
 /// Dead-code elimination.
@@ -78,12 +78,16 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// Contracts `legacy_mul(a, b) + c` into `select(zero_factor, c + 0, a * b + c)` so host
+/// GPUs fuse the multiply and add into one FMA (provenance: Corgansm/victory-corgi
+/// `a4be1d69d`, Corgan, GPL-3.0-or-later).
+pub const SUMS: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | SUMS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
+/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=1023` asks
 /// for it).
 pub const DEFAULT: u32 = ALL & !WIDE;
 
@@ -588,6 +592,9 @@ impl Module {
         if opt_p7c && passes & FOLD != 0 && self.simplify_cfg_empty_blocks() && passes & DEAD != 0 {
             self.drop_dead_insts();
         }
+        if passes & SUMS != 0 {
+            self.contract_sums();
+        }
         if passes & DEAD != 0 {
             self.drop_dead_insts();
             if dead_lds_barriers {
@@ -609,6 +616,112 @@ impl Module {
         if opt_p6b {
             self.sink_handles();
         }
+    }
+
+    /// Sums of the console's legacy products (`select(z, +0, a * b)` and its `+0`
+    /// zero-sign forms): rewrites `L + c` into `select(z, c + 0, a * b + c)` so the
+    /// host GPU fuses `a * b + c` into one FMA (provenance: Corgansm/victory-corgi
+    /// `a4be1d69d`, Corgan, GPL-3.0-or-later).
+    fn contract_sums(&mut self) -> bool {
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        uses[j as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(j), ..)) = blk.term {
+                uses[j as usize] += 1;
+            }
+        }
+        let float = |m: &Self, ty: Ty| m.types[ty.0 as usize] == TypeDef::Float;
+        let plus_zero = |m: &Self, v: V| m.float_k(v).is_some_and(|k| k.to_bits() == 0);
+        let product = |m: &Self, v: V| match v {
+            V::Inst(j) => {
+                matches!(m.insts[j as usize].op, Op::Bin(Bin::Mul, _, _))
+                    && float(m, m.insts[j as usize].ty)
+            }
+            _ => false,
+        };
+        let chosen = |m: &Self, v: V| -> Option<(V, V, V)> {
+            let V::Inst(j) = v else { return None };
+            match m.insts[j as usize].op {
+                Op::Select(z, k, p)
+                    if uses.get(j as usize) == Some(&1) && plus_zero(m, k) && product(m, p) =>
+                {
+                    Some((z, p, k))
+                }
+                _ => None,
+            }
+        };
+        let legacy = |m: &Self, v: V| -> Option<(Option<V>, V, V, bool)> {
+            if let Some((z, p, k)) = chosen(m, v) {
+                return Some((Some(z), p, k, false));
+            }
+            let V::Inst(j) = v else { return None };
+            let Op::Bin(Bin::Add, x, k) = m.insts[j as usize].op else {
+                return None;
+            };
+            if uses.get(j as usize) != Some(&1)
+                || !plus_zero(m, k)
+                || !float(m, m.insts[j as usize].ty)
+            {
+                return None;
+            }
+            if let Some((z, p, _)) = chosen(m, x) {
+                return Some((Some(z), p, k, true));
+            }
+            product(m, x).then_some((None, x, k, true))
+        };
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut out = Vec::with_capacity(body.len());
+            for i in body {
+                let inst = &self.insts[i as usize];
+                let rewrite = match inst.op {
+                    Op::Bin(Bin::Add, x, y) if float(self, inst.ty) && x != y => legacy(self, x)
+                        .filter(|_| !plus_zero(self, y))
+                        .map(|l| (l, y))
+                        .or_else(|| {
+                            legacy(self, y)
+                                .filter(|_| !plus_zero(self, x))
+                                .map(|l| (l, x))
+                        }),
+                    _ => None,
+                };
+                let Some(((z, p, k, signed), c)) = rewrite else {
+                    out.push(i);
+                    continue;
+                };
+                let ty = self.insts[i as usize].ty;
+                let mut new = |m: &mut Self, op: Op| {
+                    let n = m.insts.len() as u32;
+                    m.insts.push(Inst { ty, op });
+                    out.push(n);
+                    V::Inst(n)
+                };
+                let plus = new(self, Op::Bin(Bin::Add, c, k));
+                let sum = if signed || z.is_none() {
+                    Op::Bin(Bin::Add, p, plus)
+                } else {
+                    Op::Bin(Bin::Add, p, c)
+                };
+                self.insts[i as usize].op = match z {
+                    Some(z) => {
+                        let sum = new(self, sum);
+                        Op::Select(z, plus, sum)
+                    }
+                    None => sum,
+                };
+                out.push(i);
+                changed = true;
+            }
+            self.blocks[b].body = out;
+        }
+        changed
     }
 
     /// Per function: what a call of it does.
@@ -1112,13 +1225,20 @@ impl Module {
 
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
+    /// Includes zero-identity `Add`/`Sub` and budgeted acyclic `Phi` traversal
+    /// (provenance: ProjectLeonida/mandy `ce91bce594`, djrolfes, GPL-3.0-or-later).
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        let mut budget = 64u32;
+        self.bounded_inner(v, depth, &mut budget)
+    }
+
+    fn bounded_inner(&self, v: V, depth: u32, budget: &mut u32) -> Option<f32> {
         if let Some(k) = self.float_k(v) {
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
         let depth = depth.checked_sub(1)?;
-        let of = |v: V| self.bounded(v, depth);
+        *budget = budget.checked_sub(1)?;
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
         let p11c = crate::emit::opt_p11c_on();
@@ -1133,19 +1253,41 @@ impl Module {
                 }
                 match *x {
                     V::Inst(j) => match self.insts[j as usize].op {
-                        Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                        Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => {
+                            self.bounded_inner(y, depth, budget)
+                        }
                         _ => None,
                     },
                     _ => None,
                 }
             }
-            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
-            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
-            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
-            Op::Phi(inc) if !inc.is_empty() => {
+            Op::Bin(Bin::Mul, a, b) => held(
+                self.bounded_inner(*a, depth, budget)? + self.bounded_inner(*b, depth, budget)?,
+            ),
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => {
+                if self.float_k(*a) == Some(0.0) {
+                    self.bounded_inner(*b, depth, budget)
+                } else if self.float_k(*b) == Some(0.0) {
+                    self.bounded_inner(*a, depth, budget)
+                } else {
+                    held(
+                        self.bounded_inner(*a, depth, budget)?
+                            .max(self.bounded_inner(*b, depth, budget)?)
+                            + 1.0,
+                    )
+                }
+            }
+            Op::Select(_, a, b) => Some(
+                self.bounded_inner(*a, depth, budget)?
+                    .max(self.bounded_inner(*b, depth, budget)?),
+            ),
+            Op::Phi(inc) if !inc.is_empty() && inc.len() <= 64 => {
                 let mut hi = f32::NEG_INFINITY;
-                for &(arg, _) in inc {
-                    hi = hi.max(of(arg)?);
+                for (idx, &(arg, _)) in inc.iter().enumerate() {
+                    if inc[..idx].iter().any(|&(prev, _)| prev == arg) {
+                        continue;
+                    }
+                    hi = hi.max(self.bounded_inner(arg, depth, budget)?);
                 }
                 held(hi)
             }
@@ -1154,11 +1296,11 @@ impl Module {
                 match (code, &args[1..]) {
                     // Saturated, a fraction, a cosine, sine, tanh or atan (of a number).
                     (7, [_]) => Some(0.0),
-                    (6, [x]) => of(*x),
-                    (22 | 12 | 13 | 16, [x]) => of(*x).map(|_| 0.0),
-                    (17, [x]) => of(*x).map(|_| 1.0),
+                    (6, [x]) => self.bounded_inner(*x, depth, budget),
+                    (22 | 12 | 13 | 16, [x]) => self.bounded_inner(*x, depth, budget).map(|_| 0.0),
+                    (17, [x]) => self.bounded_inner(*x, depth, budget).map(|_| 1.0),
                     (21, [x]) => {
-                        if let Some(b) = of(*x)
+                        if let Some(b) = self.bounded_inner(*x, depth, budget)
                             && b <= 6.0
                         {
                             return Some(2.0f32.powf(b).ceil());
@@ -1179,7 +1321,7 @@ impl Module {
                     }
                     (24, [x]) if p11c => {
                         if self.is_nonneg_f32_depth(*x, depth) {
-                            let b = of(*x)?;
+                            let b = self.bounded_inner(*x, depth, budget)?;
                             Some((b * 0.5).ceil().max(0.0))
                         } else {
                             None
@@ -1189,10 +1331,13 @@ impl Module {
                         let lb = self.positive_lower_bound_f32(*x, depth)?;
                         held((-0.5 * lb.log2()).ceil().max(0.0))
                     }
-                    (26..=29, [x]) => held(of(*x)? + 1.0),
+                    (26..=29, [x]) => held(self.bounded_inner(*x, depth, budget)? + 1.0),
                     // Of two numbers; or clamped on both sides by bounded
                     // endpoints; or FMin of a non-negative value with a bound.
-                    (35 | 36, [a, b]) => match (of(*a), of(*b)) {
+                    (35 | 36, [a, b]) => match (
+                        self.bounded_inner(*a, depth, budget),
+                        self.bounded_inner(*b, depth, budget),
+                    ) {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         (ba, bb) => {
                             if code == 36 {
@@ -1219,26 +1364,53 @@ impl Module {
                             };
                             let (_, inner_code) = self.int_k(*inner.first()?)?;
                             (inner_code == other).then_some(())?;
-                            let low = inner[1..].iter().find_map(|x| of(*x))?;
+                            let low = inner[1..]
+                                .iter()
+                                .find_map(|x| self.bounded_inner(*x, depth, budget))?;
                             Some(k_bound.max(low))
                         }
                     },
-                    (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
-                    (54, [ax, ay, bx, by]) => {
-                        held((of(*ax)? + of(*bx)?).max(of(*ay)? + of(*by)?) + 1.0)
-                    }
+                    (46, [a, b, c]) => held(
+                        (self.bounded_inner(*a, depth, budget)?
+                            + self.bounded_inner(*b, depth, budget)?)
+                        .max(self.bounded_inner(*c, depth, budget)?)
+                            + 1.0,
+                    ),
+                    (54, [ax, ay, bx, by]) => held(
+                        (self.bounded_inner(*ax, depth, budget)?
+                            + self.bounded_inner(*bx, depth, budget)?)
+                        .max(
+                            self.bounded_inner(*ay, depth, budget)?
+                                + self.bounded_inner(*by, depth, budget)?,
+                        ) + 1.0,
+                    ),
                     (55, [ax, ay, az, bx, by, bz]) => held(
-                        (of(*ax)? + of(*bx)?)
-                            .max(of(*ay)? + of(*by)?)
-                            .max(of(*az)? + of(*bz)?)
-                            + 2.0,
+                        (self.bounded_inner(*ax, depth, budget)?
+                            + self.bounded_inner(*bx, depth, budget)?)
+                        .max(
+                            self.bounded_inner(*ay, depth, budget)?
+                                + self.bounded_inner(*by, depth, budget)?,
+                        )
+                        .max(
+                            self.bounded_inner(*az, depth, budget)?
+                                + self.bounded_inner(*bz, depth, budget)?,
+                        ) + 2.0,
                     ),
                     (56, [ax, ay, az, aw, bx, by, bz, bw]) => held(
-                        (of(*ax)? + of(*bx)?)
-                            .max(of(*ay)? + of(*by)?)
-                            .max(of(*az)? + of(*bz)?)
-                            .max(of(*aw)? + of(*bw)?)
-                            + 2.0,
+                        (self.bounded_inner(*ax, depth, budget)?
+                            + self.bounded_inner(*bx, depth, budget)?)
+                        .max(
+                            self.bounded_inner(*ay, depth, budget)?
+                                + self.bounded_inner(*by, depth, budget)?,
+                        )
+                        .max(
+                            self.bounded_inner(*az, depth, budget)?
+                                + self.bounded_inner(*bz, depth, budget)?,
+                        )
+                        .max(
+                            self.bounded_inner(*aw, depth, budget)?
+                                + self.bounded_inner(*bw, depth, budget)?,
+                        ) + 2.0,
                     ),
                     _ => None,
                 }
@@ -1903,7 +2075,16 @@ impl Module {
                         let fa = self.bounded(ma, 12).is_some();
                         let fb = self.bounded(mb, 12).is_some();
                         let not_zero = |x: V| self.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-                        if ma == mb || (fa && fb) || (crate::emit::opt_p11c_on() && (not_zero(ma) || not_zero(mb))) {
+                        let has_zero_norm =
+                            matches!(self.insts[fi as usize].op, Op::Bin(Bin::Add, _, _));
+                        let rdna_legacy =
+                            crate::emit::lower::host_rdna() & crate::emit::rdna::LEGACY != 0;
+                        if ma == mb
+                            || (fa && fb)
+                            || (crate::emit::opt_p11c_on()
+                                && (has_zero_norm || rdna_legacy)
+                                && (not_zero(ma) || not_zero(mb)))
+                        {
                             return Some(f);
                         }
                         // Downgrade 2-sided `(ma == 0) || (mb == 0)` to 1-sided when one factor is finite.
@@ -10870,5 +11051,157 @@ mod tests {
             matches!(c3, V::Inst(ci) if matches!(m.insts[ci as usize].op, Op::Cmp(pred::OEQ, _, _))),
             "leg3 must downgrade from Or(cmp, cmp) to single Cmp(OEQ)"
         );
+    }
+
+    fn legacy_sums_fixture() -> (Module, usize) {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let f32t = k.m.float();
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let input = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let (b, writes) = (k.b, k.writes);
+        let m = &mut k.m;
+        let load = |m: &mut Module, n: u32| {
+            let (x, y) = (m.i32(n), m.i32(0));
+            let v = m.call(b, input, vec![x, y]);
+            m.cast(b, Cast::Bitcast, v, f32t)
+        };
+        let (a, f, c) = (load(m, 0), load(m, 1), load(m, 2));
+        let zero = m.f32(0);
+        let store = |m: &mut Module, at: u32, v: V| {
+            let i = m.cast(b, Cast::Bitcast, v, i32t);
+            let at = m.i32(at);
+            m.call(b, writes, vec![at, i]);
+        };
+        for (at, left) in [(0, true), (1, false)] {
+            let p = m.bin(b, Bin::Mul, a, f);
+            let (az, fz) = (m.cmp(b, pred::OEQ, a, zero), m.cmp(b, pred::OEQ, f, zero));
+            let z = m.bin(b, Bin::Or, az, fz);
+            let l = m.select(b, z, zero, p);
+            let r = if left { m.bin(b, Bin::Add, l, c) } else { m.bin(b, Bin::Add, c, l) };
+            store(m, at, r);
+        }
+        let p = m.bin(b, Bin::Mul, a, f);
+        let z = m.cmp(b, pred::OEQ, a, zero);
+        let l = m.select(b, z, zero, p);
+        let l = m.bin(b, Bin::Add, l, zero);
+        let r = m.bin(b, Bin::Add, l, c);
+        store(m, 2, r);
+        let p = m.bin(b, Bin::Mul, a, f);
+        let l = m.bin(b, Bin::Add, p, zero);
+        let r = m.bin(b, Bin::Add, l, c);
+        store(m, 3, r);
+        let p = m.bin(b, Bin::Mul, a, f);
+        let z = m.cmp(b, pred::OEQ, f, zero);
+        let l = m.select(b, z, zero, p);
+        let r = m.bin(b, Bin::Add, l, c);
+        store(m, 4, r);
+        store(m, 5, l);
+        m.terminate(b, Term::Ret);
+        (k.m, b)
+    }
+
+    #[test]
+    fn legacy_sums_keep_their_bits() {
+        let (plain, b) = legacy_sums_fixture();
+        let (mut summed, _) = legacy_sums_fixture();
+        summed.optimise(SUMS | DEAD);
+        let selects_of_sums = summed.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(
+                    summed.insts[i as usize].op,
+                    Op::Select(_, V::Inst(t), _)
+                        if matches!(summed.insts[t as usize].op, Op::Bin(Bin::Add, _, _))
+                )
+            })
+            .count();
+        assert_eq!(selects_of_sums, 3, "the three selections read once by a sum");
+        let values = [
+            0.0f32,
+            -0.0,
+            1.5,
+            -2.25,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            1e-30,
+            -1e-30,
+            f32::MAX,
+        ];
+        let same = |x: u64, y: u64| {
+            let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+            x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+        };
+        for &x in &values {
+            for &y in &values {
+                for &z in &values {
+                    let inputs = [x.to_bits(), y.to_bits(), z.to_bits()];
+                    let (want, got) = (run(&plain, &inputs), run(&summed, &inputs));
+                    assert_eq!(want.len(), got.len());
+                    for (w, g) in want.iter().zip(&got) {
+                        assert_eq!(w.0, g.0);
+                        assert!(
+                            w.1.len() == g.1.len()
+                                && w.1
+                                    .iter()
+                                    .zip(&g.1)
+                                    .enumerate()
+                                    .all(|(n, (p, q))| if n == 1 { same(*p, *q) } else { p == q }),
+                            "{x:?} * {y:?} + {z:?}: {w:?} against {g:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_tracks_zero_identity_and_budgeted_phi() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        m.ptr(unary_ty);
+        let unary_fn = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(f32t, vec![i32t]);
+        m.ptr(load_ty);
+        let load_fn = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadOnly), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+
+        let b0 = m.new_block();
+        let zero_i = m.i32(0);
+        let x = m.call(b0, load_fn, vec![zero_i]);
+        let sat_op = m.i32(7);
+        let sat = m.call(b0, unary_fn, vec![sat_op, x]);
+        let pos_zero = m.f32(0.0f32.to_bits());
+        let neg_zero = m.f32((-0.0f32).to_bits());
+        let neg_sat = m.bin(b0, Bin::Sub, neg_zero, sat);
+        assert_eq!(m.bounded(neg_sat, 12), Some(0.0));
+        let big = m.f32(2.0f32.powi(125).to_bits());
+        let neg_big = m.bin(b0, Bin::Sub, neg_zero, big);
+        assert_eq!(m.bounded(neg_big, 12), Some(125.0));
+        let add_l = m.bin(b0, Bin::Add, pos_zero, sat);
+        assert_eq!(m.bounded(add_l, 12), Some(0.0));
+
+        // 5-level 4-way diamond DAG (>1024 paths) must terminate cleanly via visit budget.
+        let mut cur = sat;
+        for _ in 0..5 {
+            let mut incoming = Vec::with_capacity(4);
+            let j = m.new_block();
+            for _ in 0..4 {
+                let arm = m.new_block();
+                let v = m.bin(arm, Bin::Sub, neg_zero, cur);
+                incoming.push((v, arm));
+            }
+            let p = m.phi(j, f32t);
+            m.set_phi(p, incoming);
+            cur = p;
+        }
+        assert_eq!(m.bounded(cur, 12), None);
     }
 }

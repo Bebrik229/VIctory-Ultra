@@ -1547,3 +1547,74 @@ fn fast_wave_base_handles_2d_predicated_and_1d_zero_lds_groups() {
         }
     }
 }
+
+/// Two acyclic wave ORs in a console Wave64 compute program run as two host Wave32 waves:
+/// each gets fresh LDS exchange dwords and only ONE group barrier instead of two, and
+/// produces identical outputs on the RTX 5070 hardware GPU (provenance: ProjectLeonida/mandy
+/// `395f4bf1e0`, NotRexed, GPL-3.0-or-later).
+#[test]
+fn exchanges_that_run_once_meet_once() {
+    let mut words = vec![
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0xBE94_0307, // s_mov_b32 s20, s7
+        0x7E0E_0300, // v_mov_b32 v7, v0
+    ]);
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0x7E02_0214, // v_mov_b32 v1, s20
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+        0x38 << 26 | 0x1C << 18 | 4,
+        0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0 offset:4
+    ]);
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let lower_with = |sites: u32| {
+        let was = lower::TEST_EXCHANGE_SITES.replace(Some(sites));
+        lower::TEST_GROUP_SYNCS.set(0);
+        let shader = lowered(&native, &p, &HashSet::new());
+        let syncs = lower::TEST_GROUP_SYNCS.get();
+        lower::TEST_EXCHANGE_SITES.set(was);
+        (syncs, shader.expect("lower"))
+    };
+    let (shared_syncs, shared) = lower_with(0);
+    let (own_syncs, own) = lower_with(24);
+    assert!(
+        own_syncs + 2 <= shared_syncs,
+        "group barriers: {own_syncs} with dwords of their own, {shared_syncs} with the shared pair"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = own.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    for (name, shader) in [("shared pair", &shared), ("own dwords", &own)] {
+        let (root, pso) = match host.compute_pipeline(shader) {
+            Ok(x) => x,
+            Err(_) => return,
+        };
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(2)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        assert_eq!(out[0][..2], [63, u32::MAX], "{name}");
+    }
+}

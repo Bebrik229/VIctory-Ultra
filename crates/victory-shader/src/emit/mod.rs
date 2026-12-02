@@ -517,7 +517,14 @@ pub fn translation_fingerprint() -> Vec<u8> {
         | (u16::from(opt_p10_on()) << 15);
     out.extend_from_slice(&p4_bits.to_le_bytes());
     out.push(u8::from(opt_vec_load_on()));
-    out.push(u8::from(opt_p11c_on()) | (u8::from(opt_hoist_loops_only()) << 1));
+    out.push(
+        u8::from(opt_p11c_on())
+            | (u8::from(opt_hoist_loops_only()) << 1)
+            | (u8::from(paired_known_on()) << 2)
+            | (u8::from(opt_waterfall_shape_on()) << 3)
+            | (u8::from(one_d_wave_base_on()) << 4),
+    );
+    out.extend_from_slice(&exchange_sites().to_le_bytes());
     if let Some(lay) = slot_remap_dyn_layout() {
         out.push(1);
         out.extend_from_slice(&lay.virt_base.to_le_bytes());
@@ -667,6 +674,64 @@ pub fn opt_hoist_loops_only() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HOIST_LOOPS_ONLY").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_PAIRED_KNOWN` (default on unless `0`): adds proven lossless paired Wave64
+/// compute programs (`CS_GenerateShadowMasks_HairOnly` `0a5ecfee6b79e13b`, decals tile
+/// classification `1f1fbd86759b3da2`, `CS_ProjDecalResolve_Vectorized` `c4183d3cbee28e8e`)
+/// to the default paired list (provenance: Corgansm/victory-corgi `82eb4fc42` + `7c04633d0`,
+/// Corgan, GPL-3.0-or-later).
+pub fn paired_known_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIRED_KNOWN.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIRED_KNOWN").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_WATERFALL_SHAPE` (default on unless `0`): proves console first-lane offset
+/// waterfall loops by exact CFG/instruction shape when the per-lane BDD proof refuses
+/// (provenance: KyleS98/VIctory-Neo `37b0acebc4`, Kyle Soderlund, GPL-3.0-or-later).
+pub fn opt_waterfall_shape_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WATERFALL_SHAPE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_SHAPE").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_EXCHANGE_SITES` (default `24`, clamped to `0..=64`): per-site LDS exchange
+/// dword pairs for acyclic Wave64 compute exchanges so each non-loop exchange needs one
+/// group barrier instead of two (provenance: ProjectLeonida/mandy `395f4bf1e0`, NotRexed,
+/// GPL-3.0-or-later).
+pub fn exchange_sites() -> u32 {
+    #[cfg(test)]
+    if let Some(n) = lower::TEST_EXCHANGE_SITES.get() {
+        return n;
+    }
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_EXCHANGE_SITES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(24)
+            .min(64)
+    })
+}
+
+/// `VICTORY_1D_WAVE_BASE` (default on unless `0`): skips the LDS entry ticket counter,
+/// barrier, and atomic for 1-D compute groups (`threads[1] == 1 && threads[2] == 1`) and
+/// multi-wave paired `[32 * waves, 1, 1]` groups while keeping 2-D/3-D groups on the
+/// LDS counter (provenance: ProjectLeonida/mandy `903e3731ec`, bobcatchris, GPL-3.0-or-later).
+pub fn one_d_wave_base_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_1D_WAVE_BASE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_1D_WAVE_BASE").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -688,6 +753,9 @@ thread_local! {
     pub(crate) static TEST_OPT_VEC_LOAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P11C: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_HOIST_LOOPS_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_PAIRED_KNOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_WATERFALL_SHAPE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_1D_WAVE_BASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant
@@ -1185,9 +1253,22 @@ const DEFAULT_WAVE_PAIRS_HASHES: [&str; 31] = [
     "3c196d81eca7ff15", "acf14a70f37fb012", "f79824724d8e2daf", "f0aa2b1e79275592",
 ];
 
+/// Additional proven lossless paired Wave64 compute programs gated by [`paired_known_on`]
+/// (`VICTORY_PAIRED_KNOWN`, default on; provenance: Corgansm/victory-corgi `82eb4fc42` +
+/// `7c04633d0`, Corgan, GPL-3.0-or-later):
+/// - `CS_GenerateShadowMasks_HairOnly` (`0a5ecfee6b79e13b`, DXBC `ee48bcb1aac85b7a51a61c237a4e104b`)
+/// - decals tile classification (`1f1fbd86759b3da2`, DXBC `4998aad07454015985960a4e1f566785`)
+/// - `CS_ProjDecalResolve_Vectorized` (`c4183d3cbee28e8e`, DXBC `40b353b4a749119569f7ad67d67f2932`)
+const PAIRED_KNOWN_HASHES: [&str; 3] = [
+    "0a5ecfee6b79e13b",
+    "1f1fbd86759b3da2",
+    "c4183d3cbee28e8e",
+];
+
 fn paired_by_default(input: &[u8]) -> bool {
     let hex = hash::hex16(input);
     DEFAULT_WAVE_PAIRS_HASHES.contains(&hex.as_str())
+        || (paired_known_on() && PAIRED_KNOWN_HASHES.contains(&hex.as_str()))
 }
 
 fn wave_pairs_listed_for(override_list: Option<&std::ffi::OsStr>, input: &[u8]) -> bool {
@@ -2553,7 +2634,7 @@ mod tests {
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), 127 & all);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

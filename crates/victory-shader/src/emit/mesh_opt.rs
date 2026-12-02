@@ -1085,24 +1085,88 @@ pub(super) fn find_mesh_alloc(
 
 impl<'a> Lower<'a> {
     pub(super) fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
+        self.exchange_many(at, &[mine])[0]
+    }
+
+    /// Exchanges `mine` values between the two 32-lane halves of a console Wave64 wave:
+    /// acyclic compute exchanges allocate fresh per-site LDS pairs (`fresh_pairs_for`) and
+    /// sync ONCE after the stores; mesh shaders keep `publish_halves_slice`; cyclic or
+    /// reserve-exhausted compute exchanges fall back to the shared pair with two barriers
+    /// (provenance: ProjectLeonida/mandy `395f4bf1e0`, NotRexed, GPL-3.0-or-later).
+    pub(super) fn exchange_many(&mut self, at: usize, mine: &[V]) -> Vec<(V, V)> {
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
-            return (mine, z);
+            return mine.iter().map(|&m| (m, z)).collect();
         };
         if small {
             let z = self.s.m.i32(0);
-            return (mine, z);
+            return mine.iter().map(|&m| (m, z)).collect();
         }
         if self.local {
             let cl = self.console_lane();
             let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
             let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
-            let lo = self.s.m.select(at, upper, z, mine);
-            let hi = self.s.m.select(at, upper, mine, z);
-            return (lo, hi);
+            return mine
+                .iter()
+                .map(|&m| (self.s.m.select(at, upper, z, m), self.s.m.select(at, upper, m, z)))
+                .collect();
         }
-        let [(lo, hi)] = self.publish_halves(at, slot, [mine]);
-        (lo, hi)
+        if self.s.mesh.is_some() {
+            return self.publish_halves_slice(at, slot, mine);
+        }
+        if let Some(pairs) = self.fresh_pairs_for(at, mine.len() as u32) {
+            let cl = self.console_lane();
+            let five = self.s.m.i32(5);
+            let half = self.s.m.bin(at, Bin::LShr, cl, five);
+            let lds = self.s.lds();
+            for (&m, &pair) in mine.iter().zip(&pairs) {
+                let index = self.s.m.bin(at, Bin::Add, pair, half);
+                let ptr = self.s.m.element(at, lds, index);
+                self.s.m.store(at, ptr, m);
+            }
+            self.group_sync(at);
+            let one = self.s.m.i32(1);
+            return pairs
+                .iter()
+                .map(|&pair| {
+                    let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+                    let p0 = self.s.m.element(at, lds, pair);
+                    let p1 = self.s.m.element(at, lds, k1);
+                    (self.s.m.load(at, p0), self.s.m.load(at, p1))
+                })
+                .collect();
+        }
+        mine.iter()
+            .map(|&m| self.publish_halves(at, slot, [m])[0])
+            .collect()
+    }
+
+    /// Allocates `n` fresh per-site exchange pairs for acyclic compute block `at`, so
+    /// the halves only need a single barrier after the stores (no trailing barrier).
+    pub(super) fn fresh_pairs_for(&mut self, at: usize, n: u32) -> Option<Vec<V>> {
+        let (reserve, taken, waves) = self.fresh_pairs;
+        if n == 0 || taken + n > reserve {
+            return None;
+        }
+        let ir = if at == self.cur {
+            self.cur_ir
+        } else {
+            self.tail.iter().position(|t| *t == Some(at))?
+        };
+        if self.cyclic.get(ir).copied().unwrap_or(true) {
+            return None;
+        }
+        let slot = self.exchange.as_ref()?.0;
+        let pair = self.exchange_pair(slot);
+        self.fresh_pairs.1 += n;
+        Some(
+            (0..n)
+                .map(|k| {
+                    let off = self.s.m.i32(2 * waves * (taken + k + 1));
+                    self.s.m.bin(at, Bin::Add, pair, off)
+                })
+                .collect(),
+        )
     }
 
     pub(super) fn publish_halves<const N: usize>(

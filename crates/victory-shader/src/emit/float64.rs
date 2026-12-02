@@ -70,8 +70,8 @@ impl Lower<'_> {
             }
             let (rl, rh) = self.split_double(r);
             let c = self.cur;
-            let (lower_lo, upper_lo) = self.exchange_halves(c, rl);
-            let (lower_hi, upper_hi) = self.exchange_halves(c, rh);
+            let both = self.exchange_many(c, &[rl, rh]);
+            let ((lower_lo, upper_lo), (lower_hi, upper_hi)) = (both[0], both[1]);
             let lower = self.make_double(lower_lo, lower_hi);
             let upper = self.make_double(upper_lo, upper_hi);
             self.s.m.bin(self.cur, Bin::Add, lower, upper)

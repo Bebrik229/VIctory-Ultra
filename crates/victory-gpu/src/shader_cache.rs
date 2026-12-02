@@ -206,6 +206,24 @@ fn build() -> [u8; 32] {
         } else {
             b"VICTORY_HOIST_LOOPS_ONLY=0\0"
         });
+        bytes.extend_from_slice(if victory_shader::emit::paired_known_on() {
+            b"VICTORY_PAIRED_KNOWN=1\0"
+        } else {
+            b"VICTORY_PAIRED_KNOWN=0\0"
+        });
+        bytes.extend_from_slice(if victory_shader::emit::opt_waterfall_shape_on() {
+            b"VICTORY_WATERFALL_SHAPE=1\0"
+        } else {
+            b"VICTORY_WATERFALL_SHAPE=0\0"
+        });
+        bytes.extend_from_slice(if victory_shader::emit::one_d_wave_base_on() {
+            b"VICTORY_1D_WAVE_BASE=1\0"
+        } else {
+            b"VICTORY_1D_WAVE_BASE=0\0"
+        });
+        bytes.extend_from_slice(b"VICTORY_EXCHANGE_SITES=");
+        bytes.extend_from_slice(&victory_shader::emit::exchange_sites().to_le_bytes());
+        bytes.push(0);
         if victory_shader::emit::probe_rays() {
             bytes.extend_from_slice(b"VICTORY_PROBE_RAYS=1\0");
         }

@@ -15,7 +15,7 @@ use super::{
     HostShader, MESH_PAYLOAD, SLOT_CODE_TABLE, TEST_LEGACY_SHORT, TEST_MS_EXCHANGE,
     TEST_OPT_CBV_DYNAMIC_ROWS, TEST_OPT_DEAD_LDS_BARRIERS, TEST_OPT_MESH_COUNTS,
     TEST_OPT_MESH_EXCHANGE, TEST_OPT_MESH_HOIST, TEST_OPT_MESH_UNIFORM, TEST_OPT_NARROW64_BITS,
-    TEST_OPT_NORM_FIRST_BIT, TEST_OPT_P6B, TEST_OPT_P7C,
+    TEST_OPT_NORM_FIRST_BIT, TEST_OPT_P6B, TEST_OPT_P7C, TEST_OPT_P11C,
     lower, validator,
 };
 use crate::fold::{Asm, Src, int, sgpr, vgpr};
@@ -633,6 +633,7 @@ fn u12_legacy_short_preserves_signed_zero_and_zero_times_nan() {
     let build = |short: bool| {
         let _p6b = ScopedCell::set(&TEST_OPT_P6B, Some(false));
         let _p7c = ScopedCell::set(&TEST_OPT_P7C, Some(false));
+        let _p11c = ScopedCell::set(&TEST_OPT_P11C, Some(false));
         let _s = ScopedCell::set(&TEST_LEGACY_SHORT, Some(short));
         let mut a = Asm::default();
         a.sop1("s_mov_b32", 5, int(0));

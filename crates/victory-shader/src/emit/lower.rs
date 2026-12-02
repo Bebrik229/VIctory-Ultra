@@ -577,6 +577,12 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// With compute `exchange`: `(reserve, taken, console_waves)` for per-site acyclic
+    /// exchange dword pairs (`VICTORY_EXCHANGE_SITES`; provenance: ProjectLeonida/mandy
+    /// `395f4bf1e0`, NotRexed, GPL-3.0-or-later).
+    fresh_pairs: (u32, u32, u32),
+    /// Per IR block, whether it lies on a CFG cycle (can execute more than once per thread).
+    cyclic: Vec<bool>,
     mesh_exchange_slots: std::ops::Range<u32>,
     mesh_exchange_stride: u32,
     mesh_exchange_batch: bool,
@@ -1253,6 +1259,73 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// How many group barriers lowerings on this thread wrote ([`Lower::group_sync`]).
+    pub(super) static TEST_GROUP_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// A test's choice for [`super::exchange_sites`], for its thread only.
+    pub(super) static TEST_EXCHANGE_SITES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Per IR block, whether it lies on a cycle of the CFG (can run more than once per thread).
+/// Iterative Tarjan SCC (provenance: ProjectLeonida/mandy `395f4bf1e0`, NotRexed, GPL-3.0-or-later).
+fn in_cycle(p: &Program) -> Vec<bool> {
+    let n = p.blocks.len();
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, block) in p.blocks.iter().enumerate() {
+        for &q in &block.preds {
+            succ[q].push(b);
+        }
+    }
+    let (mut index, mut low) = (vec![usize::MAX; n], vec![0usize; n]);
+    let (mut on, mut stack, mut next) = (vec![false; n], Vec::new(), 0usize);
+    let mut cyclic = vec![false; n];
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        let mut work = vec![(root, 0usize)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on[root] = true;
+        while let Some(&mut (v, ref mut k)) = work.last_mut() {
+            if let Some(&w) = succ[v].get(*k) {
+                *k += 1;
+                if index[w] == usize::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on[w] = true;
+                    work.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                work.pop();
+                if let Some(&(parent, _)) = work.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut members = Vec::new();
+                    loop {
+                        let w = stack.pop().expect("on the stack");
+                        on[w] = false;
+                        members.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if members.len() > 1 || succ[v].contains(&v) {
+                        for w in members {
+                            cyclic[w] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cyclic
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1537,11 +1610,13 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut fresh_pairs = (0u32, 0u32, 0u32);
         // non-paired console wave64 compute program in host waves of 32
         let mut split_wave64 = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         let fast_wb = super::shader::fast_wave_base();
+        let one_d_wb = super::one_d_wave_base_on();
         let paired = PAIRED.get() && x.native.wave64 && host_max_wave() == 32;
         if let StageIo::Cs(cs) = x.native.io
             && paired
@@ -1552,7 +1627,7 @@ impl<'a> Lower<'a> {
             s.threads = Some([32 * waves, 1, 1]);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
-            if waves > 1 && !fast_wb {
+            if waves > 1 && !fast_wb && !one_d_wb {
                 // `wave_base`'s counter: a dword past the program's LDS, or the program's
                 // first where it takes all a host group has (32 KiB)
                 let slot = if s.lds_dwords < 8192 { s.lds_dwords } else { 0 };
@@ -1643,7 +1718,15 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                let waves = group.div_ceil(64);
+                                s.lds_dwords += 2 * waves;
+                                if group > 32 {
+                                    let room =
+                                        8192u32.saturating_sub(s.lds_dwords + 2) / (2 * waves);
+                                    let n = super::exchange_sites().min(room);
+                                    fresh_pairs = (n, 0, waves);
+                                    s.lds_dwords += 2 * waves * n;
+                                }
                             }
                         }
                     }
@@ -1692,10 +1775,11 @@ impl<'a> Lower<'a> {
             }
             if wave == 32 && x.native.wave64 {
                 split_wave64 = true;
+                let one_d = cs.threads[1] == 1 && cs.threads[2] == 1;
                 let needs_lds_wave_base = if fast_wb {
-                    group > 32
-                        && (cs.threads[1] > 1 || cs.threads[2] > 1)
-                        && (console_lanes || exchange.is_some())
+                    group > 32 && !one_d && (console_lanes || exchange.is_some())
+                } else if one_d_wb {
+                    !one_d
                 } else {
                     true
                 };
@@ -2083,6 +2167,8 @@ impl<'a> Lower<'a> {
             every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             clane: None,
             pair: None,
+            fresh_pairs,
+            cyclic: if fresh_pairs.0 > 0 { in_cycle(p) } else { Vec::new() },
             mesh_exchange_slots,
             mesh_exchange_stride,
             mesh_exchange_batch,
@@ -4758,6 +4844,53 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    /// `a * b + add` with the console's legacy product (`v_mac_legacy_f32`,
+    /// `v_mad_legacy_f32`), written so the host GPU can fuse `a * b + add` into one FMA
+    /// (provenance: Corgansm/victory-corgi `a4be1d69d`, Corgan, GPL-3.0-or-later).
+    fn legacy_mad(&mut self, a: V, b: V, add: V) -> V {
+        let c = self.cur;
+        if host_rdna() & super::rdna::LEGACY != 0
+            || super::shader_opt() & super::bitcode::opt::SUMS == 0
+        {
+            let m = self.legacy_mul(a, b);
+            return self.s.m.bin(c, Bin::Add, m, add);
+        }
+        #[cfg(test)]
+        let short = TEST_RDNA.get() != Some(0) && super::legacy_short_on();
+        #[cfg(not(test))]
+        let short = super::legacy_short_on();
+        let zero = self.s.m.f32(0);
+        if self.s.m.float_k(a) == Some(0.0) || self.s.m.float_k(b) == Some(0.0) {
+            return self.s.m.bin(c, Bin::Add, add, zero);
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let (fa, fb) = (
+            self.s.m.bounded(a, 12).is_some(),
+            self.s.m.bounded(b, 12).is_some(),
+        );
+        let not_zero =
+            |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        if short && a == b {
+            return self.s.m.bin(c, Bin::Add, m, add);
+        }
+        if short && ((fa && fb) || not_zero(self, a) || not_zero(self, b)) {
+            let plus = self.s.m.bin(c, Bin::Add, add, zero);
+            return self.s.m.bin(c, Bin::Add, m, plus);
+        }
+        let plus = self.s.m.bin(c, Bin::Add, add, zero);
+        if short && (fa || fb) {
+            let finite = if fa { a } else { b };
+            let z = self.s.m.cmp(c, pred::OEQ, finite, zero);
+            let sum = self.s.m.bin(c, Bin::Add, m, plus);
+            return self.s.m.select(c, z, plus, sum);
+        }
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let sum = self.s.m.bin(c, Bin::Add, m, add);
+        self.s.m.select(c, z, plus, sum)
+    }
+
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
@@ -5241,6 +5374,7 @@ impl<'a> Lower<'a> {
         let wave = self.s.wave_size.unwrap_or(32);
         let mask = self.s.m.i32(!(wave - 1));
         let base = self.s.m.bin(e, Bin::And, first, mask);
+        self.s.flags |= flags::WAVE_OPS;
         self.s.m.bin(e, Bin::Add, base, lane)
     }
 
@@ -5266,6 +5400,8 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        #[cfg(test)]
+        TEST_GROUP_SYNCS.set(TEST_GROUP_SYNCS.get() + 1);
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -9295,7 +9431,7 @@ impl<'a> Lower<'a> {
             return self.cur;
         }
         let at = self.tail[load.0].unwrap_or(self.cur);
-        if at != self.cur {
+        if at != self.cur && super::speed::on(super::speed::HOIST) {
             super::speed::count(super::speed::HOIST);
         }
         at
@@ -10125,21 +10261,18 @@ impl<'a> Lower<'a> {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
-                    _ => {
-                        let m = self.legacy_mul(a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
-                    }
+                    _ => self.legacy_mad(a, bb, acc),
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(a, bb)
+                let r = if name == "v_mad_legacy_f32" {
+                    self.legacy_mad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -10556,7 +10689,11 @@ impl<'a> Lower<'a> {
                     }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    let (k, reused) = self.exchange_site(slot);
+                    let here = self.cur;
+                    let (k, reused) = match self.fresh_pairs_for(here, 1) {
+                        Some(pairs) => (pairs[0], false),
+                        None => self.exchange_site(slot),
+                    };
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
                     let ptr = self.s.m.element(self.cur, lds, k);
@@ -10662,7 +10799,8 @@ impl<'a> Lower<'a> {
                             let [has_pair, val_pair] = self.publish_halves(c, slot, [has, mine]);
                             (has_pair, val_pair)
                         } else {
-                            (self.exchange_halves(c, has), self.exchange_halves(c, mine))
+                            let both = self.exchange_many(c, &[has, mine]);
+                            (both[0], both[1])
                         };
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
