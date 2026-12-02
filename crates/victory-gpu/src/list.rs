@@ -498,6 +498,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
+    fresh.set_title_kind(list.kind as u8);
     current.close();
     if crate::host::hazard::defer_dispatch_barriers_active() {
         fresh.list.inherit_narrow(current.list.narrowed());
@@ -579,6 +580,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        fresh.set_title_kind(list.kind as u8);
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -655,6 +657,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
+            fresh.set_title_kind((*list).kind as u8);
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
@@ -779,7 +782,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(list) => {
+                list.set_title_kind(kind as u8);
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
                 None
@@ -4468,6 +4474,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(fresh) = fresh_list() else {
             return;
         };
+        fresh.set_title_kind(list.kind as u8);
         current.close();
         list.pending_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(done) = list.host.replace(fresh) {

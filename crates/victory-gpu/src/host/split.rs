@@ -177,7 +177,7 @@ impl Host {
             });
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        let card = h
+        let mut card = h
             .take
             .take()
             .and_then(|take| self.card_record(take, None, h.flown).0);
@@ -185,13 +185,32 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
+        let mut pending_async_check = None;
+        let mut compute_fence = 0u64;
+        if let Some(card) = card.as_mut() {
+            multi_queue::wait_direct_for_card_writes(self, &card.ranges);
+            if let Some(ac) = card.check_async.as_mut() {
+                compute_fence = multi_queue::allocate_compute_fence(self);
+                ac.token = multi_queue::EngineToken::compute(compute_fence);
+                pending_async_check = Some((
+                    compute_fence,
+                    ac.cmd.clone(),
+                    std::mem::take(&mut ac.spans),
+                ));
+            }
+        }
         if let Some(card) = card {
             let mut line = line();
             match line.line.iter_mut().find_map(|l| match l {
                 Late::Run(f) if f.number == h.number => Some(f),
                 _ => None,
             }) {
-                Some(flight) => flight.card = Some(card),
+                Some(flight) => {
+                    if compute_fence != 0 {
+                        flight.completion.compute = compute_fence;
+                    }
+                    flight.card = Some(card);
+                }
                 None => fail(format_args!(
                     "a published submission is not in the line (VICTORY_SUBMIT_SPLIT)"
                 )),
@@ -261,6 +280,9 @@ impl Host {
             fail(format_args!(
                 "a submission sent ahead could not be followed by a signal ({e})"
             ));
+        }
+        if let Some((c_fence, cmd, spans)) = pending_async_check {
+            multi_queue::dispatch_async_check(self, h.fence, c_fence, cmd, spans);
         }
         SENT_FENCE.store(h.fence, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]

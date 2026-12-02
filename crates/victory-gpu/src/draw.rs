@@ -7834,6 +7834,16 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
 
 #[inline]
 fn title_span(list: &HostList, p: &HostPipeline) -> Option<crate::host::passtime::Mark> {
+    if crate::host::multi_queue::profile_on()
+        && list.title_kind() == 2
+        && (crate::host::passtime::level() & crate::host::passtime::OURS) != 0
+        && !crate::host::passtime::title()
+    {
+        return crate::host::passtime::begin(
+            list.list.raw(),
+            crate::host::passtime::Key::Ours(crate::host::passtime::Kind::TitleComputeQueue),
+        );
+    }
     if !crate::host::passtime::title() {
         return None;
     }

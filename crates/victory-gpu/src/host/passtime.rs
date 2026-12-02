@@ -109,6 +109,7 @@ pub(crate) enum Kind {
     PlacedCopy,
     TextureBack,
     Present,
+    TitleComputeQueue,
 }
 
 impl Kind {
@@ -134,6 +135,7 @@ impl Kind {
             Kind::PlacedCopy => "placed-copy",
             Kind::TextureBack => "texture-back",
             Kind::Present => "present-copy",
+            Kind::TitleComputeQueue => "title-compute-queue",
         }
     }
 }

@@ -695,6 +695,36 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
     - **Frame Pacing:** `1% low` **`13.96 -> 14.18 fps`**, `p50` **`33.21 -> 33.16 ms`**, `p99` **`62.50 -> 60.24 ms` (`-2.26 ms`)**.
     - **Memory & Stability:** `shared_used_mb` **`4,670 -> 3,319 MB` (`-1,351 MB` / `-28.9%`)**, `bar_mb` **`1,792 -> 2,476 MB`**, `promoted = 593 MB` (`255` windows, `3,254` descriptor slots rebound), **`tex_pressure = false`**, **`pressure_evict_mb = 0`** across entire steady-state window.
 
+---
+
+## 24. Phase 10 (2026-12-02) — Explicit Multi-Queue Execution Architecture (`host/multi_queue.rs`)
+
+### Empirical Overlap Measurement Before Broad Async Execution (`p10-overlap-diag` + `p10-async-prof-diag`, RTX 5070 12 GB, native 1440p)
+- **GPU Pass Breakdown (`VICTORY_OUR_PASS_TIMING=7` on `27b83c34`):**
+  - Title Graphics/Mesh Draws (`6,105–6,174/f` across `645` pipelines): **`13.82–14.12 ms/f` (~41%)**.
+  - Title Compute Dispatches (`1,864–1,916/f` across `543` shaders): **`13.75–14.85 ms/f` (~41%)**.
+  - VIctory Runtime GPU Passes (`total = 2.44–2.60 ms/f`, `7–8%`): `card-send` `0.57–0.61 ms`, `alias-copy` `0.48–0.53 ms`, `ambient-resolve` `0.33–0.37 ms`, `card-compare` `0.33–0.35 ms`, `twin-copy` `0.18–0.19 ms`, `reflect-hold` `0.11–0.12 ms`, `plane-pass` `0.09 ms`, `card-hash` `0.08 ms`, `placed-copy` `0.06–0.09 ms`, `texture-back` `0.06–0.08 ms`.
+- **Title Queue Topology & Actual Available Async-Compute Overlap (`VICTORY_P10_PROFILE=1` + `VICTORY_OUR_PASS_TIMING=1`):**
+  - Per-frame lists by title queue kind: **`Direct (kind=0) = 204.5–205.0` (`95.4%`)**, **`Compute (kind=2) = 9.8–10.3` (`4.6%`)**, **`Copy (kind=3) = 0.0`**.
+  - **Actual GPU cost of GTA VI's entire `Compute (kind=2)` queue (`236–251` dispatches/f):** **`0.839–0.945 ms/f` (`~0.89 ms`, only `6.4%` of title compute; `93.6%` of title compute is already recorded on `Direct`)**.
+  - **Entanglement & bridge cost:** `6.1/f` compute-clean vs `3.8/f` entangled (`twins`/`aliases`/graphics states), **`123–141` `HostTexture`s/f** in graphics-only states requiring `DIRECT -> COMMON` bridges, `4.5/f` true subrange buffer conflicts with prior `Direct` writes (`5.4/f` subrange-disjoint), and `5.0/f` `mixed_D+C` flights currently coalesced by `VICTORY_JOIN_PARTS` (`pure_C = 0.0`).
+  - **Root cause of prior `camp-S1` (`5aeb0900`) regression (`23.50 -> 17.85 fps` + `0x887A0006` hangs):** splitting `kind=2` out of `VICTORY_JOIN_PARTS` doubled flights (`8 -> 19.5/f`, `+12 ms` CPU), added `5.8` `DIRECT->COMMON` bridges and `15` cross-queue stalls/f chasing at most `~0.5–0.89 ms` of compute-clean work, while implicit single-`u64` FIFO landing in `relay_worker` / `card_done` / `RETIRED` caused device hangs. Therefore broad `kind=2` title async compute is deliberately NOT enabled; instead, pure-compute buffer work (`CARD_COMPARE`) is offloaded cleanly without breaking `VICTORY_JOIN_PARTS` or emitting texture bridges.
+
+### Architectural Implementation (Original Implementation, GPL-3.0-or-later)
+- **New module `crates/victory-gpu/src/host/multi_queue.rs` (keeping `host.rs` at `652,837 B < 640 KiB`)** + surgical hooks in `host.rs`, `host/split.rs`, `host/passtime.rs`, `draw.rs`, `list.rs`:
+  1. **Independent queue fence timelines & completion tokens:** `EngineKind` (`Direct`, `Compute`, `Copy`), `EngineToken { engine, value }`, `FencePoint { direct, compute, copy }`, and `QueueTimeline` (per-engine `ID3D12CommandQueue` + monotonic `ID3D12Fence` + deduplicated `wait_on_raw`).
+  2. **Per-engine command-list pools (`EngineListPool`):** fence-gated `(done_value, allocator, list)` recycling matching exact `D3D12_COMMAND_LIST_TYPE` (`DIRECT`/`COMPUTE`/`COPY`), plus `compute_legal_state` and `compute_safe_enhanced_sync`.
+  3. **Subrange-precise resource ownership & hazard tracker (`ResourceOwnershipTracker`):** tracks exact `[start, end)` buffer intervals (`RAW`, `WAR`, `WAW`, conservative `[0, u64::MAX)` whole-buffer/bindless fallback) and `HostTexture` queue ownership + `DIRECT -> COMMON` bridges.
+  4. **Queue-aware landing, copyback & bottom-of-pipe handling:** `Flight.completion: FencePoint` + `landable_points()` + `wait_token_cpu()` in `relay_worker` guarantee `Late::Write` (bottom-of-pipe), `Late::Signal`, `RelayFetch`, `card_done`, and `FINISHED`/`bury()` never fire before EVERY contributing engine fence completes.
+  5. **Async-compute `CARD_COMPARE` offload (`VICTORY_P10_ASYNC_COMPARE`, default ON unless `"0"`, `VICTORY_P10_STRICT_WAIT=1` bisect switch):** executes `CARD_COMPARE` (`7.4–7.6` passes/f) on dedicated `AsyncCompute` with exact 64 KiB piece-index intervals (`card_piece_runs`/`card_run` for `card.sync`, `span.first..span.first+span.pieces` for `card.check` and shader writes) so disjoint pieces of the 174 MB heap overlap with zero `Direct` wait.
+
+### Verification (`cache-p9a`, `q=0`, `exit=0`, `rustc_max=0`, PNGs verified 100% lossless)
+- **Unit & Hardware GPU Tests:** **4/4 passed, 0 failed, 0 warnings in `multi_queue.rs`** (`fence_point_satisfaction_and_landable_multi_engine_order`, `subrange_ownership_tracker_allows_disjoint_and_catches_raw_war_waw`, `texture_ownership_tracks_direct_to_common_bridges_and_compute_legalization`, and real RTX 5070 hardware D3D12 `Direct -> AsyncCompute -> Direct` cross-engine sync + `EngineListPool` reuse test `p10_hw_gpu_multi_queue_cross_engine_sync_and_pool_reuse`).
+- **Live Native 1440p Diag Verification (`p10-async-prof-diag` PNG `1,745,028 B` & `p10-final-diag` PNG `1,739,037 B`, both 100% lossless, zero errors/hangs):**
+  - Piece-subrange `wait_direct_for_card_sync` cut `card.sync` WAR waits from `5.0 -> 2.0–2.9/f` (**`60–66%` of `card.sync` calls overlap completely freely**; total `D->C` waits `4.7 -> 3.7–4.3/f`).
+  - Active GPU time dropped to **`29.4 ms`** in diag (`28.83–29.40 ms` `submissions_ms` in `p10-async-prof-diag`, down from `32.18 ms` in `p7b-diag`), exposing `--profile diag`'s CPU instrumentation (`starved_by_submit = 3.03 ms`, `busy = 87.3%`) — moving to `--release` 5-pair A/B next to measure true uninstrumented native 1440p gain vs `e04e5a93`.
+
+
 
 
 
