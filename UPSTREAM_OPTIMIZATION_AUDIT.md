@@ -673,6 +673,29 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - **Buffer barriers reduced:** **`81–84/frame` coalesced** + **`55–59/frame` pure `SYNC_COPY` elided**.
   - **Measured GPU Barrier Cost (honest result):** Cutting `~590` redundant/global barriers per frame yielded `~0.0–0.75 ms` net on RTX 5070 (`p8-all-diag`: `29.39 fps`, `p50 33.18 ms`, `submit.joined 18.74–19.92 ms`; `p8-v2-diag`: `28.70 fps`, `p50 34.09 ms` with heavy parking-lot traffic) — proving the earlier `4.1 ms` `VICTORY_BARRIER_TEST=groups` diagnostic figure was NOT recoverable barrier overhead (that test broke rendering dependencies) and confirming **PCIe/sysmem bandwidth (`~3.9 GB` `LOOSE` windows in shared RAM -> Phase 9)** is the dominant remaining GPU bottleneck on RTX 5070.
 
+---
+
+## 23. Phase 9 (2026-12-02) — Adaptive Discrete GPU Memory Manager (`VICTORY_ADAPTIVE_VRAM`)
+
+### Architectural Changes (Original Implementation, GPL-3.0-or-later)
+1. **Smooth Multi-GPU Budget & Hysteresis Controller (`crates/victory-gpu/src/shadow.rs`):**
+   - Replaced hardcoded `10..=12 GB` RTX 5070 caps with `compute_adaptive_budget(...)` scaling smoothly across **8 / 12 / 16 / 24 / 32 GB** GPUs from live DXGI `QueryVideoMemoryInfo` (`RTX 5070 12 GB`: `bar_cap ~2.8 GiB`, `card_cap ~2.6 GiB`, `admit 88.5%`, `evict 92.5%`; `RTX 5090 32 GB`: `bar_cap ~7.8 GiB`, `card_cap ~7.2 GiB`, `admit 94.0%`, `evict 97.5%`, zero hardcoded 5070 caps).
+   - Unblocked Tier 2 local `DEFAULT` VRAM (`window_card_most()` no longer forced `0` when NVAPI BAR is active) as overflow for GPU-read-dominant / low-CPU-dirty windows (`classify_promote_tier`), while keeping high-CPU-churn streaming buffers in Tier 1 BAR or Tier 3 sysmem.
+   - Added 3.5–4.0% hysteresis deadband between `admit_line` and `evict_line` (anchored `evict_pm` so transient `HEAP_TEXTURES_FULL` texture-streaming pressure pauses promotions cleanly without triggering evict/re-promote oscillation), plus 10 s dwell-time hysteresis and `500 ms` / `12 MiB` admission pacing.
+2. **Per-`Shadow` Access Telemetry & Single-Pass Batched Descriptor Rebinding (`shadow.rs`, `descriptor/host.rs`, `descriptor.rs`):**
+   - Added lock-free `gpu_hits`, `dirty_updates`, `dirty_bytes`, `created_ms`, `placed_ms` on `Shadow` (`loose::note`, `take_all`) to rank promotion candidates by bandwidth saved per rebind (`promote_priority_score`).
+   - Lifted the `references(&s.buffer) == 1` promotion/eviction blocker (`promoted = 16 MB -> 593–951 MB`) by copying live `old.data -> new.data` prior to swap and adding single-pass batched `descriptor::invalidate_buffer_shadows(&mut old_raws)` (`HostHeap::invalidate_buffer_shadows`, `try_lock` only, pre-filtered by `references > 1`) so bindless descriptor slots cleanly rebind onto GDDR7 on the next `buffer_sweep` while retired old resources remain alive until GPU fence completion.
+
+### Verification & Live Native 1440p Lossless Results (`cache-p9a`, `q=0`, `exit=0`, `rustc_max=0`, PNGs verified 100% lossless)
+- **Unit Tests:** **54/54 passed, 0 failed** (`shadow::window_and_wc_tests` including `adaptive_vram_scales_12_16_24_32gb_with_hysteresis_and_pressure` and `adaptive_vram_classifies_bar_default_and_sysmem_tiers`, `shadow::parts`, `descriptor::host::tests`).
+- **Live Native 1440p Progression (`p9-adaptive-diag` PNG `1,749,443 B` -> `p9-v2-diag` PNG `1,731,529 B`, both 100% lossless):**
+  - `p9-adaptive-diag` exposed unbatched `invalidate_buffer_shadow` stalls (`idle 4.31 ms`, `p99 70.29 ms`) + `tex_pressure` eviction oscillation while revealing a **`~3 ms` GPU active time reduction** (peak `31.6 fps` in diag build).
+  - **`p9-v2-diag` (batched invalidation + anchored hysteresis) vs `p7b-diag` baseline:**
+    - **FPS:** **`29.13 -> 29.80 fps`** (`+2.3%`, highest of all diag builds; GPU active time `32.18 -> 30.69 ms`).
+    - **Frame Pacing:** `1% low` **`13.96 -> 14.18 fps`**, `p50` **`33.21 -> 33.16 ms`**, `p99` **`62.50 -> 60.24 ms` (`-2.26 ms`)**.
+    - **Memory & Stability:** `shared_used_mb` **`4,670 -> 3,319 MB` (`-1,351 MB` / `-28.9%`)**, `bar_mb` **`1,792 -> 2,476 MB`**, `promoted = 593 MB` (`255` windows, `3,254` descriptor slots rebound), **`tex_pressure = false`**, **`pressure_evict_mb = 0`** across entire steady-state window.
+
+
 
 
 

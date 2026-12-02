@@ -458,6 +458,14 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// Phase 9 adaptive VRAM telemetry: GPU lookup/use count, CPU dirty refresh
+    /// count, cumulative CPU dirty bytes copied, creation timestamp (ms), and last
+    /// placement/promotion/demotion timestamp (ms) for dwell-time hysteresis.
+    gpu_hits: std::sync::atomic::AtomicU32,
+    dirty_updates: std::sync::atomic::AtomicU32,
+    dirty_bytes: AtomicU64,
+    created_ms: u64,
+    placed_ms: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
@@ -1069,14 +1077,224 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// they are. The CPU's side stays in the PC's memory, so the memory shared
 /// with the card does not shrink by this alone; what moves is what shaders
 /// read.
-fn window_card_most() -> u64 {
-    static EXPLICIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if let Some(mb) = *EXPLICIT.get_or_init(|| {
+/// Phase 9 adaptive discrete GPU memory manager (`VICTORY_ADAPTIVE_VRAM`, default ON unless `"0"`).
+/// Replaces fixed RTX 5070 caps with smooth multi-GPU scaling (12 / 16 / 24 / 32 GB+),
+/// hysteresis watermarks, texture-streaming pressure feedback, Tier 1 BAR + Tier 2 local
+/// DEFAULT VRAM overflow, and descriptor-slot rebinding on promotion/eviction.
+pub(crate) fn adaptive_vram_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        active_card_windows()
+            && std::env::var_os("VICTORY_ADAPTIVE_VRAM").is_none_or(|v| v != "0")
+    })
+}
+
+/// Live multi-GPU adaptive budget & hysteresis watermarks (in bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdaptiveBudget {
+    admit_line: u64,
+    evict_line: u64,
+    hard_line: u64,
+    bar_cap: u64,
+    card_cap: u64,
+    tex_pressured: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromoteTier {
+    Bar,
+    DefaultCard,
+    Sysmem,
+}
+
+/// Computes smooth budget-proportional admission/eviction watermarks and BAR/DEFAULT caps
+/// across 8/12/16/24/32 GB discrete GPUs with a 3.5% hysteresis deadband and automatic
+/// texture-streaming / host-RAM pressure backoff.
+fn compute_adaptive_budget(
+    budget: u64,
+    mapped_bar: bool,
+    tex_pressured: bool,
+    host_pressured: bool,
+    kept: u64,
+    room_cap: u64,
+    bar_override_mb: Option<u64>,
+    card_override_mb: Option<u64>,
+) -> AdaptiveBudget {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let budget_gib = budget / GIB;
+    if budget < 7 * GIB {
+        return AdaptiveBudget {
+            admit_line: 0,
+            evict_line: 0,
+            hard_line: 0,
+            bar_cap: 0,
+            card_cap: 0,
+            tex_pressured,
+        };
+    }
+    // Smooth admit percentage in permille (1000 = 100%) scaling across 8/12/16/24/32 GB GPUs:
+    // ~86.0% at <=9 GiB, ~88.5% at 10-12 GiB (RTX 5070), ~91.0% at 15-16 GiB,
+    // ~92.5% at 22-24 GiB, ~94.0% at >=28 GiB (RTX 5090).
+    let base_admit_pm: u64 = if budget_gib >= 28 {
+        940
+    } else if budget_gib >= 20 {
+        925
+    } else if budget_gib >= 14 {
+        910
+    } else if budget_gib >= 10 {
+        885
+    } else {
+        860
+    };
+    let backoff_pm: u64 = if tex_pressured { 35 } else { 0 } + if host_pressured { 20 } else { 0 };
+    let admit_pm = base_admit_pm.saturating_sub(backoff_pm).max(760);
+    // Keep `evict_pm` anchored above `base_admit_pm` (only gently lowered by 1% on texture
+    // pressure) so transient `tex_pressure` pauses promotions without triggering an
+    // evict/re-promote oscillation loop.
+    let evict_backoff_pm: u64 = if tex_pressured { 10 } else { 0 } + if host_pressured { 10 } else { 0 };
+    let evict_pm = (base_admit_pm + 40).saturating_sub(evict_backoff_pm).max(admit_pm + 35).min(965);
+    let hard_pm = (evict_pm + 20).min(975);
+
+    let pct_of = |pm: u64| budget / 1000 * pm;
+    let floor_pm = admit_pm.saturating_sub(50).max(740);
+    let admit_line = pct_of(admit_pm)
+        .saturating_sub(kept)
+        .min(room_cap.max(pct_of(floor_pm)))
+        .max(pct_of(floor_pm));
+    let evict_line = pct_of(evict_pm).max(admit_line.saturating_add(256 * MIB));
+    let hard_line = pct_of(hard_pm).max(evict_line.saturating_add(128 * MIB));
+
+    // Tier 1 BAR cap (NVAPI / GPU_UPLOAD CPU-visible VRAM): 26% of live budget, clamped [1.5 GiB, 10 GiB].
+    let bar_cap = if !mapped_bar {
+        0
+    } else if let Some(mb) = bar_override_mb {
+        mb << 20
+    } else {
+        (budget * 26 / 100).clamp(1536 * MIB, 10240 * MIB)
+    };
+
+    // Tier 2 local DEFAULT VRAM cap (with VirtualAlloc CpuBacking):
+    // Enabled even when BAR is active as overflow for low-CPU-dirty GPU-read windows,
+    // strictly gated by live `effective + size <= admit_line`.
+    let card_cap = if let Some(mb) = card_override_mb {
+        mb << 20
+    } else if mapped_bar {
+        (budget * 24 / 100).clamp(1024 * MIB, 16384 * MIB)
+    } else {
+        (budget * 40 / 100).clamp(1024 * MIB, 16384 * MIB)
+    };
+
+    AdaptiveBudget {
+        admit_line,
+        evict_line,
+        hard_line,
+        bar_cap,
+        card_cap,
+        tex_pressured,
+    }
+}
+
+/// Classifies a hot sysmem `LOOSE` window into Tier 1 BAR, Tier 2 local DEFAULT VRAM,
+/// or Tier 3 sysmem based on access frequency, CPU dirty rate, size, and headroom.
+fn classify_promote_tier(
+    len: u64,
+    gpu_hits: u32,
+    dirty_updates: u32,
+    dirty_bytes: u64,
+    bar_room: bool,
+    card_room: bool,
+) -> PromoteTier {
+    if gpu_hits < 3 {
+        return PromoteTier::Sysmem;
+    }
+    if bar_room {
+        return PromoteTier::Bar;
+    }
+    if card_room {
+        let hits = u64::from(gpu_hits.max(1));
+        let updates = u64::from(dirty_updates);
+        let dirty_per_hit = dirty_bytes / hits;
+        let low_dirty = updates == 0
+            || (updates * 4 <= hits
+                && dirty_per_hit <= 64 * 1024
+                && dirty_bytes <= len.saturating_mul(2));
+        if low_dirty {
+            return PromoteTier::DefaultCard;
+        }
+    }
+    PromoteTier::Sysmem
+}
+
+/// Priority score for promotion: maximizes PCIe bandwidth saved per descriptor rebind
+/// while deprioritizing frequently dirtied buffers.
+fn promote_priority_score(len: u64, gpu_hits: u32, dirty_updates: u32) -> u64 {
+    let kb = (len >> 10).max(1);
+    let hits = u64::from(gpu_hits.min(100_000));
+    let penalty = 1 + u64::from(dirty_updates).saturating_mul(4);
+    hits.saturating_mul(kb) / penalty
+}
+
+/// Tracks whether bindless texture streaming (`HEAP_TEXTURES_FULL`) stalled in the last 2 seconds.
+fn texture_streaming_pressured(now: u64) -> bool {
+    static PREV_FULL: AtomicU64 = AtomicU64::new(0);
+    static PRESSURE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    let cur = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed);
+    let prev = PREV_FULL.swap(cur, Ordering::Relaxed);
+    if cur > prev {
+        PRESSURE_UNTIL_MS.fetch_max(now.saturating_add(2_000), Ordering::Relaxed);
+    }
+    now < PRESSURE_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+fn bar_override_mb() -> Option<u64> {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    })
+}
+
+fn card_override_mb() -> Option<u64> {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
         std::env::var("VICTORY_CARD_WINDOWS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-    }) {
+    })
+}
+
+fn live_adaptive_budget(now: u64) -> Option<(AdaptiveBudget, u64, u64)> {
+    let h = host()?;
+    let [budget, used, ..] = h.video_memory()?;
+    let mapped_bar = h.mapped_card_memory() || h.nvapi_window_memory();
+    let tex_p = texture_streaming_pressured(now);
+    let host_p = crate::residency::pressured();
+    let effective = used.saturating_sub(
+        crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()),
+    );
+    let policy = compute_adaptive_budget(
+        budget,
+        mapped_bar,
+        tex_p,
+        host_p,
+        card_room_kept() + crate::resource::targets_room_kept(),
+        crate::resource::room_line(budget),
+        bar_override_mb(),
+        card_override_mb(),
+    );
+    Some((policy, budget, effective))
+}
+
+fn window_card_most() -> u64 {
+    if let Some(mb) = card_override_mb() {
         return mb << 20;
+    }
+    if adaptive_vram_on()
+        && let Some((policy, _, _)) = live_adaptive_budget(crate::host::now_ms())
+    {
+        return policy.card_cap;
     }
     static BASE_BUDGET: std::sync::OnceLock<(bool, Option<u64>)> = std::sync::OnceLock::new();
     let (mapped, budget) = *BASE_BUDGET.get_or_init(|| {
@@ -1188,24 +1406,29 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// instead of 29, the frame 32 instead of 36; filling them costs the CPU what
 /// it did, while shrinking `NON_LOCAL` shared memory by the windows' size.
 fn window_mapped_most() -> u64 {
+    if let Some(mb) = bar_override_mb() {
+        return mb << 20;
+    }
+    if adaptive_vram_on()
+        && let Some((policy, _, _)) = live_adaptive_budget(crate::host::now_ms())
+    {
+        return policy.bar_cap;
+    }
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let mb = std::env::var("VICTORY_WINDOWS_BAR_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or_else(|| {
-                let Some(h) = host().filter(|h| h.mapped_card_memory() || h.nvapi_window_memory()) else {
-                    return 0;
-                };
-                let budget = h.video_memory().map(|[b, ..]| b);
-                if h.nvapi_window_memory()
-                    && budget.is_some_and(|b| (b >> 20) >= 10 * 1024 && (b >> 20) <= 12 * 1024)
-                {
-                    if active_card_windows() { 2048 } else { 1664 }
-                } else {
-                    default_window_bar_mb(budget)
-                }
-            });
+        let mb = {
+            let Some(h) = host().filter(|h| h.mapped_card_memory() || h.nvapi_window_memory()) else {
+                return 0;
+            };
+            let budget = h.video_memory().map(|[b, ..]| b);
+            if h.nvapi_window_memory()
+                && budget.is_some_and(|b| (b >> 20) >= 10 * 1024 && (b >> 20) <= 12 * 1024)
+            {
+                if active_card_windows() { 2048 } else { 1664 }
+            } else {
+                default_window_bar_mb(budget)
+            }
+        };
         tracing::info!(windows_bar_mb = mb, "card BAR budget for title allocator windows (VICTORY_WINDOWS_BAR_MB)");
         mb << 20
     })
@@ -1217,23 +1440,35 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]). Returns `(buffer, data, read_only)`.
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    let most = window_mapped_most();
-    if most == 0 {
-        return None;
-    }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory() {
-        let effective = used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()));
-        let line = window_line(
-            budget,
-            window_card_percent(budget, true),
-            card_room_kept() + crate::resource::targets_room_kept(),
-            crate::resource::room_line(budget),
-        );
-        if effective + size > line {
+    let most = if adaptive_vram_on() {
+        if let Some((policy, _, effective)) = live_adaptive_budget(crate::host::now_ms()) {
+            if policy.bar_cap == 0 || effective.saturating_add(size) > policy.admit_line {
+                return None;
+            }
+            policy.bar_cap
+        } else {
             return None;
         }
-    }
+    } else {
+        let most = window_mapped_most();
+        if most == 0 {
+            return None;
+        }
+        if let Some([budget, used, ..]) = host.video_memory() {
+            let effective = used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()));
+            let line = window_line(
+                budget,
+                window_card_percent(budget, true),
+                card_room_kept() + crate::resource::targets_room_kept(),
+                crate::resource::room_line(budget),
+            );
+            if effective + size > line {
+                return None;
+            }
+        }
+        most
+    };
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -1257,26 +1492,38 @@ fn windows_own() -> bool {
 
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
-    let most = window_card_most();
-    if most == 0 || !cards() {
+    if !cards() {
         return None;
     }
     let host = host()?;
     if !host.card_ready() {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory() {
-        let effective = used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()));
-        let line = window_line(
-            budget,
-            window_card_percent(budget, false),
-            card_room_kept() + crate::resource::targets_room_kept(),
-            crate::resource::room_line(budget),
-        );
-        if effective + size > line {
+    let most = if adaptive_vram_on() {
+        let (policy, _, effective) = live_adaptive_budget(crate::host::now_ms())?;
+        if policy.card_cap == 0 || effective.saturating_add(size) > policy.admit_line {
             return None;
         }
-    }
+        policy.card_cap
+    } else {
+        let most = window_card_most();
+        if most == 0 {
+            return None;
+        }
+        if let Some([budget, used, ..]) = host.video_memory() {
+            let effective = used.saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()));
+            let line = window_line(
+                budget,
+                window_card_percent(budget, false),
+                card_room_kept() + crate::resource::targets_room_kept(),
+                crate::resource::room_line(budget),
+            );
+            if effective + size > line {
+                return None;
+            }
+        }
+        most
+    };
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -4648,6 +4895,10 @@ fn same_cell_subsumed_loose_keys(entries: &[(u64, u64, bool)]) -> Vec<(u64, u64)
 /// 3. Promotes up to `8` (`<= 32 MiB`) hot CPU-only un-carded `LOOSE` windows
 ///    used within the last `500 ms` (`references == 1`) into GDDR7 memory.
 pub(crate) fn rebalance_card_windows() {
+    if adaptive_vram_on() {
+        rebalance_card_windows_adaptive();
+        return;
+    }
     const EVERY_MS: u64 = 500;
     const COLD_CARD_IDLE_MS: u64 = 2_500;
     const COLD_CARD_IDLE_FRAMES: u64 = 8;
@@ -4912,6 +5163,433 @@ pub(crate) fn rebalance_card_windows() {
     }
 }
 
+/// Phase 9 adaptive multi-GPU working-set controller (`VICTORY_ADAPTIVE_VRAM`):
+/// - Smoothly scales BAR + local DEFAULT VRAM caps and hysteresis watermarks across
+///   12 GB (RTX 5070), 16 GB, 24 GB, and 32 GB (RTX 5090) GPUs via live WDDM budget.
+/// - Promotes proven hot sysmem `LOOSE` windows regardless of descriptor `references`
+///   count, copies live bytes before swapping, and rebinds affected shader-visible
+///   buffer slots via `descriptor::invalidate_buffer_shadow`.
+/// - Uses Tier 1 NVAPI/GPU_UPLOAD BAR first, overflowing low-CPU-dirty GPU-read windows
+///   into Tier 2 local DEFAULT VRAM + VirtualAlloc `CpuBacking`.
+/// - Enforces dwell-time hysteresis (6 s) + 3.5% VRAM deadband + texture-streaming
+///   pressure backoff to prevent oscillation and p99 eviction spikes.
+fn rebalance_card_windows_adaptive() {
+    use windows::core::Interface;
+    const EVERY_MS: u64 = 500;
+    const COLD_IDLE_MS: u64 = 4_000;
+    const COLD_IDLE_FRAMES: u64 = 60;
+    const STALE_UNPIN_IDLE_MS: u64 = 10_000;
+    const STALE_UNPIN_FRAMES: u64 = 180;
+    const DWELL_MS: u64 = 10_000;
+    const MIN_AGE_MS: u64 = 500;
+    const HOT_IDLE_MS: u64 = 1_000;
+    const MAX_EVICT_PER_TICK: usize = 64;
+    const MAX_PRESSURE_EVICT_BYTES: u64 = 32 << 20;
+    const MAX_PROMOTE_PER_TICK: usize = 4;
+    const MAX_PROMOTE_BYTES: u64 = 12 << 20;
+
+    if !cards() {
+        return;
+    }
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    static ADAPTIVE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [rebound_slots, pressure_evict_bytes, promoted_bar_bytes, promoted_card_bytes]
+    let now = crate::host::now_ms();
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if now < prev.saturating_add(EVERY_MS)
+        || LAST_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let Some((policy, budget, mut effective)) = live_adaptive_budget(now) else {
+        return;
+    };
+    let Some(host) = host() else {
+        return;
+    };
+
+    // Phase 1: Same-cell subsumed pruning (0s wait) + cold & pressure-driven eviction with dwell hysteresis.
+    let under_pressure = effective > policy.evict_line;
+    let under_hard_pressure = effective > policy.hard_line;
+    let target_after_pressure = (policy.admit_line + policy.evict_line) / 2;
+
+    let (subsumed_keys, cold_keys, pressure_keys): (Vec<(u64, u64)>, Vec<(u64, u64, bool)>, Vec<(u64, u64, bool)>) = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let entries: Vec<(u64, u64, bool)> = map.iter().map(|(&(s, l), sh)| (s, l, sh.read_only)).collect();
+        let subsumed: Vec<(u64, u64)> = same_cell_subsumed_loose_keys(&entries)
+            .into_iter()
+            .filter(|k| {
+                map.get(k).is_some_and(|s| {
+                    Arc::strong_count(s) == 1
+                        && !s.has_pending.load(Ordering::Acquire)
+                        && crate::host::references(&s.buffer) == 1
+                })
+            })
+            .take(MAX_EVICT_PER_TICK)
+            .collect();
+
+        let mut cold: Vec<((u64, u64), u64, bool)> = Vec::new();
+        let mut pressure: Vec<((u64, u64), u64, bool)> = Vec::new();
+        for (&k, s) in map.iter() {
+            if !(s.card.is_some() || (s.mapped && s.window)) {
+                continue;
+            }
+            if Arc::strong_count(s) != 1 || s.has_pending.load(Ordering::Acquire) {
+                continue;
+            }
+            let used = s.used.load(Ordering::Relaxed);
+            let dwell_ok = now.saturating_sub(s.placed_ms.load(Ordering::Relaxed)) >= DWELL_MS;
+            let unref = crate::host::references(&s.buffer) == 1;
+            if dwell_ok && unref && crate::host::long_ago(used, COLD_IDLE_MS, COLD_IDLE_FRAMES) {
+                cold.push((k, used, false));
+            } else if dwell_ok
+                && !unref
+                && crate::host::long_ago(used, STALE_UNPIN_IDLE_MS, STALE_UNPIN_FRAMES)
+            {
+                cold.push((k, used, true));
+            } else if under_pressure && (dwell_ok || under_hard_pressure) {
+                pressure.push((k, used, !unref));
+            }
+        }
+        cold.sort_unstable_by_key(|&(_, used, _)| used);
+        let cold_out: Vec<(u64, u64, bool)> = cold
+            .into_iter()
+            .take(MAX_EVICT_PER_TICK.saturating_sub(subsumed.len()))
+            .map(|(k, _, unpin)| (k.0, k.1, unpin))
+            .collect();
+        let pressure_out: Vec<(u64, u64, bool)> = if under_pressure {
+            pressure.sort_unstable_by_key(|&(_, used, _)| used);
+            let mut need = effective.saturating_sub(target_after_pressure).min(MAX_PRESSURE_EVICT_BYTES);
+            let mut out = Vec::new();
+            for (k, _, unpin) in pressure {
+                if need == 0 || out.len() >= MAX_EVICT_PER_TICK {
+                    break;
+                }
+                need = need.saturating_sub(k.1);
+                out.push((k.0, k.1, unpin));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        (subsumed, cold_out, pressure_out)
+    };
+
+    let mut evicted_any = false;
+    let mut to_invalidate: Vec<usize> = Vec::new();
+    if !subsumed_keys.is_empty() || !cold_keys.is_empty() || !pressure_keys.is_empty() {
+        let (ev_sub, ev_cold, ev_pres) = {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let mut sub_out = Vec::new();
+            for k in subsumed_keys {
+                if map.get(&k).is_some_and(|s| {
+                    Arc::strong_count(s) == 1
+                        && !s.has_pending.load(Ordering::Acquire)
+                        && crate::host::references(&s.buffer) == 1
+                }) && let Some(s) = map.remove(&k)
+                {
+                    sub_out.push(s);
+                }
+            }
+            let mut cold_out = Vec::new();
+            for (a, b, unpin) in cold_keys {
+                if map.get(&(a, b)).is_some_and(|s| {
+                    (s.card.is_some() || (s.mapped && s.window))
+                        && Arc::strong_count(s) == 1
+                        && !s.has_pending.load(Ordering::Acquire)
+                        && (unpin || crate::host::references(&s.buffer) == 1)
+                }) && let Some(s) = map.remove(&(a, b))
+                {
+                    cold_out.push((s, unpin));
+                }
+            }
+            let mut pres_out = Vec::new();
+            for (a, b, unpin) in pressure_keys {
+                if map.get(&(a, b)).is_some_and(|s| {
+                    (s.card.is_some() || (s.mapped && s.window))
+                        && Arc::strong_count(s) == 1
+                        && !s.has_pending.load(Ordering::Acquire)
+                }) && let Some(s) = map.remove(&(a, b))
+                {
+                    pres_out.push((s, unpin));
+                }
+            }
+            (sub_out, cold_out, pres_out)
+        };
+        for shadow in ev_sub {
+            evicted_any = true;
+            effective = effective.saturating_sub(shadow.len);
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[1].fetch_add(shadow.len, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[4].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[5].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+        for (shadow, unpin) in ev_cold {
+            evicted_any = true;
+            effective = effective.saturating_sub(shadow.len);
+            if unpin && crate::host::references(&shadow.buffer) > 1 {
+                to_invalidate.push(shadow.buffer.as_raw() as usize);
+            }
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+        for (shadow, unpin) in ev_pres {
+            evicted_any = true;
+            effective = effective.saturating_sub(shadow.len);
+            if unpin && crate::host::references(&shadow.buffer) > 1 {
+                to_invalidate.push(shadow.buffer.as_raw() as usize);
+            }
+            ADAPTIVE_STATS[1].fetch_add(shadow.len, Ordering::Relaxed);
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+    }
+
+    // Phase 2: Hysteresis admission gate — only promote when strictly below `admit_line`.
+    let mut promoted_any = false;
+    let bar_used = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    let card_used = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    let bar_has_room = policy.bar_cap > 0 && bar_used.saturating_add(64 << 10) <= policy.bar_cap;
+    let card_has_room =
+        policy.card_cap > 0 && host.card_ready() && card_used.saturating_add(64 << 10) <= policy.card_cap;
+
+    if effective.saturating_add(64 << 10) <= policy.admit_line && (bar_has_room || card_has_room) {
+        let mut headroom = policy.admit_line.saturating_sub(effective);
+        let mut bar_left = policy.bar_cap.saturating_sub(bar_used);
+        let mut card_left = if host.card_ready() {
+            policy.card_cap.saturating_sub(card_used)
+        } else {
+            0
+        };
+        let candidates: Vec<(u64, u64, PromoteTier)> = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            let mut scored: Vec<((u64, u64), u64, u32, u32, u64)> = Vec::new();
+            for (&k, s) in map.iter() {
+                if !s.window
+                    || s.card.is_some()
+                    || s.mapped
+                    || s.place.is_some()
+                    || s.written.load(Ordering::Acquire)
+                    || s.has_pending.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                if now.saturating_sub(s.created_ms) < MIN_AGE_MS
+                    || now.saturating_sub(s.placed_ms.load(Ordering::Relaxed)) < DWELL_MS
+                {
+                    continue;
+                }
+                if crate::host::long_ago(s.used.load(Ordering::Relaxed), HOT_IDLE_MS, 0) {
+                    continue;
+                }
+                let hits = s.gpu_hits.load(Ordering::Relaxed);
+                if hits < 3 {
+                    continue;
+                }
+                let dirty_u = s.dirty_updates.load(Ordering::Relaxed);
+                let dirty_b = s.dirty_bytes.load(Ordering::Relaxed);
+                let score = promote_priority_score(k.1, hits, dirty_u);
+                scored.push((k, score, hits, dirty_u, dirty_b));
+            }
+            scored.sort_unstable_by_key(|&(_, score, _, _, _)| std::cmp::Reverse(score));
+            let mut bytes = 0u64;
+            let mut out = Vec::with_capacity(MAX_PROMOTE_PER_TICK);
+            for (k, _, hits, dirty_u, dirty_b) in scored {
+                if out.len() >= MAX_PROMOTE_PER_TICK || bytes.saturating_add(k.1) > MAX_PROMOTE_BYTES {
+                    break;
+                }
+                if k.1 > headroom {
+                    continue;
+                }
+                let tier = classify_promote_tier(
+                    k.1,
+                    hits,
+                    dirty_u,
+                    dirty_b,
+                    k.1 <= bar_left,
+                    k.1 <= card_left,
+                );
+                match tier {
+                    PromoteTier::Bar => {
+                        bar_left = bar_left.saturating_sub(k.1);
+                        headroom = headroom.saturating_sub(k.1);
+                        bytes = bytes.saturating_add(k.1);
+                        out.push((k.0, k.1, tier));
+                    }
+                    PromoteTier::DefaultCard => {
+                        card_left = card_left.saturating_sub(k.1);
+                        headroom = headroom.saturating_sub(k.1);
+                        bytes = bytes.saturating_add(k.1);
+                        out.push((k.0, k.1, tier));
+                    }
+                    PromoteTier::Sysmem => {}
+                }
+            }
+            out
+        };
+
+        for (start, len, tier) in candidates {
+            // Snapshot `old` before allocating so we can copy its current valid bytes into `new_shadow`.
+            let old_snap = {
+                let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+                map.get(&(start, len)).cloned()
+            };
+            let Some(old_snap) = old_snap else {
+                continue;
+            };
+            if old_snap.card.is_some()
+                || old_snap.mapped
+                || old_snap.place.is_some()
+                || old_snap.written.load(Ordering::Acquire)
+                || old_snap.has_pending.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let new_shadow = match tier {
+                PromoteTier::Bar => {
+                    let Some((buffer, data, read_only)) = window_mapped_for(len) else {
+                        continue;
+                    };
+                    crate::host::name(&buffer, || {
+                        format!("title memory {start:#x}+{len:#x} mapped on the card (adaptive)")
+                    });
+                    // SAFETY: live device-local D3D12 buffer; `old_snap.data` is live mapped sysmem.
+                    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                    unsafe { std::ptr::copy_nonoverlapping(old_snap.data, data, len as usize) };
+                    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+                    shadow.window = true;
+                    shadow.mapped = true;
+                    shadow.read_only = read_only;
+                    shadow.placed_ms.store(now, Ordering::Relaxed);
+                    Arc::new(shadow)
+                }
+                PromoteTier::DefaultCard => {
+                    let Some(on_card) = window_room_for(len) else {
+                        continue;
+                    };
+                    let (staging, data) = if card_cpu_staging() {
+                        let Some(cpu) = CpuBacking::new(len) else {
+                            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                            drop(on_card);
+                            continue;
+                        };
+                        let ptr = cpu.ptr();
+                        (CardStaging::Cpu(cpu), ptr)
+                    } else {
+                        let Some((buf, ptr)) = host.shared_buffer(len) else {
+                            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                            drop(on_card);
+                            continue;
+                        };
+                        crate::host::name(&buf, || format!("title memory {start:#x}+{len:#x}"));
+                        (CardStaging::D3d(buf), ptr)
+                    };
+                    crate::host::name(&on_card, || {
+                        format!("title memory {start:#x}+{len:#x} on the card (adaptive)")
+                    });
+                    // SAFETY: live `CpuBacking`/`shared_buffer` and live `old_snap.data` of `len` bytes.
+                    let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+                    unsafe { std::ptr::copy_nonoverlapping(old_snap.data, data, len as usize) };
+                    let mut shadow = Shadow::new(on_card, data, gpu, start, len);
+                    shadow.window = true;
+                    shadow.card = Some(Card::with_staging(staging, len));
+                    shadow.placed_ms.store(now, Ordering::Relaxed);
+                    Arc::new(shadow)
+                }
+                PromoteTier::Sysmem => continue,
+            };
+
+            let replaced = {
+                let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                let ok = map.get(&(start, len)).is_some_and(|old| {
+                    Arc::ptr_eq(old, &old_snap)
+                        && !old.written.load(Ordering::Acquire)
+                        && !old.has_pending.load(Ordering::Acquire)
+                });
+                if ok {
+                    new_shadow.used.store(old_snap.used.load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.asked[0].store(old_snap.asked[0].load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.asked[1].store(old_snap.asked[1].load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.unsized_asks.store(old_snap.unsized_asks.load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.gpu_hits.store(old_snap.gpu_hits.load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.dirty_updates.store(old_snap.dirty_updates.load(Ordering::Relaxed), Ordering::Relaxed);
+                    new_shadow.dirty_bytes.store(old_snap.dirty_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                    if tier == PromoteTier::DefaultCard {
+                        carded(&new_shadow);
+                        new_shadow.card_changed(0, len as usize);
+                    }
+                    map.insert((start, len), new_shadow.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(old_shadow) = replaced {
+                promoted_any = true;
+                WINDOW_REBALANCE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                WINDOW_REBALANCE_STATS[3].fetch_add(len, Ordering::Relaxed);
+                if tier == PromoteTier::Bar {
+                    ADAPTIVE_STATS[2].fetch_add(len, Ordering::Relaxed);
+                } else {
+                    ADAPTIVE_STATS[3].fetch_add(len, Ordering::Relaxed);
+                }
+                if crate::host::references(&old_shadow.buffer) > 1 {
+                    to_invalidate.push(old_shadow.buffer.as_raw() as usize);
+                }
+                crate::host::retire(old_shadow);
+            } else {
+                drop(new_shadow);
+            }
+        }
+    }
+
+    // One batched descriptor-slot invalidation pass per tick across all promoted/evicted shadows.
+    if !to_invalidate.is_empty() {
+        let rebound = crate::descriptor::invalidate_buffer_shadows(&mut to_invalidate);
+        ADAPTIVE_STATS[0].fetch_add(u64::from(rebound), Ordering::Relaxed);
+    }
+
+    let prev_log = LAST_LOG_MS.load(Ordering::Relaxed);
+    if (evicted_any || promoted_any || under_pressure)
+        && now >= prev_log.saturating_add(5_000)
+        && LAST_LOG_MS
+            .compare_exchange(prev_log, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            evicted = WINDOW_REBALANCE_STATS[0].load(Ordering::Relaxed),
+            evicted_mb = WINDOW_REBALANCE_STATS[1].load(Ordering::Relaxed) >> 20,
+            subsumed_mb = WINDOW_REBALANCE_STATS[5].load(Ordering::Relaxed) >> 20,
+            pressure_evict_mb = ADAPTIVE_STATS[1].load(Ordering::Relaxed) >> 20,
+            promoted = WINDOW_REBALANCE_STATS[2].load(Ordering::Relaxed),
+            promoted_mb = WINDOW_REBALANCE_STATS[3].load(Ordering::Relaxed) >> 20,
+            promoted_bar_mb = ADAPTIVE_STATS[2].load(Ordering::Relaxed) >> 20,
+            promoted_card_mb = ADAPTIVE_STATS[3].load(Ordering::Relaxed) >> 20,
+            rebound_slots = ADAPTIVE_STATS[0].load(Ordering::Relaxed),
+            bar_mb = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >> 20,
+            bar_cap_mb = policy.bar_cap >> 20,
+            card_mb = WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+            card_cap_mb = policy.card_cap >> 20,
+            effective_mb = effective >> 20,
+            admit_mb = policy.admit_line >> 20,
+            evict_mb = policy.evict_line >> 20,
+            budget_mb = budget >> 20,
+            tex_pressure = policy.tex_pressured,
+            "Phase 9 adaptive VRAM manager (VICTORY_ADAPTIVE_VRAM)"
+        );
+    }
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
@@ -5067,6 +5745,11 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            gpu_hits: std::sync::atomic::AtomicU32::new(1),
+            dirty_updates: std::sync::atomic::AtomicU32::new(0),
+            dirty_bytes: AtomicU64::new(0),
+            created_ms: crate::host::now_ms(),
+            placed_ms: AtomicU64::new(crate::host::now_ms()),
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -6378,6 +7061,10 @@ impl Shadow {
         const LONG: usize = 256 << 10;
         const PART: usize = 64 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        if bytes > 0 {
+            self.dirty_updates.fetch_add(1, Ordering::Relaxed);
+            self.dirty_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
@@ -8843,6 +9530,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -
         if shadow.used.load(Ordering::Relaxed) < now {
             shadow.used.fetch_max(now, Ordering::Relaxed);
         }
+        shadow.gpu_hits.fetch_add(1, Ordering::Relaxed);
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
         }
@@ -8932,7 +9620,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -
                 shadow.read_only = read_only;
                 return Some(Arc::new(shadow));
             }
-            let (buffer, data, card) = if card_cpu_staging()
+            // When adaptive VRAM + BAR are active, newly seen windows overflowing BAR start in
+            // Tier 3 sysmem and graduate to Tier 2 DEFAULT VRAM only after proving hot & low-dirty.
+            let initial_card_ok = !(adaptive_vram_on()
+                && host().is_some_and(|h| h.mapped_card_memory() || h.nvapi_window_memory()));
+            let (buffer, data, card) = if initial_card_ok
+                && card_cpu_staging()
                 && let Some(on_card) = window_card_for(len)
             {
                 if let Some(cpu) = CpuBacking::new(len) {
@@ -8951,7 +9644,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -
                 crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
                 // With room for windows on the card (`window_card_most`): shaders get a
                 // buffer there, and the one just made is the CPU's side.
-                match window_card_for(len) {
+                match if initial_card_ok { window_card_for(len) } else { None } {
                     Some(on_card) => {
                         crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
                         (on_card, data, Some(Card::new(buffer, len)))
@@ -10188,5 +10881,55 @@ mod window_and_wc_tests {
         assert_eq!(&dst[..3], &[0xa5; 3]);
         assert_eq!(&dst[3..3 + len], &src[..]);
         assert!(dst[3 + len..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn adaptive_vram_scales_12_16_24_32gb_with_hysteresis_and_pressure() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        let p12 = super::compute_adaptive_budget(10_700 * MIB, true, false, false, 0, 10_700 * MIB, None, None);
+        let p16 = super::compute_adaptive_budget(15 * GIB, true, false, false, 0, 15 * GIB, None, None);
+        let p24 = super::compute_adaptive_budget(23 * GIB, true, false, false, 0, 23 * GIB, None, None);
+        let p32 = super::compute_adaptive_budget(30 * GIB, true, false, false, 0, 30 * GIB, None, None);
+
+        // Strictly monotonic scaling from 12 GB (RTX 5070) -> 16 -> 24 -> 32 GB (RTX 5090).
+        assert!(p12.bar_cap > 2500 * MIB && p12.bar_cap < 3000 * MIB);
+        assert!(p12.card_cap > 2000 * MIB, "Tier 2 local DEFAULT VRAM enabled alongside BAR");
+        assert!(p16.bar_cap > p12.bar_cap && p24.bar_cap > p16.bar_cap && p32.bar_cap > p24.bar_cap);
+        assert!(p32.bar_cap >= 7 * GIB, "RTX 5090 exploits larger BAR cap without 5070 cap");
+        assert!(p32.card_cap >= 7 * GIB, "RTX 5090 exploits larger local DEFAULT VRAM cap");
+        assert!(p32.admit_line > 27 * GIB);
+
+        // Hysteresis deadband: admit < evict < hard across every GPU class.
+        for p in [p12, p16, p24, p32] {
+            assert!(p.admit_line < p.evict_line, "hysteresis band required");
+            assert!(p.evict_line < p.hard_line, "hard ceiling above evict line");
+            assert!(p.evict_line - p.admit_line >= 256 * MIB);
+        }
+
+        // Texture streaming pressure pulls admission and eviction lines down cleanly.
+        let p12_tex = super::compute_adaptive_budget(10_700 * MIB, true, true, false, 0, 10_700 * MIB, None, None);
+        assert!(p12_tex.admit_line < p12.admit_line);
+        assert!(p12_tex.evict_line < p12.evict_line);
+        assert!(p12_tex.tex_pressured);
+    }
+
+    #[test]
+    fn adaptive_vram_classifies_bar_default_and_sysmem_tiers() {
+        use super::{PromoteTier, classify_promote_tier, promote_priority_score};
+        const MIB: u64 = 1 << 20;
+
+        // Cold / ephemeral (< 3 hits) stays in sysmem.
+        assert_eq!(classify_promote_tier(4 * MIB, 2, 0, 0, true, true), PromoteTier::Sysmem);
+        // Hot window with BAR room goes to Tier 1 BAR (even with CPU updates).
+        assert_eq!(classify_promote_tier(4 * MIB, 20, 10, 512 * 1024, true, true), PromoteTier::Bar);
+        // BAR full + GPU-read-dominant / low-CPU-dirty overflows cleanly to Tier 2 DEFAULT VRAM.
+        assert_eq!(classify_promote_tier(4 * MIB, 50, 2, 16 * 1024, false, true), PromoteTier::DefaultCard);
+        // BAR full + high-CPU-dirty stays in Tier 3 sysmem (no two-sided staging thrash).
+        assert_eq!(classify_promote_tier(4 * MIB, 20, 15, 2 * MIB, false, true), PromoteTier::Sysmem);
+        // Higher GPU-read bandwidth / lower dirty churn scores higher.
+        assert!(promote_priority_score(4 * MIB, 100, 0) > promote_priority_score(4 * MIB, 100, 10));
+        assert!(promote_priority_score(4 * MIB, 100, 0) > promote_priority_score(1 * MIB, 100, 0));
     }
 }

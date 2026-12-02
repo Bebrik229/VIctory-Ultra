@@ -3987,6 +3987,49 @@ impl HostHeap {
         self.buffers.all(|_| true)
     }
 
+    /// Invalidates any shader-visible title buffer slots currently holding any raw pointer
+    /// in sorted `old_raws` (`ID3D12Resource::as_raw() as usize`), scanning `buffer_slots()`
+    /// ONCE per rebalance tick instead of once per shadow (`try_lock` only, zero deadlock risk).
+    pub(crate) fn invalidate_buffer_shadows(&self, old_raws: &[usize]) -> u32 {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        use windows::core::Interface;
+        if self.sampler || old_raws.is_empty() {
+            return 0;
+        }
+        let mut invalidated = 0u32;
+        for index in self.buffer_slots() {
+            if !self.made.has_kept(index) {
+                continue;
+            }
+            let Some(SlotTarget::Title { phys }) = self.resolve_for_read(index) else {
+                continue;
+            };
+            let Some(slot) = self.kept.get(phys as usize) else {
+                continue;
+            };
+            let Some(_guard) = self.made.try_lock(index) else {
+                continue;
+            };
+            let matches = match slot.try_lock() {
+                Ok(g) => g
+                    .as_ref()
+                    .is_some_and(|r| old_raws.binary_search(&(r.as_raw() as usize)).is_ok()),
+                Err(_) => false,
+            };
+            if matches {
+                if let Some(meta) = self.made.slot(index) {
+                    meta.quick.store(0, Release);
+                    meta.later_null.store(0, Release);
+                    let _ = meta.made.load(Acquire);
+                    meta.made.store(0, Release);
+                }
+                self.changed.put(index);
+                invalidated += 1;
+            }
+        }
+        invalidated
+    }
+
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {

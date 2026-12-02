@@ -429,6 +429,28 @@ impl Drop for SyncedHeaps {
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
+/// Invalidates shader-visible descriptor heap buffer slots referencing any resource
+/// pointer in `old_raws` in a single pass per heap (`VICTORY_ADAPTIVE_VRAM`).
+#[cfg(windows)]
+pub(crate) fn invalidate_buffer_shadows(old_raws: &mut Vec<usize>) -> u32 {
+    old_raws.retain(|&r| r != 0);
+    if old_raws.is_empty() {
+        return 0;
+    }
+    old_raws.sort_unstable();
+    old_raws.dedup();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0u32;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered shader-visible heaps remain live until dropped/unregistered.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            total += host.invalidate_buffer_shadows(old_raws);
+        }
+    }
+    total
+}
+
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
