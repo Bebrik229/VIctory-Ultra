@@ -549,6 +549,22 @@ pub fn opt_p6b_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P6B").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_OPT_P7C` (default on unless `0`): bit-exact Blackwell shader compiler
+/// passes: `(a == 0.0) || (b == 0.0)` predicate-chained `legacy_mul` guards with
+/// O(N) memoized finiteness/non-zero propagation, paired-Wave64 `WaveAllTrue(!a && !b)`
+/// -> `!WaveAnyTrue(a || b)` polarity inversion + tiny pure-ALU wave-guard flattening,
+/// pre-UAV-write dominator-scoped SRV load GVN, empty-block CFG simplification +
+/// correlated-branch jump threading, and WaveReadLaneAt(FirstbitLo(Ballot(true))) /
+/// thread-id range peepholes.
+pub fn opt_p7c_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_P7C.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P7C").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -563,6 +579,7 @@ thread_local! {
     pub(crate) static TEST_OPT_MESH_HOIST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_SINK_INPUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P6B: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_P7C: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant

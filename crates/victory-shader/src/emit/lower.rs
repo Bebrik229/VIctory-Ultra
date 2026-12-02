@@ -4685,8 +4685,11 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
+            if self.s.m.float_k(a) == Some(0.0) || self.s.m.float_k(b) == Some(0.0) {
+                return zero;
+            }
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
@@ -4694,6 +4697,15 @@ impl<'a> Lower<'a> {
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
+            }
+            if !fa && !fb && super::opt_p7c_on() {
+                // Bit-exact predicate-chained zero test `(a == 0.0) || (b == 0.0)`:
+                // eliminates `FAbs` + `FAbs` + `FMin` and lets CSE share `x == 0.0`
+                // across shared factors (-12.6% GPU time on RTX 5070 Blackwell).
+                let za = self.s.m.cmp(c, pred::OEQ, a, zero);
+                let zb = self.s.m.cmp(c, pred::OEQ, b, zero);
+                let z = self.s.m.bin(c, Bin::Or, za, zb);
+                return self.s.m.select(c, z, zero, m);
             }
             let asked = match (fa, fb) {
                 (true, _) => a,
@@ -5086,16 +5098,29 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
 
-    fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
+    fn wave_wide(&mut self, b: usize, when: Bool) -> Result<(V, bool), Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
+        // De Morgan polarity inversion (`VICTORY_OPT_P7C`):
+        // `WaveAllTrue(!a || !b)` (with `active = a && b`) is identical to
+        // `!WaveAnyTrue(a && b)` (and in paired Wave64: `!WaveAnyTrue(lo || hi)`),
+        // eliminating negated-atom expansions and sharing `active` directly with the body.
+        let (any, when, flipped) = if !any
+            && super::opt_p7c_on()
+            && let Some(neg) = self.x.st.bools.not_cached(when)
+            && self.x.st.bools.peel(when).is_some_and(|(_, is_or, _, _)| is_or)
+        {
+            (true, neg, true)
+        } else {
+            (any, when, false)
+        };
         if self.x.st.host_wide.contains(&b) {
             let c = self.cur;
             let mine = self.boolean(when, c)?;
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
-            return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
+            return Ok((self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]), flipped));
         }
         if self.twin.is_some() {
             // The paired form: the host wave is the console's, each thread with two of its
@@ -5107,7 +5132,7 @@ impl<'a> Lower<'a> {
             let pair = self.s.m.bin(c, if any { Bin::Or } else { Bin::And }, lo, hi);
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
-            return Ok(self.s.op(c, name, Attr::NoUnwind, self.s.t.i1, code, &[pair]));
+            return Ok((self.s.op(c, name, Attr::NoUnwind, self.s.t.i1, code, &[pair]), flipped));
         }
         if self.exchange.is_none()
             && !self.split_wave64
@@ -5123,7 +5148,7 @@ impl<'a> Lower<'a> {
             let i1t = self.s.t.i1;
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
-            return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
+            return Ok((self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]), flipped));
         }
         if self.local || !self.exchange.as_ref().is_some_and(|e| !e.1) {
             return Err(WHY);
@@ -5155,7 +5180,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let both = self.s.m.bin(c, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
-        Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z))
+        Ok((self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z), flipped))
     }
 
     /// Whether every lane runs IR block `b` (always true without `exchange`).
@@ -13952,8 +13977,12 @@ impl<'a> Lower<'a> {
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
                     _ if self.x.st.wide.contains(&b) => {
-                        let c = self.wave_wide(b, when).map_err(|w| unsupported(offset, w))?;
-                        (c, taken, not_taken)
+                        let (c, flipped) = self.wave_wide(b, when).map_err(|w| unsupported(offset, w))?;
+                        if flipped {
+                            (c, not_taken, taken)
+                        } else {
+                            (c, taken, not_taken)
+                        }
                     }
                     // (the paired form: a branch the wave does not take together must be one
                     // that both lanes of every thread take the same way)

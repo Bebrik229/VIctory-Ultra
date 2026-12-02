@@ -366,6 +366,65 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 
 - `p7b-ab1` ran `-0.3 ms` faster `prep_ms` (`19.0 vs 19.3 ms`) despite `+355` more draws/frame (`6,225 vs 5,870`), cut PCIe `rx` to **`7,008 MB/s`** (`-15.7%` vs `p7-base-ab1`), and cleanly guarded **`422 MB`** of cold write-watched memory with zero visual defects (`p7b-ab1.png` `1,720,195 B`).
 
+---
+
+## 15. Batch P7c (2026-12-02) — Blackwell Shader Compiler Passes (`VICTORY_OPT_P7C`, Hardware-Measured Microbenchmarks & `lds_subtract` Fix)
+
+### RTX 5070 Blackwell Hardware Microbenchmarks (`bench_p7c_blackwell_hw_gpu`, `opt.rs`)
+1. **`legacy_mul` lowering (`4x4` shared factors × 256 iters, `4096x64` threads, 100% bit-exact parity across `+0.0, -0.0, +Inf, -Inf, qNaN, normal`):**
+   - `A_fmin_fabs (FMin(FAbs(a), FAbs(b)) == 0.0)`: `348.64 us`
+   - **`B_or_oeq ((a == 0.0) || (b == 0.0) predicate chain + CSE)`**: **`304.70 us` (`-12.6%` GPU time / `+14.4%` faster, 100% bit-exact!)**
+   - `C_nested_select`: `304.74 us` (identical Blackwell SASS)
+   - `D_plain_mul (guard proven dead via FloatBounds)`: `142.37 us` (**`2.45x` faster** per eliminated guard!)
+2. **`rawBufferLoad` vectorization (`4x Load1 align=4` vs `1x Load4 align=4/16`, all 4 dwords live, `4096x64` threads × 256 iters):**
+   - Constant offsets: `245.02 us` vs `244.99 us` (**0.00% gain** — Blackwell DXIL->SASS already merges adjacent scalar loads into `LDG.E.128`).
+   - Dynamic offsets: `985.63 us` vs `998.85 us` (`align=4`, **-1.3% SLOWER**) / `984.13 us` (`align=16`).
+   - **Decision:** **DROPPED `rawBufferLoad` vectorization.**
+
+### Implemented in Batch P7c (`VICTORY_OPT_P7C`, default ON unless `"0"`, Original Architectural Implementations, GPL-3.0-or-later)
+- `crates/victory-shader/src/emit/mod.rs` & `crates/victory-gpu/src/shader_cache.rs`: added `opt_p7c_on()` + `TEST_OPT_P7C` + boolean cache keying (`VICTORY_OPT_P7C=1`/`=0`).
+- `crates/victory-shader/src/emit/lower.rs`:
+  1. `legacy_mul`: under `rdna::LEGACY && opt_p7c_on()`, emits `(a == 0.0) || (b == 0.0)` (with immediate constant `0.0` fast-return) instead of `FMin(FAbs(a), FAbs(b)) == 0.0`.
+  2. `wave_wide`: De Morgan polarity inversion of `WaveAllTrue(!a || !b)` -> `(!)WaveAnyTrue(a && b)` (and paired Wave64 `!WaveAnyTrue(lo || hi)`), eliminating 7 ALU + 2 duplicate `icmp` ops per `WaveAllTrue` guard across `CS_ShadowRenderTiled`.
+- `crates/victory-shader/src/emit/bitcode/opt.rs`:
+  1. Unified `classify_legacy_mul_guard` supporting both `FMin(FAbs, FAbs) == 0.0`, `(a == 0.0) || (b == 0.0)`, and one-sided `x == 0.0`.
+  2. **Pre-UAV-write dominator-scoped SRV load GVN** (`merge_with`): forward reachability fixed-point `uav_written_before[b]` + intra-block `saw_uav_write` allows read-only SRV loads (`rawBufferLoad`/`bufferLoad`/`textureLoad`/`sampleLevel`/`sampleCmpLevelZero`/`sampleGrad` on `kind & 0x1000 == 0 && kind & 0xFF in 1..=12`, excluding implicit-derivative `sample`) to reuse dominating loads across blocks before any UAV store/atomic/UAV-barrier can reach them.
+- `crates/victory-shader/src/emit/bitcode/mesh_hoist.rs`:
+  1. **`lds_subtract` regression fix (`fold_mesh_count_ranges:423`):** only fold `WaveReadLaneFirst` when a dynamic operand collapsed to a constant (`arg != args[1]`), preserving literal `WaveReadLaneFirst(-1)` NVIDIA-compiler barriers emitted by `lds_subtract` (fixes `E_OUTOFMEMORY` in `valu_tests::lds_subtractions_get_a_pipeline_and_stay_atomic`).
+  2. Extended `fold_mesh_count_ranges`: `ThreadIdInGroup(axis)` + `WaveGetLaneIndex` bounds + `Bin::And` known-zero/no-op bitmask folds.
+  3. **O(N) memoized `FloatBounds`** (2 topological sweeps over `tree.order`: arbitrary DAG depth, `Sqrt`, `Rsqrt`, `Exp`, `SDiv`/`fdiv`, `FMax`, `FMin`, `FMad`, `Dot2/3/4`, `Select`, `Bitcast` through `i32`, acyclic `Phi` — excludes cyclic loop PHIs).
+  4. `p7c_peepholes`: `WaveReadLaneAt(v, FirstbitLo(WaveActiveBallot(true).x)) -> WaveReadLaneFirst(v)`, clamped split `add(select(x < K, 0, x - K), UMin(x, K)) -> x`, and `bitcast(select(c, bitcast(a), bitcast(b))) -> select(c, a, b)`.
+  5. `simplify_cfg_empty_blocks`: batched non-overlapping `CondBr(c, J, J)` folding, single-pred empty trampoline bypass (preserving loop headers), and straight-line block merging.
+  6. `thread_correlated_branches`: jump-threading empty conditional joins when dominating branch facts prove the condition and no PHI use is reachable without re-entering the join.
+  7. `flatten_tiny_wave_guards`: bottom-up flattening of tiny pure lane-local `WaveAllTrue`/`WaveAnyTrue` blocks (`<= 64` int/bool ops or `<= 16` general pure ops) ONLY when symbolic evaluation proves every join PHI matches `v_skip`.
+
+### Offline Verification & 25 Hot GTA VI Shaders (`.p6b.ll -> .p7c.ll`, 25/25 `dxil.dll` VALID, 3,668/3,668 Warmed `warm-bad.txt = 0 B`)
+- Unit & RTX 5070 hardware GPU parity tests: `mesh_hoist::` (10/10 ok), `opt::tests::` incl. `p7c_pre_uav_srv_gvn_reuses_across_blocks_and_stops_after_uav_write` & `dxil_opt_hw_gpu_bit_exact_parity_and_validation`, `lds_sub_tests::`, `valu_tests::lds_subtractions_get_a_pipeline_and_stay_atomic`, `p4_tests::`, `wave64_tests::`, `the_passes_compute_what_they_did_without_them_on_the_card`: **ALL PASSED**.
+- Aggregate 25 hot GTA VI shaders:
+  - Instructions: **`271,895 -> 257,456` (`-14,439` / `-5.3%`)** (`compute_922e1d0e -3,467`, `compute_be6ce5d8 -2,920`, `compute_0a5ecfee -1,073`, `compute_5cf00dc3 -812`, `pixel_2af15279 -663`, `pixel_b3d05023 -630`, `pixel_1cd9bc63 -596`, `pixel_19acd330 -570`, `mesh_ff2afa5e -520`).
+  - Basic blocks: **`6,419 -> 4,223` (`-2,196` / `-34.2%`)**; empty trampolines **`2,253 -> 195` (`-91.3%`)**.
+  - `FMin`: **`8,569 -> 1,223` (`-85.7%`)**; `FAbs`: **`12,406 -> 2,606` (`-79.0%`)**; `WaveAllTrue`: `835 -> 216`, `WaveAnyTrue`: `10 -> 601`.
+  - Cross-block duplicate `rawBufferLoad`s eliminated: **`3,183 -> 3,055` (`-128`)** (`922e1d0e -38`, `be6ce5d8 -38`, `1cd9bc63 -23`).
+  - Warmed NVIDIA Blackwell SASS library (`cache-p7c\pipelines\host-pipelines-sdk619.bin`, 3,668/3,668 pipelines, `warm-bad.txt = 0 B`, exact `run-bench.ps1` shader env): **`176.6 MB -> 171.6 MB` (`-5.0 MB` smaller Blackwell SASS)**.
+
+### Controlled Native 1440p Lossless A/B & Per-Shader GPU Timer Verification (RTX 5070 12 GB, `Scale=1.0`, `Settle=35, Measure=45`, `q=0`, `exit=0`, `rustc=0`, ALL PNGs visually verified 100% lossless)
+| Run | Config | FPS avg (min–max) | p50 ms (min) | 1% low | gpu busy | idle ms | prep ms | cb ms | draws/f | pwr / mem% | fb / sh MB | rx PCIe MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `p7-base-ab1` | P6b (`8cb4717d`, `ACTIVEWIN=1`) | 26.35 (25.46–26.80) | 36.7 (35.8) | 11.8 | 96.5% | 1.3 | 18.2 | 9.0 | 6,009 | 144 W / 15.0% | 11,203 / 5,710 | 8,316 |
+| `p7a-fix-ab1` | + P7a (`2ee1ff72`) | 27.13 (26.71–27.77) | 35.6 (34.6) | 12.5 | 95.9% | 1.5 | 19.3 | 9.0 | 5,870 | 143 W / 15.0% | 11,117 / 5,738 | 7,550 |
+| `p7b-ab1` | + P7b (`60ae8bc0`) | 26.70 (25.77–27.55) | 36.5 (35.0) | 12.1 | 91.7% | 3.1 | 19.0 | 9.4 | 6,225 | 142 W / 14.6% | 11,234 / 5,949 | 7,008 |
+| **`p7c-ab2`** | **+ P7c (`cache-p7c`, `OPT_P7C=1`)** | **28.16 (27.30–28.83)** | **34.3 (33.7)** | **11.9 (peak 15.6)** | **96.4%** | **1.3** | **17.5** | **8.1** | **5,667** | **145 W / 14.5%** | **11,107 / 5,308** | **8,201** |
+| `p6-prof-pt7` | P6b + `VICTORY_OUR_PASS_TIMING=7` | 23.32 (22.81–23.90) | 41.4 (40.6) | 9.6 | 96.9% | 1.3 | 15.4 | 7.0 | 6,023 | 131 W / 11.6% | 11,127 / 6,605 | 6,936 |
+| **`p7c-prof2-pt7`** | **P7c + `VICTORY_OUR_PASS_TIMING=7`** | **24.72 (23.89–25.11)** | **39.4 (38.4)** | **10.9** | **97.7%** | **0.9** | **14.6** | **6.9** | **6,079** | **135 W / 13.0%** | **10,976 / 6,154** | **6,541** |
+
+- **Net P7a+P7b+P7c gain vs `p7-base-ab1`:** **`+1.81 fps` (`+6.9%`)**, **`-2.4 ms` `p50` (`36.7 -> 34.3 ms`, min `33.7 ms`)**, **`-0.7 ms` `prep`**, **`-0.9 ms` `cb`**, **`-402 MB` shared VRAM spill**; PNG `p7c-ab2.png` (`1,740,274 B`) and `p7c-prof2-pt7.png` (`1,729,014 B`) both visually verified 100% lossless.
+- **Per-shader GPU timer wins (`p6-prof-pt7 -> p7c-prof2-pt7`, `+96` more draws, `+20` more dispatches):**
+  - Total GPU card time: **`41.49 ms -> 38.50 ms` (`-2.99 ms` / `-7.2%`)**.
+  - Title draws (`6,091 vs 5,995`): **`18.23 ms -> 16.67–16.95 ms` (`-1.42 ms` / `-7.8%`)** — `0a2ea81c+19acd330 -46.6%` (`1.177 -> 0.629 ms`), `29f7805f+19acd330 -47.6%` (`0.659 -> 0.345 ms`), `867e5203+8866d7d1 -34.1%`, `3b408d7e+c5d4ff74 -17.8%`, `c98d45f9 -15.3%`.
+  - Title compute (`1,893 vs 1,873`): **`15.62 ms -> 14.97 ms` (`-0.65 ms` / `-4.2%`)** — `8bbcbda6 -54.4%` (`0.353 -> 0.161 ms`), `3b471c12 -38.4%`, `e4a9f58e -37.1%`, `2f03a2df -35.5%`, `940c2635 -19.9%`, `5cf00dc3 -19.2%`, `117143a2 -17.0%`, `0a5ecfee -12.0%`, `f0c91b4d -11.0%`, `34fb51b8 -8.5%`.
+- **Warm-cache hygiene lesson:** `victory.exe warm` MUST be invoked with the exact `run-bench.ps1` shader-keying env vars (`VICTORY_SLOT_REMAP=1`, `VICTORY_FAST_WAVE_BASE=0`, `VICTORY_BVH_MISS=1`, `VICTORY_BVH_NO_HIT=1`, `VICTORY_PROBE_RAYS=1`, `VICTORY_NAN_SCRUB=1`, `VICTORY_PORT_CBV=0`, `VICTORY_LIBRARY_STATIC_SAMPLERS=1`, `VICTORY_E5_ALPHA_ONE=1`, `VICTORY_CAST_E5=0`, `VICTORY_HEAP_BANKS=3`); warming without them caused `p7c-ab1` to miss 3,606/3,668 pipelines (`q=2008`, rejected & re-run as `p7c-ab2` with `q=0`).
+
+
 
 
 

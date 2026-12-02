@@ -457,7 +457,7 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
-        self.optimise_inner(passes, None, false, false, false, false, false);
+        self.optimise_inner(passes, None, false, false, false, false, false, false);
     }
 
     /// Runs the clean-up passes named in `passes` plus the bit-exact 64-bit
@@ -472,9 +472,11 @@ impl Module {
             crate::emit::opt_mesh_hoist_on(),
             crate::emit::opt_sink_inputs_on(),
             crate::emit::opt_p6b_on(),
+            crate::emit::opt_p7c_on(),
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn optimise_inner(
         &mut self,
         passes: u32,
@@ -484,6 +486,7 @@ impl Module {
         mesh_hoist: bool,
         sink_inputs: bool,
         opt_p6b: bool,
+        opt_p7c: bool,
     ) {
         if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
             if narrow64_bits && passes & DEAD != 0 {
@@ -496,18 +499,23 @@ impl Module {
             for _ in 0..4 {
                 let mut changed = false;
                 if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
-                    changed |= self.merge_with(passes, narrow64_bits);
+                    changed |= self.merge_with(passes, narrow64_bits, opt_p7c);
                 }
                 if narrow64_bits && passes & FOLD != 0 && self.narrow64_truncs() {
                     changed = true;
                 }
-                if mesh_hoist && passes & FOLD != 0 && self.fold_mesh_count_ranges(threads) {
+                if mesh_hoist && passes & FOLD != 0 && self.fold_mesh_count_ranges(threads, opt_p7c) {
                     changed = true;
                 }
                 if opt_p6b && passes & FOLD != 0 {
                     changed |= self.p6b_peepholes();
-                    changed |= self.simplify_legacy_mul_guards();
+                    changed |= self.simplify_legacy_mul_guards(opt_p7c);
                     changed |= self.fuse_same_cond_diamonds();
+                }
+                if opt_p7c && passes & FOLD != 0 {
+                    changed |= self.p7c_peepholes();
+                    changed |= self.thread_correlated_branches();
+                    changed |= self.flatten_tiny_wave_guards();
                 }
                 if passes & (FOLD | FACTS) == (FOLD | FACTS) {
                     changed |= self.forward_guards();
@@ -517,6 +525,9 @@ impl Module {
                 }
                 if passes & LICM != 0 {
                     changed |= self.licm();
+                }
+                if opt_p7c && passes & FOLD != 0 {
+                    changed |= self.simplify_cfg_empty_blocks();
                 }
                 if narrow64_bits && passes & DEAD != 0 && changed {
                     self.drop_dead_insts();
@@ -533,6 +544,9 @@ impl Module {
             if passes & DEAD != 0 {
                 self.drop_dead_insts();
             }
+        }
+        if opt_p7c && passes & FOLD != 0 && self.simplify_cfg_empty_blocks() && passes & DEAD != 0 {
+            self.drop_dead_insts();
         }
         if passes & DEAD != 0 {
             self.drop_dead_insts();
@@ -1569,23 +1583,11 @@ impl Module {
                     && self.float_k(t).is_some_and(|k| k.to_bits() == 0)
                     && let V::Inst(mi) = f
                     && let Op::Bin(Bin::Mul, ma, mb) = self.insts[mi as usize].op
-                    && let V::Inst(ci) = c
-                    && let Op::Cmp(pred::OEQ, ca, cb) = self.insts[ci as usize].op
+                    && self.classify_legacy_mul_guard(c, ma, mb).is_some()
+                    && (ma == mb
+                        || (self.bounded(ma, 12).is_some() && self.bounded(mb, 12).is_some()))
                 {
-                    let asked = if self.float_k(cb) == Some(0.0) {
-                        Some(ca)
-                    } else if self.float_k(ca) == Some(0.0) {
-                        Some(cb)
-                    } else {
-                        None
-                    };
-                    if let Some(asked) = asked
-                        && self.is_legacy_mul_zero_guard(asked, ma, mb)
-                        && (ma == mb
-                            || (self.bounded(ma, 12).is_some() && self.bounded(mb, 12).is_some()))
-                    {
-                        return Some(f);
-                    }
+                    return Some(f);
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -1651,7 +1653,64 @@ impl Module {
         }
     }
 
+    /// Classifies a `legacy_mul` zero-guard condition on `ma * mb`:
+    /// - `Some(Some(factor))`: one-sided guard (`factor == 0.0` or `FAbs(factor) == 0.0`).
+    /// - `Some(None)`: two-sided guard (`FMin(FAbs(ma), FAbs(mb)) == 0.0` OR `(ma == 0.0) || (mb == 0.0)`).
+    pub(super) fn classify_legacy_mul_guard(&self, cond: V, ma: V, mb: V) -> Option<Option<V>> {
+        let strip_abs = |v: V| -> V {
+            if let V::Inst(i) = v
+                && let Op::Call(_, args) = &self.insts[i as usize].op
+                && let [op, x] = args.as_slice()
+                && self.int_k(*op) == Some((32, 6))
+            {
+                return *x;
+            }
+            v
+        };
+        let oeq_zero_operand = |v: V| -> Option<V> {
+            let V::Inst(ci) = v else { return None };
+            let Op::Cmp(pred::OEQ, ca, cb) = self.insts[ci as usize].op else {
+                return None;
+            };
+            if self.float_k(cb) == Some(0.0) {
+                Some(ca)
+            } else if self.float_k(ca) == Some(0.0) {
+                Some(cb)
+            } else {
+                None
+            }
+        };
+        if let Some(asked) = oeq_zero_operand(cond) {
+            let s = strip_abs(asked);
+            if s == ma || s == mb {
+                return Some(Some(s));
+            }
+            if let V::Inst(i) = asked
+                && let Op::Call(_, args) = &self.insts[i as usize].op
+                && let [op, x, y] = args.as_slice()
+                && self.int_k(*op) == Some((32, 36))
+            {
+                let (sx, sy) = (strip_abs(*x), strip_abs(*y));
+                if (sx == ma && sy == mb) || (sx == mb && sy == ma) {
+                    return Some(None);
+                }
+            }
+            return None;
+        }
+        if let V::Inst(oi) = cond
+            && let Op::Bin(Bin::Or, a, b) = self.insts[oi as usize].op
+            && let (Some(xa), Some(xb)) = (oeq_zero_operand(a), oeq_zero_operand(b))
+        {
+            let (sa, sb) = (strip_abs(xa), strip_abs(xb));
+            if (sa == ma && sb == mb) || (sa == mb && sb == ma) {
+                return Some(None);
+            }
+        }
+        None
+    }
+
     /// Whether `asked == 0.0` implies at least one factor of `ma * mb` is zero.
+    #[allow(dead_code)]
     pub(super) fn is_legacy_mul_zero_guard(&self, asked: V, ma: V, mb: V) -> bool {
         let strip_abs = |v: V| -> V {
             if let V::Inst(i) = v
@@ -2126,12 +2185,71 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
     /// over the dominator tree. Returns whether anything changed.
-    fn merge_with(&mut self, passes: u32, narrow64_bits: bool) -> bool {
+    fn merge_with(&mut self, passes: u32, narrow64_bits: bool, opt_p7c: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        // Forward reachability of UAV stores/atomics/UAV-barriers (`VICTORY_OPT_P7C`):
+        // along any block where no path from entry can have written resource memory
+        // yet, read-only SRV loads (`rawBufferLoad`/`bufferLoad`/`textureLoad`/
+        // `sampleLevel`/`sampleGrad`) are immutable and eligible for dominator-scoped GVN.
+        let uav_written_before = if opt_p7c && passes & LOADS != 0 {
+            let n = self.blocks.len();
+            let mut blk_writes = vec![false; n];
+            for &b in &tree.order {
+                for &id in &self.blocks[b].body {
+                    if let Op::Call(f, ref args) = self.insts[id as usize].op
+                        && effects[f as usize] == Effect::Writes
+                    {
+                        let touches = match write_kind(&self.funcs[f as usize]) {
+                            WriteKind::ResourceMemory => true,
+                            WriteKind::OutputOnly => false,
+                            WriteKind::Barrier => {
+                                let mode = if args.len() == 2
+                                    && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
+                                {
+                                    self.int_k(args[1]).map(|(_, m)| m)
+                                } else {
+                                    None
+                                };
+                                mode.is_none_or(|m| m & (1 | 2 | 4) != 0)
+                            }
+                            WriteKind::All => {
+                                let name = self.funcs[f as usize]
+                                    .name
+                                    .strip_prefix("dx.op.")
+                                    .unwrap_or(&self.funcs[f as usize].name);
+                                name != "discard"
+                            }
+                        };
+                        if touches {
+                            blk_writes[b] = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut before = vec![false; n];
+            let mut dirty = true;
+            while dirty {
+                dirty = false;
+                for &b in &tree.order {
+                    if before[b] || blk_writes[b] {
+                        for &s in successors(self.blocks[b].term).iter() {
+                            if !before[s] {
+                                before[s] = true;
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            before
+        } else {
+            Vec::new()
+        };
         let escaped = self.escaped_globals(&tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut kb: Vec<(u64, u64)> = if narrow64_bits {
@@ -2248,6 +2366,7 @@ impl Module {
                 PrivateVals::default()
             };
             let mut barriers = BarrierState::default();
+            let mut saw_uav_write = !uav_written_before.is_empty() && uav_written_before[b];
             let mut dropped_kept = false;
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
@@ -2553,12 +2672,18 @@ impl Module {
                             if passes & LOADS != 0
                                 && let Some(key) = self.key(i)
                             {
-                                if crate::emit::speed::on(crate::emit::speed::HOIST)
-                                    && self.is_host_table_load(f, &args)
+                                let dom_srv = opt_p7c
+                                    && !saw_uav_write
+                                    && self.is_readonly_srv_load(f, &args);
+                                if (crate::emit::speed::on(crate::emit::speed::HOIST)
+                                    && self.is_host_table_load(f, &args))
+                                    || dom_srv
                                 {
                                     if let Some(&first) = known.get(&key) {
                                         repl[i as usize] = Some(first);
-                                        crate::emit::speed::count(crate::emit::speed::HOIST);
+                                        if !dom_srv {
+                                            crate::emit::speed::count(crate::emit::speed::HOIST);
+                                        }
                                         changed = true;
                                         continue;
                                     }
@@ -2691,6 +2816,7 @@ impl Module {
                                     }
                                     if touches_uav {
                                         read_mem.clear();
+                                        saw_uav_write = true;
                                     }
                                 }
                             }
@@ -2699,6 +2825,7 @@ impl Module {
                             }
                             WriteKind::ResourceMemory => {
                                 read_mem.clear();
+                                saw_uav_write = true;
                                 let name = self.funcs[f as usize]
                                     .name
                                     .strip_prefix("dx.op.")
@@ -2716,6 +2843,9 @@ impl Module {
                                     .unwrap_or(&self.funcs[f as usize].name)
                                     == "discard";
                                 read_mem.clear();
+                                if !is_discard {
+                                    saw_uav_write = true;
+                                }
                                 read_lanes.clear();
                                 shared_const.clear();
                                 shared_dyn.clear();
@@ -2875,6 +3005,48 @@ impl Module {
                 .name
                 .starts_with("dx.op.rawBufferLoad.")
             && self.read_only_view(args[1]).1
+    }
+
+    /// Whether `h` is an annotated read-only SRV handle (buffer or texture,
+    /// `kind & 0x1000 == 0` and `kind & 0xFF in 1..=12`).
+    fn is_readonly_srv_handle(&self, h: V) -> bool {
+        let V::Inst(a) = h else { return false };
+        let Op::Call(f, args) = &self.insts[a as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" || args.len() < 3 {
+            return false;
+        }
+        let V::Const(props) = args[2] else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        let Some(&c0) = fields.first() else {
+            return false;
+        };
+        let Const::Int(kind) = self.consts[c0 as usize].1 else {
+            return false;
+        };
+        (kind & 0x1000) == 0 && matches!(kind & 0xFF, 1..=12)
+    }
+
+    /// Whether `call f(args)` is a lane-independent read-only SRV load safe for
+    /// dominator-scoped GVN along paths where no UAV write/barrier can have run.
+    /// Excludes implicit-derivative sampling (`sample`, `sampleBias`, `sampleCmp`).
+    fn is_readonly_srv_load(&self, f: u32, args: &[V]) -> bool {
+        if args.len() < 2 {
+            return false;
+        }
+        let name = self.funcs[f as usize].name.as_str();
+        let ok = name.starts_with("dx.op.rawBufferLoad.")
+            || name.starts_with("dx.op.bufferLoad.")
+            || name.starts_with("dx.op.textureLoad.")
+            || name.starts_with("dx.op.sampleLevel.")
+            || name.starts_with("dx.op.sampleCmpLevelZero.")
+            || name.starts_with("dx.op.sampleGrad.");
+        ok && self.is_readonly_srv_handle(args[1])
     }
 
     /// Whether instruction `i` inside a loop is pure, non-trapping, and safe to
@@ -8448,6 +8620,274 @@ mod tests {
                 );
             }
         }
+
+        #[test]
+        #[ignore = "GPU benchmark: cargo test --release -p victory-shader --locked bench_p7c_blackwell_hw_gpu -- --ignored --nocapture"]
+        fn bench_p7c_blackwell_hw_gpu() {
+            let _one = crate::emit::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let host = hw_host().expect("hardware SM 6.6 GPU required");
+
+            // --- Part 1: legacy_mul guard representation on Blackwell (4x4 shared-factor dot loop) ---
+            let build_legacy_cs = |mode: u32| -> HostShader {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                s.user_data = 4;
+                let ud = s.user_data_handle();
+                let (e, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+                let (k0, k1, k2, k4, k7) = (s.m.i32(0), s.m.i32(1), s.m.i32(2), s.m.i32(4), s.m.i32(7));
+                let fz = s.m.f32(0);
+                let f_scale = s.m.f32(0.001f32.to_bits());
+                let f_qtr = s.m.f32(0.25f32.to_bits());
+                let f_pinf = s.m.f32(0x7f80_0000);
+                let f_qnan = s.m.f32(0x7fc0_0000);
+                let f_nzero = s.m.f32(0x8000_0000);
+                let f_ninf = s.m.f32(0xff80_0000);
+                let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+                let cb0 = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+                let iters = s.m.extract(e, cb0, 0);
+                let e1 = s.m.extract(e, cb0, 1);
+                let e2 = s.m.extract(e, cb0, 2);
+                let e3 = s.m.extract(e, cb0, 3);
+                let f0 = s.m.cast(e, Cast::Bitcast, e1, f32t);
+                let f1 = s.m.cast(e, Cast::Bitcast, e2, f32t);
+                let f2 = s.m.cast(e, Cast::Bitcast, e3, f32t);
+                // Seed 4 dynamic values per thread (including 0.0 / Inf / NaN in first lanes for parity)
+                let lane = s.m.bin(e, Bin::And, tid, k7);
+                let is0 = s.m.cmp(e, pred::EQ, lane, k0);
+                let is1 = s.m.cmp(e, pred::EQ, lane, k1);
+                let is2 = s.m.cmp(e, pred::EQ, lane, k2);
+                let tidf = s.m.cast(e, Cast::UiToFp, tid, f32t);
+                let mut v0 = s.m.bin(e, Bin::Mul, tidf, f_scale);
+                v0 = s.m.select(e, is0, f_pinf, v0);
+                v0 = s.m.select(e, is1, f_qnan, v0);
+                v0 = s.m.select(e, is2, f_nzero, v0);
+                let v1 = s.m.select(e, is0, fz, f0);
+                let v2 = s.m.select(e, is1, fz, f1);
+                let v3 = s.m.select(e, is2, f_ninf, f2);
+
+                let (head, exit) = (s.m.new_block(), s.m.new_block());
+                s.m.terminate(e, Term::Br(head));
+                let ip = s.m.phi(head, i32t);
+                let a0 = s.m.phi(head, f32t);
+                let a1 = s.m.phi(head, f32t);
+                let a2 = s.m.phi(head, f32t);
+                let a3 = s.m.phi(head, f32t);
+                let xs = [a0, a1, a2, a3];
+                let ys = [v0, v1, v2, v3];
+
+                let lmul = |s: &mut Shader, a: V, b: V| -> V {
+                    let m = s.m.bin(head, Bin::Mul, a, b);
+                    match mode {
+                        0 => {
+                            let aa = s.op(head, "unary.f32", Attr::ReadNone, f32t, 6, &[a]);
+                            let bb = s.op(head, "unary.f32", Attr::ReadNone, f32t, 6, &[b]);
+                            let mn = s.op(head, "binary.f32", Attr::ReadNone, f32t, 36, &[aa, bb]);
+                            let z = s.m.cmp(head, pred::OEQ, mn, fz);
+                            s.m.select(head, z, fz, m)
+                        }
+                        1 => {
+                            let za = s.m.cmp(head, pred::OEQ, a, fz);
+                            let zb = s.m.cmp(head, pred::OEQ, b, fz);
+                            let z = s.m.bin(head, Bin::Or, za, zb);
+                            s.m.select(head, z, fz, m)
+                        }
+                        2 => {
+                            let za = s.m.cmp(head, pred::OEQ, a, fz);
+                            let zb = s.m.cmp(head, pred::OEQ, b, fz);
+                            let m1 = s.m.select(head, zb, fz, m);
+                            s.m.select(head, za, fz, m1)
+                        }
+                        _ => m,
+                    }
+                };
+                // 4x4 = 16 legacy multiplies with 4+4 shared operands (just like pixel_2af15279!)
+                let mut outs = [fz; 4];
+                for r in 0..4 {
+                    let mut acc = fz;
+                    for c in 0..4 {
+                        let prod = lmul(&mut s, xs[r], ys[(r + c) & 3]);
+                        acc = s.m.bin(head, Bin::Add, acc, prod);
+                    }
+                    outs[r] = s.m.bin(head, Bin::Mul, acc, f_qtr);
+                }
+                let next_i = s.m.bin(head, Bin::Add, ip, k1);
+                let more = s.m.cmp(head, pred::IULT, next_i, iters);
+                s.m.terminate(head, Term::CondBr(more, head, exit));
+                s.m.set_phi(ip, vec![(k0, e), (next_i, head)]);
+                s.m.set_phi(a0, vec![(v0, e), (outs[0], head)]);
+                s.m.set_phi(a1, vec![(v1, e), (outs[1], head)]);
+                s.m.set_phi(a2, vec![(v2, e), (outs[2], head)]);
+                s.m.set_phi(a3, vec![(v3, e), (outs[3], head)]);
+
+                let sum01 = s.m.bin(exit, Bin::Add, outs[0], outs[1]);
+                let sum23 = s.m.bin(exit, Bin::Add, outs[2], outs[3]);
+                let sum = s.m.bin(exit, Bin::Add, sum01, sum23);
+                let bits = s.m.cast(exit, Cast::Bitcast, sum, i32t);
+                let h_uav = s.heap_handle(exit, k0, false, false, (11 | 0x1000, 0));
+                let byte = s.m.bin(exit, Bin::Mul, tid, k4);
+                let u = s.m.undef(i32t);
+                let m1 = s.m.i8(1);
+                s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, byte, u, bits, u, u, u, m1, k4]);
+                s.m.terminate(exit, Term::Ret);
+                s.m.optimise(DEFAULT);
+                let dxil = with_shader_opt(0, || s.finish());
+                validate_dxil(&dxil);
+                HostShader {
+                    stage: HwStage::Cs,
+                    dxil,
+                    user_data: (0..4)
+                        .map(|d| crate::emit::UserData {
+                            index: d,
+                            slot: 0,
+                            root: RootType::Constants,
+                            dword: d,
+                        })
+                        .collect(),
+                    samplers: Vec::new(),
+                    static_samplers: Vec::new(),
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: Vec::new(),
+                    root_indexed_views: Vec::new(),
+                    table_reads: None,
+                    code_table: Vec::new(),
+                }
+            };
+
+            println!("\n=== P7c Microbench 1: legacy_mul (4x4 shared factors x 256 iters, 4096x64 threads) ===");
+            let lconsts = [256u32, 0.37f32.to_bits(), 1.13f32.to_bits(), 0.71f32.to_bits()];
+            let mut ref_out = None;
+            for (label, mode) in [
+                ("A_fmin_fabs (current)", 0u32),
+                ("B_or_oeq (pred chain + CSE)", 1),
+                ("C_nested_select", 2),
+                ("D_plain_mul (NO GUARD ceiling)", 3),
+            ] {
+                let sh = build_legacy_cs(mode);
+                let (out, us) = dispatch_timed(&host, &sh, &lconsts, 4096 * 64, 0, [4096, 1, 1], 5, 25).unwrap();
+                if mode <= 2 {
+                    match &ref_out {
+                        None => ref_out = Some(out),
+                        Some(r) => assert_eq!(&out, r, "BIT-EXACT PARITY FAILED for {label}!"),
+                    }
+                }
+                println!("{label:<32} | dxil={:5} B | gpu_median={:8.2} us ({:.3} ms)", sh.dxil.len(), us, us / 1e3);
+            }
+
+            // --- Part 2: Post-DCE rawBufferLoad vectorization (all 4 dwords live!) ---
+            let build_load_cs = |vec4: bool, align: u32, dynamic: bool| -> HostShader {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                s.user_data = 4;
+                let ud = s.user_data_handle();
+                let (e, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+                let (k0, k1, k4) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
+                let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+                let cb0 = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+                let iters = s.m.extract(e, cb0, 0);
+                // SRV at heap slot 0, UAV at heap slot 1 (extra_srvs = 1)
+                let h_srv = s.heap_handle(e, k0, false, false, (11, 0));
+                let h_uav = s.heap_handle(e, k1, false, false, (11 | 0x1000, 0));
+                let (head, exit) = (s.m.new_block(), s.m.new_block());
+                s.m.terminate(e, Term::Br(head));
+                let ip = s.m.phi(head, i32t);
+                let accp = s.m.phi(head, f32t);
+                let u = s.m.undef(i32t);
+                let al = s.m.i32(align);
+                let m1 = s.m.i8(1);
+                let m15 = s.m.i8(15);
+                let k7 = s.m.i32(7);
+                let k70 = s.m.i32(0x70);
+                let fz = s.m.f32(0);
+                let mut acc = accp;
+                // 8 vec4 groups (= 32 dwords = 128 bytes) per iter
+                for g in 0..8u32 {
+                    let base = if dynamic {
+                        let step = s.m.bin(head, Bin::Add, tid, ip);
+                        let masked = s.m.bin(head, Bin::And, step, k7);
+                        let off = s.m.bin(head, Bin::Shl, masked, k4);
+                        let g_off = s.m.i32(g * 16);
+                        let sum = s.m.bin(head, Bin::Add, off, g_off);
+                        s.m.bin(head, Bin::And, sum, k70)
+                    } else {
+                        s.m.i32(g * 16)
+                    };
+                    if vec4 {
+                        let r = s.op(head, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, base, u, m15, al]);
+                        for k in 0..4u32 {
+                            let x = s.m.extract(head, r, k);
+                            acc = s.m.bin(head, Bin::Add, acc, x);
+                        }
+                    } else {
+                        for k in 0..4u32 {
+                            let a = if k == 0 {
+                                base
+                            } else {
+                                let dk = s.m.i32(k * 4);
+                                s.m.bin(head, Bin::Add, base, dk)
+                            };
+                            let r = s.op(head, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, a, u, m1, al]);
+                            let x = s.m.extract(head, r, 0);
+                            acc = s.m.bin(head, Bin::Add, acc, x);
+                        }
+                    }
+                }
+                let next_i = s.m.bin(head, Bin::Add, ip, k1);
+                let more = s.m.cmp(head, pred::IULT, next_i, iters);
+                s.m.terminate(head, Term::CondBr(more, head, exit));
+                s.m.set_phi(ip, vec![(k0, e), (next_i, head)]);
+                s.m.set_phi(accp, vec![(fz, e), (acc, head)]);
+
+                let bits = s.m.cast(exit, Cast::Bitcast, acc, i32t);
+                let byte = s.m.bin(exit, Bin::Mul, tid, k4);
+                s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, byte, u, bits, u, u, u, m1, k4]);
+                s.m.terminate(exit, Term::Ret);
+                s.m.optimise(DEFAULT);
+                let dxil = with_shader_opt(0, || s.finish());
+                validate_dxil(&dxil);
+                HostShader {
+                    stage: HwStage::Cs,
+                    dxil,
+                    user_data: (0..4)
+                        .map(|d| crate::emit::UserData {
+                            index: d,
+                            slot: 0,
+                            root: RootType::Constants,
+                            dword: d,
+                        })
+                        .collect(),
+                    samplers: Vec::new(),
+                    static_samplers: Vec::new(),
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: Vec::new(),
+                    root_indexed_views: Vec::new(),
+                    table_reads: None,
+                    code_table: Vec::new(),
+                }
+            };
+
+            println!("\n=== P7c Microbench 2: rawBufferLoad vectorization (all 4 dwords live, 4096x64 threads x 256 iters) ===");
+            for dynamic in [false, true] {
+                let kind = if dynamic { "dynamic" } else { "const  " };
+                let mut ref_out = None;
+                for (label, vec4, align) in [
+                    ("4x Load1 (align=4)", false, 4u32),
+                    ("1x Load4 (align=4)", true, 4),
+                    ("1x Load4 (align=16)", true, 16),
+                ] {
+                    let sh = build_load_cs(vec4, align, dynamic);
+                    let (out, us) = dispatch_timed(&host, &sh, &[256, 0, 0, 0], 4096 * 64, 1, [4096, 1, 1], 5, 25).unwrap();
+                    match &ref_out {
+                        None => ref_out = Some(out),
+                        Some(r) => assert_eq!(&out, r, "PARITY FAILED for {kind} {label}"),
+                    }
+                    println!("{kind} | {label:<22} | dxil={:5} B | gpu_median={:8.2} us ({:.3} ms)", sh.dxil.len(), us, us / 1e3);
+                }
+            }
+        }
     }
 
     #[test]
@@ -8620,7 +9060,7 @@ mod tests {
             m.call(b, store_f, vec![k1, sh32]);
             m.terminate(b, Term::Ret);
             let inputs = vec![vec![7, 13, 0x1234_5678, 0x9ABC_DEF0]];
-            m.optimise_inner(ALL, None, narrow, false, false, false, false);
+            m.optimise_inner(ALL, None, narrow, false, false, false, false, false);
             (m, inputs)
         };
         let (off, inputs) = build(false);
@@ -8683,7 +9123,7 @@ mod tests {
         for inp in &inputs {
             expected.push(run(&m, inp));
         }
-        m.optimise_inner(ALL, None, true, false, false, false, false);
+        m.optimise_inner(ALL, None, true, false, false, false, false, false);
         let has_umin = m.blocks[b]
             .body
             .iter()
@@ -8754,7 +9194,7 @@ mod tests {
             k.m.call(k.b, k.writes, vec![cross, k0]);
             k.m.terminate(k.b, Term::Ret);
 
-            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false);
+            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false, false);
             count(&k.m)
         };
 
@@ -8804,9 +9244,108 @@ mod tests {
         let cond = lk.m.cmp(hdr, pred::IULT, iv_next, k9);
         lk.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
         lk.m.terminate(exit, Term::Ret);
-        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false);
+        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false, false);
         let (st_loop, bar_loop) = count(&lk.m);
         assert_eq!(st_loop, 1);
         assert_eq!(bar_loop, 2, "loop WAR barrier must be preserved");
+    }
+
+    #[test]
+    fn p7c_pre_uav_srv_gvn_reuses_across_blocks_and_stops_after_uav_write() {
+        let build = |opt_p7c: bool, with_uav_write: bool, uav_handle: bool| -> usize {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let i1t = m.int(1);
+            let void = m.void();
+            let i8p = m.ptr(i8t);
+            let handle_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+            let fty_ch = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+            let fty_ah = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+            let fty_ld = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+            let fty_st = m.func_ty(
+                void,
+                vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+            );
+            let fty_out = m.func_ty(void, vec![i32t, i32t]);
+
+            let f_ch = m.function("dx.op.createHandleFromHeap", fty_ch, Some(Attr::ReadNone), false);
+            let f_ah = m.function("dx.op.annotateHandle", fty_ah, Some(Attr::ReadNone), false);
+            let f_ld = m.function("dx.op.rawBufferLoad.i32", fty_ld, Some(Attr::ReadOnly), false);
+            let f_st = m.function("dx.op.rawBufferStore.i32", fty_st, Some(Attr::NoUnwind), false);
+            let f_out = m.function("dx.op.storeOutput.i32", fty_out, Some(Attr::NoUnwind), false);
+
+            let b0 = m.new_block();
+            let b1 = m.new_block();
+            let b2 = m.new_block();
+            let b_join = m.new_block();
+
+            let (k0, k4, k139, k140, k216, k218) = (
+                m.i32(0),
+                m.i32(4),
+                m.i32(139),
+                m.i32(140),
+                m.i32(216),
+                m.i32(218),
+            );
+            let m1 = m.i8(1);
+            let fls = m.bool(false);
+            let kind = if uav_handle { 0x100B } else { 11 };
+            let k_kind = m.i32(kind);
+            let k_uav = m.i32(0x100B);
+            let props = m.aggregate(props_ty, &[k_kind, k0]);
+            let uav_props = m.aggregate(props_ty, &[k_uav, k0]);
+            let raw_h = m.call(b0, f_ch, vec![k218, k0, fls, fls]);
+            let h = m.call(b0, f_ah, vec![k216, raw_h, props]);
+            let h_uav = m.call(b0, f_ah, vec![k216, raw_h, uav_props]);
+
+            // Load 1 in entry block `b0`.
+            let ld1 = m.call(b0, f_ld, vec![k139, h, k0, k0, m1, k4]);
+            let v1 = m.extract(b0, ld1, 0);
+            let cond = m.cmp(b0, pred::NE, v1, k0);
+            m.terminate(b0, Term::CondBr(cond, b1, b2));
+
+            // Branch `b1`: optional UAV write.
+            if with_uav_write {
+                m.call(b1, f_st, vec![k140, h_uav, k0, k0, v1, k0, k0, k0, m1, k4]);
+            }
+            m.terminate(b1, Term::Br(b_join));
+
+            // Branch `b2`: identical load (no UAV write dominates `b2`!).
+            let ld2 = m.call(b2, f_ld, vec![k139, h, k0, k0, m1, k4]);
+            let v2 = m.extract(b2, ld2, 0);
+            m.terminate(b2, Term::Br(b_join));
+
+            // Join block `b_join`: identical load (reaches UAV write if `with_uav_write`).
+            let p = m.phi(b_join, i32t);
+            m.set_phi(p, vec![(v1, b1), (v2, b2)]);
+            let ld3 = m.call(b_join, f_ld, vec![k139, h, k0, k0, m1, k4]);
+            let v3 = m.extract(b_join, ld3, 0);
+            let sum = m.bin(b_join, Bin::Add, p, v3);
+            m.call(b_join, f_out, vec![k0, sum]);
+            m.terminate(b_join, Term::Ret);
+
+            m.optimise_inner(ALL, None, false, false, false, false, false, opt_p7c);
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32")
+                })
+                .count()
+        };
+
+        // Without P7c, cross-block SRV loads stay separate (3 loads).
+        assert_eq!(build(false, false, false), 3);
+        // With P7c and no UAV writes, all 3 SRV loads collapse to 1!
+        assert_eq!(build(true, false, false), 1);
+        // With P7c and a UAV write in `b1`, `b2` still CSEs with `b0` (no write reaches `b2`),
+        // while `b_join` MUST keep its load (2 total loads)!
+        assert_eq!(build(true, true, false), 2);
+        // With P7c on a UAV handle (`kind = 0x100B`), cross-block GVN is forbidden (3 loads)!
+        assert_eq!(build(true, false, true), 3);
     }
 }
