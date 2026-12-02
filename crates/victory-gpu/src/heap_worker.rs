@@ -286,7 +286,7 @@ pub(crate) fn kick(heap: &Heap) -> bool {
         return false;
     };
     if coalesce_kicks() {
-        let frame = crate::frame::current();
+        let frame = crate::queue::presented();
         if frame > 0
             && let Some(host) = heap.host()
             && host.tex_kick_frame.swap(frame, Relaxed) == frame

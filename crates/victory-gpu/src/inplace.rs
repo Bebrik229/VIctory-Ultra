@@ -408,6 +408,39 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
+/// The 64 KiB pages at other addresses that show a page of `[start, end)`,
+/// however many views show it (unlike [`shown_elsewhere`]); `None` if they are
+/// more than `most`. (Provenance: ProjectLeonida/mandy 1d22590b, Corgansm/victory-corgi e14e808eb, GPL-3.0-or-later.)
+pub(crate) fn shown_anywhere_else(start: usize, end: usize, most: usize) -> Option<Vec<usize>> {
+    let v = views();
+    let mut out = Vec::new();
+    if start >= end || v.pages_twice == 0 {
+        return Some(out);
+    }
+    let first = v
+        .views
+        .range(..=start)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > start)
+        .map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.len() < 2 {
+                continue;
+            }
+            if out.len() + shown.len() - 1 > most {
+                return None;
+            }
+            out.extend(shown.iter().copied().filter(|&at| at != page));
+        }
+    }
+    Some(out)
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {

@@ -125,6 +125,16 @@ fn take_card_dirty_one(
         pages
     };
     c.has_dirty.store(false, Ordering::Release);
+    if !ranges.is_empty() {
+        shadow.elide_uploaded(&ranges);
+    }
+    if !pages.is_empty() && super::elide::enabled() {
+        let masked_ranges: Vec<(usize, usize)> = pages
+            .iter()
+            .map(|p| (p.at, p.at.saturating_add(p.words as usize * 4)))
+            .collect();
+        shadow.elide_uploaded(&masked_ranges);
+    }
     (ranges, pages)
 }
 

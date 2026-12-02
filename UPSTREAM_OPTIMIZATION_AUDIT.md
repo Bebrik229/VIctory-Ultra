@@ -925,7 +925,38 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
     - Title compute (`2,060` dispatches / `548` shaders): `12.50 ms` (`0a5ecfee` hair shadow already down to `0.182 ms`, #1 CS `34fb51b8 = 0.563 ms` — completely flat long tail!).
     - Title graphics/mesh (`6,293` draws / `654` pipelines): `14.34 ms` (top PS `2af15279 = 1.682 ms`, `19acd330 = 1.107 ms`).
     - Inter-pass GPU barriers/bubbles: **`3.04 ms`** (`32.00 ms` card total minus `28.96 ms` span sum) + **`2.44 ms`** CPU starvation (`prep 16.5 ms`, `back 5.8–6.6 ms`).
-  - **Next Priority:** Batch P11F (zero-copy `VICTORY_ALIAS_VIEW`, `VICTORY_PLACED_FILLS`, copyback elision / `VICTORY_COPY_SCOPED`, `VICTORY_GUARD_LATER`, `VICTORY_METER_THREAD`, `presented()` heap coalescing, cross-recording `ListViews` cache, depth-twin UAV fix) followed by Phase 8 barrier elision (`3–4 ms` GPU) & Phase 10 async compute overlap.
+  - **Next Priority:** Batch P11F (runtime zero-rewarm CPU/hitch/barrier-correctness push on `cache-p11e`) followed by Batch P11G (Phase 8 phantom `OwedOnly` barrier elimination & barrier coalescing) & Phase 10 / shader passes.
+
+## 31. Batch P11F — Off-Thread Frame Meter, Scoped Ahead-Refresh Invalidation, Placed Fills, Depth-Twin UAV Fix & Runtime Hygiene
+
+### Engineering Changes (with GPL-3.0-or-later Provenance)
+1. **`VICTORY_METER_THREAD` & `host/meter.rs` Extraction (`crates/victory-gpu/src/host/{meter,clock}.rs`, `host.rs`, default ON unless `0`):**
+   - Provenance: `Corgansm/victory-corgi` `39c04222` (Corgansm, GPL-3.0-or-later; itself after `ReTerryDavis/ReVIctory` and `lobomfz/VIctory-xmem`).
+   - Extracted `Meter` + `METER_FPS_TENTHS` out of `host.rs` (`654,160 -> 637,035` B, `-17,125` B headroom below the 640 KiB cap) into `host/meter.rs`. Swaps the small telemetry atomics (`SUBMISSION_US`, `PREPARING`, `COPY_BACK`, `HEAP_BUFFER_MICROS`, `CARD_CLOCK_US`) synchronously for race-free `telemetry::on_meter_tick`, then offloads all 1s/5s log formatting, sorting, DXGI `QueryVideoMemoryInfo` census, and `emit_window_digest` onto dedicated thread `victory-meter`.
+2. **`VICTORY_COPY_SCOPED` (`crates/victory-gpu/src/inplace.rs`, `host.rs`, default ON unless `0`):**
+   - Provenance: `ProjectLeonida/mandy` `1d22590b` / `Corgansm/victory-corgi` `e14e808eb` (GPL-3.0-or-later).
+   - Added `inplace::shown_anywhere_else(start, end, 256)` and `Batch::forget_ahead()` so `Batch::title_written_at()` (under `watch::once()`) invalidates only ahead-refreshed copies overlapping the written address or its aliased 64 KiB views (preserving non-overlapping `ahead` and `walked` entries).
+3. **`VICTORY_PLACED_FILLS` (`crates/victory-gpu/src/host/card_steps.rs`, default ON unless `0`):**
+   - Provenance: `KyleS98/VIctory-Neo` `44fc465` / `Corgansm/victory-corgi` `8e279ae0b` (GPL-3.0-or-later).
+   - Added `plan_with()`, `served_fills()`, `show_placed()`, `Shown`, and `SERVED` so constant-buffer fills behind a placed copy read directly from that copy's destination shadow buffer on GPU instead of triggering `BEHIND_PLACED` flight waits; preserved un-taken CPU reads in `does_of()` whenever `has_placed` is true.
+4. **Depth-Stencil Dual-Plane Twin UAV Barrier Fix (`crates/victory-gpu/src/list.rs`, `resource.rs`):**
+   - Provenance: `KyleS98/VIctory-Neo` `d533ce6` / `Corgansm/victory-corgi` `485a82309` (GPL-3.0-or-later).
+   - Replaced single-target `host_barrier` with `uav_barrier_twins` + `host_barriers` + `twin_barriers` targeting stack-backed `HostBarriers`, ensuring UAV barriers on depth-stencil textures wait on both stencil and depth plane twins. Verified on RTX 5070 hardware GPU (`a_uav_barrier_on_a_depth_stencil_texture_waits_for_both_plane_twins`).
+5. **Opt-In Runtime Switches (`VICTORY_COPYBACK_ELIDE`, `VICTORY_GUARD_LATER`, default OFF):**
+   - `crates/victory-gpu/src/shadow/elide.rs` + `shadow.rs` + `shadow/parts.rs` (`ProjectLeonida/mandy` `8592ce3b22`+`6fc66854d8` / `maren-halv/VIctory-DXR` `dd83629`, GPL-3.0-or-later): kept OFF by default (`0` promoted in mode 1 on our WC/GPU-RO-clipped build); replaced full `CARDED` scan in `demote_overlapping` with a tiny active `WATCHED` list + `WATCHED_ACTIVE` atomic guard after live run `p11f-elide1-B1` exposed O(3500) per-fill overhead.
+   - `crates/victory-gpu/src/watch.rs` (`DoubleGhosty/cool_fox` `2a1d681a44`, GPL-3.0-or-later): `VICTORY_GUARD_LATER=1` cut `prep` (`14.76 -> 13.45 ms`) in `p11f-guard-B1` but raised re-hash pieces (`198 -> 246`) and GPU idle (`3.06 -> 4.83 ms`, `31.77 FPS`), so kept opt-in OFF.
+6. **Heap-Worker Frame Alignment & `take_landed` Hint Clear (`crates/victory-gpu/src/heap_worker.rs`, `shadow.rs`):**
+   - Switched `heap_worker::kick` coalescing key from `crate::frame::current()` to `crate::queue::presented()`.
+   - Cleared `Shadow::landing` atomically under `self.landings` lock once all landing page bits drain to zero (adapted from `ToLIManl/VIctory-Hydra` `207130a47`, GPL-3.0-or-later).
+
+### Verification & Observed Results (`cache-p11e`, zero shader rewarm, RTX 5070 native 1440p)
+- **Unit & Hardware GPU Tests:** `14/14` targeted tests (`shadow::elide::tests` 8/8, `fills_behind_a_copy_at_its_place_are_shown_its_bytes`, `fill_only_plans_match_the_full_plan`, `a_scoped_title_write_keeps_the_copies_it_does_not_touch`, `non_owner_thread_cannot_steal_or_stick_working_span`, `no_write_to_views_is_lost_with_the_guard_beside`, RTX 5070 HW GPU `a_uav_barrier_on_a_depth_stencil_texture_waits_for_both_plane_twins`) + `12/12` `card_steps::tests` PASS.
+- **Live Native 1440p `--release` Runs (`Scale=1.0`, `Settle=60`, `Measure=45`, `cache-p11e`, `q=0`, `rustc_max=0`, `exit=0x00000000`, all PNGs visually verified 100% lossless via `read_file`):**
+  - `p11e-ab-B2` (P11E baseline): `33.13 FPS`, `1% low 15.31`, `p50 30.36`, `p99 55.07`, `max 66.8 ms`, `prep 16.47`, `copy 6.36`, `back 5.84 ms`, `drw 6,011`.
+  - `p11f-def-B1` (P11F default): **`34.72 FPS` (`+1.59 FPS`)**, **`1% low 17.25` (`+1.94 FPS`, `+12.7%`)**, `p50 29.63`, `p99 52.67` (`-2.40 ms`), **`max 58.3 ms` (`-8.5 ms`)**, **`prep 14.76 ms` (`-1.71 ms`, broke `< 15 ms` milestone!)**, `copy 5.54 ms`, `tex 0.59 ms`, `drw 5,729`.
+  - `p11f-caste5-B1` (`VICTORY_CAST_E5=1`): `34.09 FPS`, `1% low 16.46`, `p95 44.45` (`-1.93 ms`), `p99 51.36` (`-1.31 ms`), `busy 92.4%`, `idle 2.23 ms`, `drw 5,955`, `cast_e5 targeted=131/f`, `PSNR 18.10 / ROI 27.80 dB PASS`.
+  - `p11f-p10prof-B1` (`VICTORY_P10_PROFILE=1`): mapped `204.5` Direct + `10.3` Compute + `6.2` Internal lists/frame (`221` lists/f) and exposed the decisive Phase 8 barrier bottleneck: **`87/105` (`83%`) global barriers/frame are phantom `OwedOnly` drains from `narrow::State::START`**, plus `1,096` `D3D12_BUFFER_BARRIER`s and `379` texture UAV barriers/frame.
+
 
 
 

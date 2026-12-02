@@ -479,6 +479,10 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: AtomicBool,
+    /// Whether shaders' writes are left out of the copy-back (`elide`, `VICTORY_COPYBACK_ELIDE`).
+    elide: AtomicU8,
+    /// What copy-back elision watching has seen of uploads and fetches.
+    elide_track: Mutex<elide::Tracker>,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
     wc: AtomicU8,
@@ -1628,6 +1632,7 @@ impl SentRuns {
 }
 
 mod parts;
+pub(crate) mod elide;
 #[allow(unused_imports)]
 pub(crate) use parts::{PARTS, SKIP_CHECKED, card_dirty, card_part_runs, fetch_parts};
 
@@ -4482,6 +4487,7 @@ impl Drop for Shadow {
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        self.elide_gone();
         let window = self.window;
         if self.mapped && window {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
@@ -5834,6 +5840,8 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            elide: AtomicU8::new(elide::OBSERVING),
+            elide_track: Mutex::default(),
             wc: AtomicU8::new(0),
             mapped: false,
             read_only: false,
@@ -5886,6 +5894,10 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         if len == 0 {
+            return;
+        }
+        if self.elide_skip() {
+            self.elide_skipped(len);
             return;
         }
         let mut ranges: Option<Vec<(u64, u64)>> = None;
@@ -5958,6 +5970,11 @@ impl Shadow {
         }
         let len = len.min(self.left(address));
         if len == 0 {
+            return;
+        }
+        if self.elide_skip() {
+            self.written.store(true, Ordering::Relaxed);
+            self.elide_skipped(len);
             return;
         }
         let mut ranges: Option<Vec<(u64, u64)>> = None;
@@ -7221,6 +7238,11 @@ impl Shadow {
                     _ => runs.push((at, next, noted)),
                 }
                 at = next;
+            }
+            // Clear the lock-free `landing` hint once every page bit has been drained
+            // (under `self.landings` lock, race-free with `note_landings`).
+            if bits.iter().all(|&w| w == 0) {
+                self.landing.store(false, Ordering::Release);
             }
         }
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
@@ -9180,6 +9202,7 @@ fn finish_buffer_backing(start: u64, len: u64, size: u64, mut backing: Prealloca
             shadow.card = Some(Card::new_cpu(cpu, size));
             let shadow = Arc::new(shadow);
             carded(&shadow);
+            shadow.elide_note_bounds();
             shadow
         }
         PreallocatedBacking::Shared(ref mut buffer, data) => {
@@ -9256,6 +9279,8 @@ fn lookup_with_mode(
         {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
             entry.shadow = Some(shadow.clone());
+            drop(map);
+            elide::made(&shadow);
             return Some(shadow);
         }
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
@@ -9267,6 +9292,8 @@ fn lookup_with_mode(
         {
             let shadow = mapped_wc_buffer(key.0, len, buffer, data);
             entry.shadow = Some(shadow.clone());
+            drop(map);
+            elide::made(&shadow);
             return Some(shadow);
         }
         // Keep the original transaction for optional imported/placed memory.
@@ -9275,6 +9302,8 @@ fn lookup_with_mode(
             let backing = make_buffer_backing(size, try_cpu_card && big, &make)?;
             let shadow = finish_buffer_backing(key.0, len, size, backing);
             entry.shadow = Some(shadow.clone());
+            drop(map);
+            elide::made(&shadow);
             return Some(shadow);
         }
         let ticket = entry.building.get_or_insert_with(Default::default).clone();
@@ -9303,6 +9332,8 @@ fn lookup_with_mode(
         let shadow = finish_buffer_backing(key.0, len, size, backing);
         entry.shadow = Some(shadow.clone());
         entry.building = None;
+        drop(map);
+        elide::made(&shadow);
         return Some(shadow);
     }
 }
@@ -9358,6 +9389,9 @@ fn copied_buffer(start: u64, len: u64, size: u64, buffer: ID3D12Resource, data: 
     shadow.card = card;
     let shadow = Arc::new(shadow);
     carded(&shadow);
+    if shadow.card.is_some() {
+        shadow.elide_note_bounds();
+    }
     shadow
 }
 
@@ -9567,6 +9601,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.card = Some(Card::with_staging(staging, len));
     let shadow = Arc::new(shadow);
     carded(&shadow);
+    elide::made(&shadow);
     Some(shadow)
 }
 
@@ -9779,7 +9814,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -
         };
         drop(_only);
         loose_building_release((start, len), ticket);
+        let inserted_new = unused.is_none();
         drop(unused);
+        if inserted_new {
+            elide::made(&result);
+        }
         if let Some(old) = old {
             let n = NVAPI_WINDOW_UPGRADED.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_power_of_two() {
@@ -9934,6 +9973,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     EXACT_SPAN[0].fetch_min(address, Ordering::Relaxed);
     EXACT_SPAN[1].fetch_max(address.saturating_add(len), Ordering::Relaxed);
     drop(guard);
+    elide::made(&shadow);
     if was_reused {
         EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
     } else {

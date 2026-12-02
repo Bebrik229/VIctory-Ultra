@@ -5681,6 +5681,57 @@ mod tests {
         }
     }
 
+    /// A UAV barrier the title records on a depth-stencil texture is on both
+    /// of its twins: the tiled lighting writes its material classes through
+    /// unordered access to the depth plane's twin, and the mask to the
+    /// stencil plane's. Left on the stencil plane's alone, nothing waits for
+    /// the classes: the next pass reads them while they are still being written.
+    /// (Provenance: KyleS98/VIctory-Neo d533ce6 / Corgansm/victory-corgi 485a82309, GPL-3.0-or-later.)
+    #[cfg(windows)]
+    #[test]
+    fn a_uav_barrier_on_a_depth_stencil_texture_waits_for_both_plane_twins() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let _ = host;
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: 6,
+            ..texture(4, 4, 118, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                0x10,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth
+            ),
+            S_OK
+        );
+        let Some(stencil) = twin_resource(depth) else {
+            return; // these twins are turned off
+        };
+        let Some(plane) = twin_plane_resource(depth) else {
+            return; // these twins are turned off
+        };
+        let targets = crate::list::uav_barrier_targets(depth);
+        assert_eq!(targets.len(), 2, "not both plane twins waited for: {targets:?}");
+        use windows::core::Interface;
+        assert!(
+            targets.contains(&(stencil.as_raw() as usize)),
+            "the stencil plane's twin is not waited for"
+        );
+        assert!(
+            targets.contains(&(plane.as_raw() as usize)),
+            "the depth plane's twin is not waited for"
+        );
+    }
+
     /// The depth plane of a depth-stencil texture is drawn from the plane's
     /// twin when the list that wrote the twin closes: class numbers are put
     /// into the twin of a texture in the console's 16-bit depth-stencil

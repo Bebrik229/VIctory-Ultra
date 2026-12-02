@@ -112,10 +112,13 @@ pub(super) fn card_clock_watch(clock: &'static CardClock) {
     }
 }
 
-/// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time. Returns the swapped raw microsecond totals for telemetry.
-pub(super) fn card_clock_line(frames: f64, ms: f64) -> [u64; 3] {
-    let raw = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed));
+/// Swaps [`CARD_CLOCK_US`] to zero and returns the raw microsecond totals.
+pub(super) fn take_card_clock() -> [u64; 3] {
+    [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed))
+}
+
+/// Logs [`CARD_CLOCK_US`] per frame, `ms` being the frame's time.
+pub(super) fn log_card_clock(raw: [u64; 3], frames: f64, ms: f64) {
     let [idle, behind, stood] = raw.map(|us| us as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -123,7 +126,6 @@ pub(super) fn card_clock_line(frames: f64, ms: f64) -> [u64; 3] {
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
-    raw
 }
 
 #[cfg(test)]
