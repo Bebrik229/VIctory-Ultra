@@ -142,6 +142,11 @@ fn build() -> [u8; 32] {
         } else {
             b"VICTORY_OPT_P8=0\0"
         });
+        bytes.extend_from_slice(if victory_shader::emit::opt_p9_on() {
+            b"VICTORY_OPT_P9=1\0"
+        } else {
+            b"VICTORY_OPT_P9=0\0"
+        });
         // NaN/infinity scrub (`VICTORY_NAN_SCRUB`, on unless `0`): hashed by
         // its boolean decision so unset and `=1` share the same cache key.
         bytes.extend_from_slice(

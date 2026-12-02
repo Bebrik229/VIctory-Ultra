@@ -229,6 +229,7 @@ impl Module {
         threads: Option<[u32; 3]>,
         opt_p7c: bool,
         opt_p8: bool,
+        opt_p9: bool,
     ) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -787,6 +788,8 @@ impl Module {
                         } else if opt_p7c && fname == "dx.op.waveGetLaneIndex" {
                             let max_lane = max_flat_tid.map_or(63, |m| m.min(63));
                             ranges[id as usize] = (0, max_lane);
+                        } else if opt_p9 && fname == "dx.op.legacyF32ToF16" {
+                            ranges[id as usize] = (0, 0xFFFF);
                         } else if fname == "dx.op.waveReadLaneFirst.i32" && args.len() == 2 {
                             let arg = resolve(&replace, args[1]);
                             // Only fold a dynamically-computed input that just collapsed to a constant
@@ -1777,7 +1780,12 @@ impl Module {
     /// (`FMin(FAbs(a), FAbs(b)) == 0.0`, `(a == 0.0) || (b == 0.0)`, and one-sided
     /// `x == 0.0`) using O(N) memoized topological finiteness/non-negativity/non-zero
     /// propagation when `opt_p7c` is enabled.
-    pub(super) fn simplify_legacy_mul_guards(&mut self, opt_p7c: bool, opt_p8: bool) -> bool {
+    pub(super) fn simplify_legacy_mul_guards(
+        &mut self,
+        opt_p7c: bool,
+        opt_p8: bool,
+        opt_p9: bool,
+    ) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -1786,6 +1794,64 @@ impl Module {
         let fzero = self.f32(0);
 
         let fb_opt = (opt_p7c || opt_p8).then(|| FloatBounds::compute(self, &tree, opt_p8));
+        // Under `opt_p9`: precompute total uses vs uses that unconditionally absorb
+        // both `-0.0 -> +0.0` and `0.0 * {±Inf, NaN} = NaN -> c` (`Saturate`,
+        // `FMax(c >= +0.0 finite, x)`, `FMin(c < 0.0 finite, x)`).
+        let (total_uses, absorb_uses) = if opt_p9 {
+            let mut tot = vec![0u32; self.insts.len()];
+            let mut abs = vec![0u32; self.insts.len()];
+            for &b in &tree.order {
+                for &pid in &self.blocks[b].phis {
+                    for_each_operand(&self.insts[pid as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            tot[u as usize] = tot[u as usize].saturating_add(1);
+                        }
+                    });
+                }
+                for &uid in &self.blocks[b].body {
+                    let op = &self.insts[uid as usize].op;
+                    for_each_operand(op, |v| {
+                        if let V::Inst(u) = v {
+                            tot[u as usize] = tot[u as usize].saturating_add(1);
+                        }
+                    });
+                    if let Op::Call(f, args) = op {
+                        let fname = self.funcs[*f as usize].name.as_str();
+                        if fname == "dx.op.unary.f32"
+                            && args.len() == 2
+                            && const_u32(self, args[0]) == Some(7)
+                            && let V::Inst(u) = args[1]
+                        {
+                            abs[u as usize] = abs[u as usize].saturating_add(1);
+                        } else if fname == "dx.op.binary.f32" && args.len() == 3 {
+                            let code = const_u32(self, args[0]);
+                            let pair = match (args[1], args[2]) {
+                                (V::Inst(u), other) if !matches!(other, V::Inst(_)) => {
+                                    self.float_k(other).map(|c| (u, c))
+                                }
+                                (other, V::Inst(u)) if !matches!(other, V::Inst(_)) => {
+                                    self.float_k(other).map(|c| (u, c))
+                                }
+                                _ => None,
+                            };
+                            if let Some((u, c)) = pair
+                                && c.is_finite()
+                                && ((code == Some(35) && !c.is_sign_negative())
+                                    || (code == Some(36) && c < 0.0))
+                            {
+                                abs[u as usize] = abs[u as usize].saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
+                    tot[u as usize] = tot[u as usize].saturating_add(1);
+                }
+            }
+            (tot, abs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let mut replace: HashMap<u32, V> = HashMap::new();
         // `(block, select_id, finite_factor, zero_val, mul_val)`
@@ -1812,6 +1878,13 @@ impl Module {
                 let Some(kind) = self.classify_legacy_mul_guard(c, ma, mb) else {
                     continue;
                 };
+                if opt_p9
+                    && total_uses[id as usize] > 0
+                    && absorb_uses[id as usize] == total_uses[id as usize]
+                {
+                    replace.insert(id, f);
+                    continue;
+                }
                 let (ba, bb, nz_a, nz_b) = if let Some(ref fb) = fb_opt {
                     (
                         fb.bound(self, ma).is_some(),
@@ -2384,7 +2457,7 @@ impl Module {
     /// 3. `bitcast(select(c, bitcast(a), bitcast(b)))` -> `select(c, a, b)` (single-use under `opt_p8`)
     /// 4. (`opt_p8`) `shl(lshr(x, K), K)` -> `x` when `known_trailing_zeros_u32(x) >= K`
     /// 5. (`opt_p8`) paired-Wave64 uniform active-lane `WaveReadLaneAt(select(c, u, _), ...)` -> `u`
-    pub(super) fn p7c_peepholes(&mut self, opt_p8: bool) -> bool {
+    pub(super) fn p7c_peepholes(&mut self, opt_p8: bool, opt_p9: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -2585,6 +2658,9 @@ impl Module {
 
         let mut bitcast_const_pairs: Vec<(u32, V, Option<V>, Option<u32>, Option<V>, Option<u32>, super::Ty)> =
             Vec::new();
+        // `(block, select_id, cond, negate_cond, inner_bin, inner_rhs_x, outer_bin, shared_a)`
+        // for `select i1 c, (and/or x, a), a` factoring (and constant-arm `select i1` when `inner_rhs_x` is None).
+        let mut bool_factors: Vec<(usize, u32, V, bool, Option<(Bin, V)>, Bin, V)> = Vec::new();
 
         for &b in &tree.order {
             for &id in &self.blocks[b].body {
@@ -2616,6 +2692,54 @@ impl Module {
                             && known_trailing_zeros_u32(self, x, 6) >= k
                         {
                             val_folds.insert(id, x);
+                        }
+                    }
+                    Op::Select(cond, t_val, f_val)
+                        if opt_p9 && self.types[ty.0 as usize] == TypeDef::Int(1) =>
+                    {
+                        let (cond, t_val, f_val) = (*cond, *t_val, *f_val);
+                        // 1) Constant-arm boolean select with negated condition:
+                        //    `select c, false, b -> !c & b`, `select c, a, true -> !c | a`.
+                        if self.int_k(t_val) == Some((1, 0)) && self.int_k(f_val).is_none() {
+                            bool_factors.push((b, id, cond, true, None, Bin::And, f_val));
+                        } else if self.int_k(f_val) == Some((1, 1)) && self.int_k(t_val).is_none() {
+                            bool_factors.push((b, id, cond, true, None, Bin::Or, t_val));
+                        } else {
+                            // 2) Factor shared arm out of ROBDD `select i1`:
+                            //    `select c, (and x, a), a -> a & (!c | x)`
+                            //    `select c, a, (and x, a) -> a & (c | x)`
+                            //    `select c, (or x, a), a  -> a | (c & x)`
+                            //    `select c, a, (or x, a)  -> a | (!c & x)`
+                            let match_arm = |arm: V, shared: V| -> Option<(Bin, V)> {
+                                let V::Inst(ai) = arm else { return None };
+                                match self.insts[ai as usize].op {
+                                    Op::Bin(bin @ (Bin::And | Bin::Or), u, v) => {
+                                        if u == shared && v != shared {
+                                            Some((bin, v))
+                                        } else if v == shared && u != shared {
+                                            Some((bin, u))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some((bin, x)) = match_arm(t_val, f_val) {
+                                let (neg_c, inner) = if bin == Bin::And {
+                                    (true, Bin::Or)
+                                } else {
+                                    (false, Bin::And)
+                                };
+                                bool_factors.push((b, id, cond, neg_c, Some((inner, x)), bin, f_val));
+                            } else if let Some((bin, x)) = match_arm(f_val, t_val) {
+                                let (neg_c, inner) = if bin == Bin::And {
+                                    (false, Bin::Or)
+                                } else {
+                                    (true, Bin::And)
+                                };
+                                bool_factors.push((b, id, cond, neg_c, Some((inner, x)), bin, t_val));
+                            }
                         }
                     }
                     Op::Select(cond, t_val, f_val) if opt_p8 => {
@@ -2695,8 +2819,58 @@ impl Module {
             && op_rewrites.is_empty()
             && wave_first_rewrites.is_empty()
             && bitcast_const_pairs.is_empty()
+            && bool_factors.is_empty()
         {
             return false;
+        }
+        if !bool_factors.is_empty() {
+            let i1t = self.int(1);
+            let k_true = self.bool(true);
+            let mut by_block: HashMap<usize, HashMap<u32, Vec<u32>>> = HashMap::new();
+            for (blk, sel_id, cond, neg_c, inner_opt, outer_bin, shared_a) in bool_factors {
+                let mut pre = Vec::new();
+                let eff_c = if neg_c {
+                    if let Some(orig) = self.is_bool_not_public(cond) {
+                        orig
+                    } else {
+                        let nid = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i1t,
+                            op: Op::Bin(Bin::Xor, cond, k_true),
+                        });
+                        pre.push(nid);
+                        V::Inst(nid)
+                    }
+                } else {
+                    cond
+                };
+                let rhs = if let Some((inner_bin, x)) = inner_opt {
+                    let iid = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i1t,
+                        op: Op::Bin(inner_bin, eff_c, x),
+                    });
+                    pre.push(iid);
+                    V::Inst(iid)
+                } else {
+                    eff_c
+                };
+                op_rewrites.push((sel_id, Op::Bin(outer_bin, shared_a, rhs)));
+                if !pre.is_empty() {
+                    by_block.entry(blk).or_default().insert(sel_id, pre);
+                }
+            }
+            for (blk, inserts) in by_block {
+                let old = std::mem::take(&mut self.blocks[blk].body);
+                let mut out = Vec::with_capacity(old.len() + inserts.len() * 2);
+                for id in old {
+                    if let Some(pre) = inserts.get(&id) {
+                        out.extend_from_slice(pre);
+                    }
+                    out.push(id);
+                }
+                self.blocks[blk].body = out;
+            }
         }
         for (id, c, va, ka, vb, kb, ty) in bitcast_const_pairs {
             let mk = |m: &mut Module, v: Option<V>, k: Option<u32>| -> V {
@@ -4581,7 +4755,7 @@ mod tests {
         m.terminate(b_ret, Term::Ret);
 
         // Run range fold -> merge/prune -> mesh hoist -> dead cleanup.
-        assert!(m.fold_mesh_count_ranges(Some([128, 1, 1]), true, true));
+        assert!(m.fold_mesh_count_ranges(Some([128, 1, 1]), true, true, false));
         m.optimise(opt::DEFAULT);
         assert!(m.hoist_mesh_outputs());
         m.optimise(opt::DEFAULT);
@@ -4771,7 +4945,7 @@ mod tests {
         m.call(b0, store_fn, vec![sel1, sel2]);
         m.terminate(b0, Term::Ret);
 
-        assert!(m.simplify_legacy_mul_guards(true, false));
+        assert!(m.simplify_legacy_mul_guards(true, false, false));
         m.optimise(opt::DEFAULT);
 
         let has_fabs_or_fmin = m.blocks[b0].body.iter().any(|&id| {
@@ -4948,7 +5122,7 @@ mod tests {
         m.call(b_exit, store_fn, vec![sel1, sel2, sel3]);
         m.terminate(b_exit, Term::Ret);
 
-        assert!(m.simplify_legacy_mul_guards(true, false));
+        assert!(m.simplify_legacy_mul_guards(true, false, false));
         m.optimise(opt::DEFAULT);
 
         let st_id = *m.blocks[b_exit].body.last().expect("store");
@@ -5020,7 +5194,7 @@ mod tests {
         m.call(b0, f_st, vec![first, split_sum, out_f]);
         m.terminate(b0, Term::Ret);
 
-        assert!(m.p7c_peepholes(true));
+        assert!(m.p7c_peepholes(true, false));
         m.optimise(opt::DEFAULT);
 
         let has_first = m.blocks[b0].body.iter().any(|&id| {
@@ -5197,7 +5371,7 @@ mod tests {
         m.call(b0, f_st, vec![s1, s2, s3, s4, sat2]);
         m.terminate(b0, Term::Ret);
 
-        assert!(m.simplify_legacy_mul_guards(true, true));
+        assert!(m.simplify_legacy_mul_guards(true, true, false));
         assert!(m.simplify_p8_float_guards());
         m.optimise(opt::DEFAULT);
 
@@ -5250,7 +5424,7 @@ mod tests {
         m.call(b_exit, f_st, vec![in_b_i, k0]);
         m.terminate(b_exit, Term::Ret);
 
-        assert!(m.fold_mesh_count_ranges(Some([8, 8, 1]), true, true));
+        assert!(m.fold_mesh_count_ranges(Some([8, 8, 1]), true, true, false));
         assert!(
             matches!(m.blocks[b_hdr].term, Some(Term::CondBr(c, _, _)) if m.int_value(c) == Some(-1)),
             "dead backedge guard `ugt -64, p` for `p in [0,63]` must fold to true"
@@ -5317,7 +5491,7 @@ mod tests {
         m2.terminate(b_exit, Term::Ret);
 
         let _ = (i64t, k1, k2, k3, k99, k768);
-        assert!(m2.fold_mesh_count_ranges(Some([8, 8, 1]), true, true));
+        assert!(m2.fold_mesh_count_ranges(Some([8, 8, 1]), true, true, false));
         m2.optimise(opt::DEFAULT);
         let st_id = *m2.blocks[b_exit].body.last().expect("store");
         let Op::Call(_, ref args) = m2.insts[st_id as usize].op else {
@@ -5389,7 +5563,7 @@ mod tests {
         m.call(b0, f_st, vec![aligned, wave_out, multi_sel, as_f]);
         m.terminate(b0, Term::Ret);
 
-        assert!(m.p7c_peepholes(true));
+        assert!(m.p7c_peepholes(true, false));
         m.optimise(opt::DEFAULT);
 
         let st_id = *m.blocks[b0].body.last().expect("store");
@@ -5407,6 +5581,123 @@ mod tests {
         assert!(
             matches!(m.insts[as_f_id as usize].op, Op::Cast(Cast::Bitcast, v) if v == multi_sel),
             "multi-use bitcast(select) must NOT duplicate the select under opt_p8"
+        );
+    }
+
+    #[test]
+    fn p9_select_i1_factoring_legacy_f16_range_and_legacy_mul_sinks() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let ty_in = m.func_ty(f32t, vec![i32t]);
+        let ty_u = m.func_ty(f32t, vec![i32t, f32t]);
+        let ty_b = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let ty_f16 = m.func_ty(i32t, vec![i32t, f32t]);
+        let ty_st = m.func_ty(void, vec![i1t, i1t, i32t, f32t, f32t, f32t, f32t, f32t]);
+        let f_in = m.function("dx.op.loadInput.f32", ty_in, Some(Attr::ReadNone), false);
+        let f_u = m.function("dx.op.unary.f32", ty_u, Some(Attr::ReadNone), false);
+        let f_b = m.function("dx.op.binary.f32", ty_b, Some(Attr::ReadNone), false);
+        let f_f16 = m.function("dx.op.legacyF32ToF16", ty_f16, Some(Attr::ReadNone), false);
+        let f_st = m.function("dx.op.storeOutput.mixed", ty_st, Some(Attr::NoUnwind), false);
+
+        let b0 = m.new_block();
+        let (k0, k1, k2, k3, k7, k35, k36, k130, kffff) = (
+            m.i32(0),
+            m.i32(1),
+            m.i32(2),
+            m.i32(3),
+            m.i32(7),
+            m.i32(35),
+            m.i32(36),
+            m.i32(130),
+            m.i32(0xFFFF),
+        );
+        let f0 = m.f32(0);
+        let fm1 = m.f32((-1.0f32).to_bits());
+        let a = m.call(b0, f_in, vec![k0]);
+        let b = m.call(b0, f_in, vec![k1]);
+        let c_f = m.call(b0, f_in, vec![k2]);
+        let d_f = m.call(b0, f_in, vec![k3]);
+
+        // 1) ROBDD `select i1 c, (and x, s), s` repeated with two different `s` -> factors `(!c | x)`!
+        let c1 = m.cmp(b0, pred::OGT, a, f0);
+        let x1 = m.cmp(b0, pred::OGT, b, f0);
+        let s1 = m.cmp(b0, pred::OGT, c_f, f0);
+        let s2 = m.cmp(b0, pred::OGT, d_f, f0);
+        let xs1 = m.bin(b0, Bin::And, x1, s1);
+        let sel1 = m.select(b0, c1, xs1, s1);
+        let xs2 = m.bin(b0, Bin::And, x1, s2);
+        let sel2 = m.select(b0, c1, xs2, s2);
+
+        // 2) `and(legacyF32ToF16(a), 0xFFFF)` -> `legacyF32ToF16(a)`
+        let h16 = m.call(b0, f_f16, vec![k130, a]);
+        let h16_masked = m.bin(b0, Bin::And, h16, kffff);
+
+        // 3) `legacy_mul(a, b)` absorbed by `Saturate`, `FMax(+0.0)`, `FMin(-1.0)`;
+        //    negative controls: `FMax(-1.0)` and `FMin(+0.0)` MUST keep guard!
+        let mk_lmul = |m: &mut Module, x: super::V, y: super::V| {
+            let p = m.bin(b0, Bin::Mul, x, y);
+            let xz = m.cmp(b0, pred::OEQ, x, f0);
+            let yz = m.cmp(b0, pred::OEQ, y, f0);
+            let z = m.bin(b0, Bin::Or, xz, yz);
+            (p, m.select(b0, z, f0, p))
+        };
+        let (p_sat, g_sat) = mk_lmul(&mut m, a, b);
+        let out_sat = m.call(b0, f_u, vec![k7, g_sat]);
+        let (p_fmax0, g_fmax0) = mk_lmul(&mut m, a, c_f);
+        let out_fmax0 = m.call(b0, f_b, vec![k35, f0, g_fmax0]);
+        let (p_fminm1, g_fminm1) = mk_lmul(&mut m, b, c_f);
+        let out_fminm1 = m.call(b0, f_b, vec![k36, fm1, g_fminm1]);
+        // Negative controls:
+        let (_, g_fmaxm1) = mk_lmul(&mut m, a, d_f);
+        let out_fmaxm1 = m.call(b0, f_b, vec![k35, fm1, g_fmaxm1]);
+        let (_, g_fmin0) = mk_lmul(&mut m, b, d_f);
+        let out_fmin0 = m.call(b0, f_b, vec![k36, f0, g_fmin0]);
+
+        m.call(
+            b0,
+            f_st,
+            vec![
+                sel1, sel2, h16_masked, out_sat, out_fmax0, out_fminm1, out_fmaxm1, out_fmin0,
+            ],
+        );
+        m.terminate(b0, Term::Ret);
+
+        assert!(m.fold_mesh_count_ranges(None, true, true, true));
+        assert!(m.simplify_legacy_mul_guards(true, true, true));
+        assert!(m.p7c_peepholes(true, true));
+        m.optimise(opt::DEFAULT);
+
+        let st_id = *m.blocks[b0].body.last().expect("store");
+        let Op::Call(_, ref args) = m.insts[st_id as usize].op else {
+            panic!("expected store");
+        };
+        assert_eq!(args[2], h16, "and(legacyF32ToF16, 0xFFFF) must fold away");
+        let has_select_i1 = m.blocks[b0].body.iter().any(|&id| {
+            matches!(m.insts[id as usize].op, Op::Select(..))
+                && m.types[m.insts[id as usize].ty.0 as usize] == super::TypeDef::Int(1)
+        });
+        assert!(!has_select_i1, "select i1 factoring must eliminate select i1");
+        let arg_of = |v: super::V, idx: usize| match v {
+            super::V::Inst(id) => match &m.insts[id as usize].op {
+                Op::Call(_, a) => a[idx],
+                _ => panic!("expected call"),
+            },
+            _ => panic!("expected inst"),
+        };
+        assert_eq!(arg_of(args[3], 1), p_sat, "Saturate must drop legacy_mul guard");
+        assert_eq!(arg_of(args[4], 2), p_fmax0, "FMax(+0.0) must drop legacy_mul guard");
+        assert_eq!(arg_of(args[5], 2), p_fminm1, "FMin(-1.0) must drop legacy_mul guard");
+        assert_ne!(arg_of(args[6], 2), g_sat, "sanity");
+        assert!(
+            matches!(arg_of(args[6], 2), super::V::Inst(id) if matches!(m.insts[id as usize].op, Op::Select(..))),
+            "FMax(-1.0) MUST keep legacy_mul guard (0*Inf -> 0 vs -1)"
+        );
+        assert!(
+            matches!(arg_of(args[7], 2), super::V::Inst(id) if matches!(m.insts[id as usize].op, Op::Select(..))),
+            "FMin(+0.0) MUST keep legacy_mul guard (0*Inf -> +0 vs -0/0)"
         );
     }
 }

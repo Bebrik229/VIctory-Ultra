@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, Formula, LaneExit, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -451,6 +451,12 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
+    /// Dominator-scoped cache of `Bool` values emitted on the unconditional
+    /// spine (`guard_depth == 0`) of each IR block (`VICTORY_OPT_P9`).
+    bool_dom: HashMap<(usize, Bool), V>,
+    /// Maps finalized DXIL tail / edge-split blocks back to their owning IR block.
+    dxil_to_ir: HashMap<usize, usize>,
+    in_fill_phis: bool,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -644,6 +650,7 @@ struct LaneState {
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
     bools: HashMap<(usize, Bool), V>,
+    bool_dom: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
     lane_fail: HashMap<Value, Why>,
     mask_phis: HashMap<Value, V>,
@@ -1997,6 +2004,9 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            bool_dom: HashMap::new(),
+            dxil_to_ir: HashMap::new(),
+            in_fill_phis: false,
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -2122,6 +2132,7 @@ impl<'a> Lower<'a> {
         std::mem::swap(&mut self.vals, &mut t.vals);
         std::mem::swap(&mut self.floats, &mut t.floats);
         std::mem::swap(&mut self.bools, &mut t.bools);
+        std::mem::swap(&mut self.bool_dom, &mut t.bool_dom);
         std::mem::swap(&mut self.lane_bits, &mut t.lane_bits);
         std::mem::swap(&mut self.lane_fail, &mut t.lane_fail);
         std::mem::swap(&mut self.mask_phis, &mut t.mask_phis);
@@ -2797,7 +2808,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
-        if super::speed::on(super::speed::HOIST) {
+        if super::speed::on(super::speed::HOIST) || super::opt_p9_on() {
             let mut index = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
                 index[b] = n;
@@ -2903,8 +2914,10 @@ impl<'a> Lower<'a> {
                 self.emit_mesh_counts().map_err(|w| unsupported(0, w))?;
             }
             self.tail[b] = Some(self.cur);
+            self.dxil_to_ir.insert(self.cur, b);
             self.exit(b)?;
         }
+        self.in_fill_phis = true;
         self.fill_phis()?;
         // (the paired form: the other lane's joins too; filling one lane's can ask for lane
         // masks joined in either lane, until neither has any left)
@@ -4777,20 +4790,176 @@ impl<'a> Lower<'a> {
 
     // ---- lane booleans ----
 
+    fn ir_for_bool_block(&self, at: usize) -> Option<usize> {
+        if !self.in_fill_phis && at == self.cur {
+            Some(self.cur_ir)
+        } else {
+            self.dxil_to_ir.get(&at).copied()
+        }
+    }
+
+    fn lookup_bool(&self, b: Bool, at: usize, ir_at: Option<usize>) -> Option<V> {
+        if let Some(&v) = self.bools.get(&(at, b)) {
+            return Some(v);
+        }
+        if !super::opt_p9_on() || self.idom.is_empty() {
+            return None;
+        }
+        let mut d = ir_at?;
+        loop {
+            if let Some(&v) = self.bool_dom.get(&(d, b)) {
+                return Some(v);
+            }
+            let next = *self.idom.get(d)?;
+            if next == d || next == usize::MAX {
+                break;
+            }
+            d = next;
+        }
+        None
+    }
+
+    fn cache_bool(&mut self, b: Bool, at: usize, v: V) {
+        self.bools.insert((at, b), v);
+        if super::opt_p9_on() && !self.in_fill_phis && at == self.cur && self.guard_depth == 0 {
+            self.bool_dom.entry((self.cur_ir, b)).or_insert(v);
+        }
+    }
+
+    /// Bounded DAG instruction-count estimate for lowering `b` at `(at, ir_at)`
+    /// either via its validated SOP/VALU `Formula` (`prefer_formula = true`) or
+    /// via its ROBDD (`peel` / `node`, `prefer_formula = false`), counting
+    /// already-cached and dominating `Bool`s as cost 0 (1 if negated).
+    fn bool_cost(
+        &self,
+        b: Bool,
+        at: usize,
+        ir_at: Option<usize>,
+        prefer_formula: bool,
+        seen: &mut HashSet<Bool>,
+        budget: &mut u32,
+    ) -> u32 {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return 0;
+        }
+        if self.lookup_bool(b, at, ir_at).is_some() {
+            return 0;
+        }
+        if let Some(nb) = self.x.st.bools.not_cached(b)
+            && self.lookup_bool(nb, at, ir_at).is_some()
+        {
+            return 1;
+        }
+        if !seen.insert(b) {
+            return 0;
+        }
+        if *budget == 0 {
+            return 64;
+        }
+        *budget -= 1;
+        if prefer_formula
+            && let Some(f) = self.x.st.bools.formula(b)
+        {
+            return match f {
+                Formula::Not(x) => {
+                    1 + self.bool_cost(x, at, ir_at, true, seen, budget)
+                }
+                Formula::And(x, y) | Formula::Or(x, y) | Formula::Xor(x, y) => {
+                    1 + self.bool_cost(x, at, ir_at, true, seen, budget)
+                        + self.bool_cost(y, at, ir_at, true, seen, budget)
+                }
+                Formula::Ite(c, x, y) => {
+                    1 + self.bool_cost(c, at, ir_at, true, seen, budget)
+                        + self.bool_cost(x, at, ir_at, true, seen, budget)
+                        + self.bool_cost(y, at, ir_at, true, seen, budget)
+                }
+            };
+        }
+        if let Some((_, _, neg_atom, rest)) = self.x.st.bools.peel(b) {
+            return 1
+                + u32::from(neg_atom)
+                + self.bool_cost(rest, at, ir_at, prefer_formula, seen, budget);
+        }
+        let Some((_, lo, hi)) = self.x.st.bools.node(b) else {
+            return 0;
+        };
+        match (lo, hi) {
+            (Bool::FALSE, Bool::TRUE) => 0,
+            (Bool::TRUE, Bool::FALSE) => 1,
+            (Bool::FALSE, h) | (h, Bool::TRUE) => {
+                1 + self.bool_cost(h, at, ir_at, prefer_formula, seen, budget)
+            }
+            (l, Bool::FALSE) | (Bool::TRUE, l) => {
+                2 + self.bool_cost(l, at, ir_at, prefer_formula, seen, budget)
+            }
+            (l, h) => {
+                if self.x.st.bools.not_cached(l) == Some(h) {
+                    1 + self.bool_cost(l, at, ir_at, prefer_formula, seen, budget)
+                } else {
+                    1 + self.bool_cost(l, at, ir_at, prefer_formula, seen, budget)
+                        + self.bool_cost(h, at, ir_at, prefer_formula, seen, budget)
+                }
+            }
+        }
+    }
+
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
-        if let Some(&v) = self.bools.get(&(at, b)) {
+        let ir_at = self.ir_for_bool_block(at);
+        if let Some(v) = self.lookup_bool(b, at, ir_at) {
             return Ok(v);
         }
         if let Some(nb) = self.x.st.bools.not_cached(b)
-            && let Some(&nv) = self.bools.get(&(at, nb))
+            && let Some(nv) = self.lookup_bool(nb, at, ir_at)
         {
             let t = self.s.m.bool(true);
             let v = self.s.m.bin(at, Bin::Xor, nv, t);
-            self.bools.insert((at, b), v);
+            self.cache_bool(b, at, v);
             return Ok(v);
+        }
+        if super::opt_p9_on()
+            && let Some(formula) = self.x.st.bools.formula(b)
+        {
+            let mut b1 = 64;
+            let mut s1 = HashSet::new();
+            let c_formula = self.bool_cost(b, at, ir_at, true, &mut s1, &mut b1);
+            let mut b2 = 64;
+            let mut s2 = HashSet::new();
+            let c_bdd = self.bool_cost(b, at, ir_at, false, &mut s2, &mut b2);
+            if c_formula <= c_bdd {
+                let v = match formula {
+                    Formula::Not(x) => {
+                        let xv = self.boolean(x, at)?;
+                        let t = self.s.m.bool(true);
+                        self.s.m.bin(at, Bin::Xor, xv, t)
+                    }
+                    Formula::And(x, y) => {
+                        let xv = self.boolean(x, at)?;
+                        let yv = self.boolean(y, at)?;
+                        self.s.m.bin(at, Bin::And, xv, yv)
+                    }
+                    Formula::Or(x, y) => {
+                        let xv = self.boolean(x, at)?;
+                        let yv = self.boolean(y, at)?;
+                        self.s.m.bin(at, Bin::Or, xv, yv)
+                    }
+                    Formula::Xor(x, y) => {
+                        let xv = self.boolean(x, at)?;
+                        let yv = self.boolean(y, at)?;
+                        self.s.m.bin(at, Bin::Xor, xv, yv)
+                    }
+                    Formula::Ite(c, x, y) => {
+                        let cv = self.boolean(c, at)?;
+                        let xv = self.boolean(x, at)?;
+                        let yv = self.boolean(y, at)?;
+                        self.s.m.select(at, cv, xv, yv)
+                    }
+                };
+                self.cache_bool(b, at, v);
+                return Ok(v);
+            }
         }
         if let Some((atom, is_or, neg_atom, rest)) = self.x.st.bools.peel(b) {
             let r = self.boolean(rest, at)?;
@@ -4801,7 +4970,7 @@ impl<'a> Lower<'a> {
             }
             let op = if is_or { Bin::Or } else { Bin::And };
             let v = self.s.m.bin(at, op, r, a);
-            self.bools.insert((at, b), v);
+            self.cache_bool(b, at, v);
             return Ok(v);
         }
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
@@ -4833,12 +5002,17 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(at, Bin::Or, na, h)
             }
             (l, h) => {
-                let l = self.boolean(l, at)?;
-                let h = self.boolean(h, at)?;
-                self.s.m.select(at, a, h, l)
+                if super::opt_p9_on() && self.x.st.bools.not_cached(l) == Some(h) {
+                    let l = self.boolean(l, at)?;
+                    self.s.m.bin(at, Bin::Xor, a, l)
+                } else {
+                    let l = self.boolean(l, at)?;
+                    let h = self.boolean(h, at)?;
+                    self.s.m.select(at, a, h, l)
+                }
             }
         };
-        self.bools.insert((at, b), v);
+        self.cache_bool(b, at, v);
         Ok(v)
     }
 
@@ -5122,7 +5296,9 @@ impl<'a> Lower<'a> {
         let (any, when, flipped) = if !any
             && super::opt_p7c_on()
             && let Some(neg) = self.x.st.bools.not_cached(when)
-            && self.x.st.bools.peel(when).is_some_and(|(_, is_or, _, _)| is_or)
+            && (self.x.st.bools.peel(when).is_some_and(|(_, is_or, _, _)| is_or)
+                || (super::opt_p9_on()
+                    && self.x.st.bools.formula(when) == Some(Formula::Not(neg))))
         {
             (true, neg, true)
         } else {
@@ -14152,6 +14328,7 @@ impl<'a> Lower<'a> {
         let e = self.s.m.new_block();
         self.s.m.terminate(e, Term::Br(target));
         self.edges.insert((from, to), e);
+        self.dxil_to_ir.insert(e, from);
         e
     }
 

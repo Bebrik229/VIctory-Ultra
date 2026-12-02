@@ -457,7 +457,7 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
-        self.optimise_inner(passes, None, false, false, false, false, false, false, false);
+        self.optimise_inner(passes, None, false, false, false, false, false, false, false, false);
     }
 
     /// Runs the clean-up passes named in `passes` plus the bit-exact 64-bit
@@ -474,6 +474,7 @@ impl Module {
             crate::emit::opt_p6b_on(),
             crate::emit::opt_p7c_on(),
             crate::emit::opt_p8_on(),
+            crate::emit::opt_p9_on(),
         );
     }
 
@@ -489,6 +490,7 @@ impl Module {
         opt_p6b: bool,
         opt_p7c: bool,
         opt_p8: bool,
+        opt_p9: bool,
     ) {
         if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
             if narrow64_bits && passes & DEAD != 0 {
@@ -506,19 +508,22 @@ impl Module {
                 if narrow64_bits && passes & FOLD != 0 && self.narrow64_truncs() {
                     changed = true;
                 }
-                if mesh_hoist && passes & FOLD != 0 && self.fold_mesh_count_ranges(threads, opt_p7c, opt_p8) {
+                if mesh_hoist
+                    && passes & FOLD != 0
+                    && self.fold_mesh_count_ranges(threads, opt_p7c, opt_p8, opt_p9)
+                {
                     changed = true;
                 }
                 if opt_p6b && passes & FOLD != 0 {
                     changed |= self.p6b_peepholes();
-                    changed |= self.simplify_legacy_mul_guards(opt_p7c, opt_p8);
+                    changed |= self.simplify_legacy_mul_guards(opt_p7c, opt_p8, opt_p9);
                     changed |= self.fuse_same_cond_diamonds();
                 }
                 if opt_p8 && passes & FOLD != 0 {
                     changed |= self.simplify_p8_float_guards();
                 }
                 if opt_p7c && passes & FOLD != 0 {
-                    changed |= self.p7c_peepholes(opt_p8);
+                    changed |= self.p7c_peepholes(opt_p8, opt_p9);
                     changed |= self.thread_correlated_branches();
                     changed |= self.flatten_tiny_wave_guards();
                 }
@@ -9426,7 +9431,7 @@ mod tests {
             m.call(b, store_f, vec![k1, sh32]);
             m.terminate(b, Term::Ret);
             let inputs = vec![vec![7, 13, 0x1234_5678, 0x9ABC_DEF0]];
-            m.optimise_inner(ALL, None, narrow, false, false, false, false, false, false);
+            m.optimise_inner(ALL, None, narrow, false, false, false, false, false, false, false);
             (m, inputs)
         };
         let (off, inputs) = build(false);
@@ -9489,7 +9494,7 @@ mod tests {
         for inp in &inputs {
             expected.push(run(&m, inp));
         }
-        m.optimise_inner(ALL, None, true, false, false, false, false, false, false);
+        m.optimise_inner(ALL, None, true, false, false, false, false, false, false, false);
         let has_umin = m.blocks[b]
             .body
             .iter()
@@ -9560,7 +9565,7 @@ mod tests {
             k.m.call(k.b, k.writes, vec![cross, k0]);
             k.m.terminate(k.b, Term::Ret);
 
-            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false, false, false);
+            k.m.optimise_inner(ALL, Some([64, 1, 1]), false, dead_on, false, false, false, false, false, false);
             count(&k.m)
         };
 
@@ -9610,7 +9615,7 @@ mod tests {
         let cond = lk.m.cmp(hdr, pred::IULT, iv_next, k9);
         lk.m.terminate(hdr, Term::CondBr(cond, hdr, exit));
         lk.m.terminate(exit, Term::Ret);
-        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false, false, false);
+        lk.m.optimise_inner(ALL, Some([64, 1, 1]), false, true, false, false, false, false, false, false);
         let (st_loop, bar_loop) = count(&lk.m);
         assert_eq!(st_loop, 1);
         assert_eq!(bar_loop, 2, "loop WAR barrier must be preserved");
@@ -9694,7 +9699,7 @@ mod tests {
             m.call(b_join, f_out, vec![k0, sum]);
             m.terminate(b_join, Term::Ret);
 
-            m.optimise_inner(ALL, None, false, false, false, false, false, opt_p7c, false);
+            m.optimise_inner(ALL, None, false, false, false, false, false, opt_p7c, false, false);
             m.blocks
                 .iter()
                 .flat_map(|b| b.body.iter())
@@ -9797,7 +9802,7 @@ mod tests {
             m.terminate(exit, Term::Ret);
 
             crate::emit::speed::with(crate::emit::speed::HOIST, || {
-                m.optimise_inner(ALL, None, false, false, false, false, false, false, opt_p8);
+                m.optimise_inner(ALL, None, false, false, false, false, false, false, opt_p8, false);
             });
             let V::Inst(ld_id) = ld else { unreachable!() };
             let hoisted = !m.blocks[head].body.contains(&ld_id);
@@ -9826,5 +9831,176 @@ mod tests {
             false,
             "P8 must NOT hoist SRV load out of a loop that writes a UAV"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p9_legacy_mul_saturate_fmax_fmin_and_f32tof16_hw_gpu() {
+        use crate::emit::host::{Dispatch, Host, Stride, View};
+        use crate::emit::shader::Shader;
+        use crate::emit::{HostShader, with_shader_opt};
+        use crate::native::HwStage;
+
+        let _one = crate::emit::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            return;
+        };
+        let vals: [u32; 7] = [
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            1.0f32.to_bits(),
+            (-1.0f32).to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            0x7fc0_0001, // qNaN
+        ];
+        // Pack 49 (a, b) pairs in SRV[0..98] (two dwords per pair).
+        let mut inp = Vec::with_capacity(49 * 2);
+        for &a in &vals {
+            for &b in &vals {
+                inp.push(a);
+                inp.push(b);
+            }
+        }
+        let build = |use_guard: bool| -> HostShader {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let (e, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
+            let (k0, k1, k4, k8, k20, k49) = (
+                s.m.i32(0),
+                s.m.i32(1),
+                s.m.i32(4),
+                s.m.i32(8),
+                s.m.i32(20),
+                s.m.i32(49),
+            );
+            let f0 = s.m.f32(0);
+            let f1 = s.m.f32(1.0f32.to_bits());
+            let fm1 = s.m.f32((-1.0f32).to_bits());
+            let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            let in_bounds = s.m.cmp(e, pred::IULT, tid, k49);
+            let (body, exit) = (s.m.new_block(), s.m.new_block());
+            s.m.terminate(e, Term::CondBr(in_bounds, body, exit));
+
+            let h_srv = s.heap_handle(body, k0, false, false, (11, 0));
+            let h_uav = s.heap_handle(body, k1, false, false, (11 | 0x1000, 0));
+            let in_off = s.m.bin(body, Bin::Mul, tid, k8);
+            let in_off2 = s.m.bin(body, Bin::Add, in_off, k4);
+            let u = s.m.undef(i32t);
+            let m1 = s.m.i8(1);
+            let ra = s.op(
+                body,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_srv, in_off, u, m1, k4],
+            );
+            let rb = s.op(
+                body,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_srv, in_off2, u, m1, k4],
+            );
+            let a = s.m.extract(body, ra, 0);
+            let b = s.m.extract(body, rb, 0);
+            let prod = s.m.bin(body, Bin::Mul, a, b);
+            let val = if use_guard {
+                let za = s.m.cmp(body, pred::OEQ, a, f0);
+                let zb = s.m.cmp(body, pred::OEQ, b, f0);
+                let z = s.m.bin(body, Bin::Or, za, zb);
+                s.m.select(body, z, f0, prod)
+            } else {
+                prod
+            };
+            let o_sat = s.op(body, "unary.f32", Attr::ReadNone, f32t, 7, &[val]);
+            let o_fmax0 = s.op(body, "binary.f32", Attr::ReadNone, f32t, 35, &[f0, val]);
+            let o_fmax1 = s.op(body, "binary.f32", Attr::ReadNone, f32t, 35, &[f1, val]);
+            let o_fminm1 = s.op(body, "binary.f32", Attr::ReadNone, f32t, 36, &[fm1, val]);
+            let o_f16 = s.op(body, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[a]);
+
+            let out_base = s.m.bin(body, Bin::Mul, tid, k20);
+            for (slot, v) in [
+                (0u32, s.m.cast(body, Cast::Bitcast, o_sat, i32t)),
+                (4, s.m.cast(body, Cast::Bitcast, o_fmax0, i32t)),
+                (8, s.m.cast(body, Cast::Bitcast, o_fmax1, i32t)),
+                (12, s.m.cast(body, Cast::Bitcast, o_fminm1, i32t)),
+                (16, o_f16),
+            ] {
+                let off_k = s.m.i32(slot);
+                let dst = s.m.bin(body, Bin::Add, out_base, off_k);
+                s.op(
+                    body,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    s.t.void,
+                    140,
+                    &[h_uav, dst, u, v, u, u, u, m1, k4],
+                );
+            }
+            s.m.terminate(body, Term::Br(exit));
+            s.m.terminate(exit, Term::Ret);
+            let mut dxil = with_shader_opt(0, || s.finish());
+            if let Ok(mut v) = crate::emit::validator::Validator::load(
+                crate::emit::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).expect("valid dxil");
+            }
+            HostShader {
+                stage: HwStage::Cs,
+                dxil,
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                table_reads: None,
+                code_table: Vec::new(),
+            }
+        };
+        let run = |sh: &HostShader| -> Vec<u32> {
+            let (root, pso) = host.compute_pipeline(sh).expect("pso");
+            let views = [
+                View::Buffer {
+                    data: &inp,
+                    stride: Stride::Raw,
+                },
+                View::RawUav(49 * 5),
+            ];
+            let d = Dispatch {
+                roots: Vec::new(),
+                views: &views,
+                samplers: &[],
+                groups: [1, 1, 1],
+            };
+            let outs = host.dispatch(&root, &pso, &d).expect("dispatch");
+            outs[0].clone()
+        };
+        let guarded = run(&build(true));
+        let plain = run(&build(false));
+        for i in 0..49 {
+            let (a, b) = (vals[i / 7], vals[i % 7]);
+            for k in 0..4 {
+                assert_eq!(
+                    guarded[i * 5 + k],
+                    plain[i * 5 + k],
+                    "RTX 5070 parity mismatch pair=({a:#x},{b:#x}) op={k}: guarded={:#x} plain={:#x}",
+                    guarded[i * 5 + k],
+                    plain[i * 5 + k]
+                );
+            }
+            assert_eq!(
+                guarded[i * 5 + 4] >> 16,
+                0,
+                "legacyF32ToF16 must clear upper 16 bits for a={a:#x}: got {:#x}",
+                guarded[i * 5 + 4]
+            );
+        }
     }
 }

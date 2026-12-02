@@ -509,7 +509,8 @@ pub fn translation_fingerprint() -> Vec<u8> {
         | (u16::from(opt_sink_inputs_on()) << 10)
         | (u16::from(opt_p6b_on()) << 11)
         | (u16::from(opt_p7c_on()) << 12)
-        | (u16::from(opt_p8_on()) << 13);
+        | (u16::from(opt_p8_on()) << 13)
+        | (u16::from(opt_p9_on()) << 14);
     out.extend_from_slice(&p4_bits.to_le_bytes());
     out
 }
@@ -583,6 +584,21 @@ pub fn opt_p8_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P8").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_OPT_P9` (default on unless `0`): bit-exact Blackwell shader compiler
+/// passes: compact SOP/VALU formula DAG + dominator-scoped `Bool` reuse +
+/// Coudert-Madre `Restrict` care-set BDD minimization + complement-arm `xor`
+/// lowering, `select i1` algebraic factoring, `LegacyF32ToF16` 16-bit range
+/// propagation, `Saturate`/`FMax(>=+0.0)`/`FMin(<0.0)` `legacy_mul` guard
+/// elision, and immutable host root SRV (`t249`/`t251`/`t252`/`t255`) GVN/LICM.
+pub fn opt_p9_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_P9.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P9").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -599,6 +615,7 @@ thread_local! {
     pub(crate) static TEST_OPT_P6B: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P7C: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P8: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_P9: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant

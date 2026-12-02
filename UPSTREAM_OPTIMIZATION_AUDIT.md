@@ -471,6 +471,55 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - Top pixel shader `fd08d25a+2af15279`: **`1.852 -> 1.759 ms` (`-0.093 ms` / `-5.0%`)**; `0a2ea81c+19acd330`: **`-3.3%`**.
   - All three PNGs (`p8-ab1.png` `1,754,050 B`, `p8-ab2.png` `1,749,211 B`, `p8-prof-pt7.png` `1,734,705 B`) visually verified 100% lossless.
 
+---
+
+## 17. Batch P9a (2026-12-02) — Compact `Formula` DAG + Dominator-Scoped `bool_dom` Mask Lowering, Coudert-Madre `Restrict`, `select i1` Factoring & `legacy_mul` Absorbing Sinks (`VICTORY_OPT_P9`)
+
+### RTX 5070 Blackwell Hardware Parity Verification (`p9_legacy_mul_saturate_fmax_fmin_and_f32tof16_hw_gpu`, `opt.rs`)
+- **49/49 bit-exact parity** across all `{+0.0, -0.0, +1.0, -1.0, +Inf, -Inf, qNaN}` operand pairs on RTX 5070 Blackwell proving:
+  1. `Saturate(a * b)`, `FMax(c >= +0.0 finite, a * b)`, and `FMin(c < 0.0 finite, a * b)` produce identical outputs to guarded `legacy_mul(a, b)` (because `+0.0 * ±Inf = NaN`, and DXIL `Saturate`/`FMax`/`FMin` map `NaN` identically to `0.0` / `c` — negative controls `FMax(-1.0, …)` and `FMin(+0.0, …)` intentionally stay guarded).
+  2. `dx.op.legacyF32ToF16` clears upper bits `[31:16] == 0` in hardware (`[0, 0xFFFF]` range proven), eliminating all redundant `and(..., 65535)` masks.
+
+### Implemented in Batch P9a (`VICTORY_OPT_P9`, default ON unless `"0"`, Original Architectural Implementations, GPL-3.0-or-later)
+- `crates/victory-shader/src/emit/mod.rs` & `crates/victory-gpu/src/shader_cache.rs`: added `opt_p9_on()`, `TEST_OPT_P9`, `translation_fingerprint()` bit 14, and boolean cache key `VICTORY_OPT_P9=1`/`=0`.
+- `crates/victory-shader/src/structure.rs`:
+  1. Compact **`Formula` DAG** (`Not`, `And`, `Or`, `Xor`, `Ite`) recorded during `masks_in_order` with strict acyclicity (`child < node`) and paused during semantic queries (`edge`/`join`/`implies`/`forget`/`given`).
+  2. Bottom-up variable-support bitset validation in `prepare_peels` (`support(child) ⊆ support(parent)`) guaranteeing 100% SSA dominance safety when lowering `Formula` ops instead of canonical ROBDDs.
+  3. Bounded **Coudert-Madre `restrict_care`** (`budget=256`, `memo<4096`) in `Bools::given()`, accepted strictly when fewer BDD nodes than single-variable `given`.
+- `crates/victory-shader/src/emit/lower.rs`:
+  1. Dominator-scoped **`bool_dom: HashMap<(usize, Bool), V>`** on BOTH `Lower` and `LaneState` (swapped in `swap_lanes()` for paired Wave64!), with `dxil_to_ir` mapping, `in_fill_phis` guard, spine-only caching (`guard_depth == 0`), and `self.idom` enabled whenever `HOIST || opt_p9_on()`.
+  2. Minimum-cost `bool_cost` lowering choosing between compact `Formula` DAG and ROBDD (`peel`/`node`), complement-arm `xor(a, l)` lowering when `not_cached(l) == Some(h)`, and `wave_wide` De Morgan polarity inversion on `Formula::Not(neg)` (`WaveAllTrue(!E) -> !WaveAnyTrue(E)`).
+- `crates/victory-shader/src/emit/bitcode/mesh_hoist.rs` & `crates/victory-shader/src/emit/bitcode/opt.rs`:
+  1. `fold_mesh_count_ranges`: `dx.op.legacyF32ToF16 -> [0, 0xFFFF]`.
+  2. `simplify_legacy_mul_guards`: drops `legacy_mul` zero-guard when 100% of uses are absorbing sinks (`Saturate`, `FMax(c >= +0.0 finite)`, `FMin(c < 0.0 finite)`).
+  3. `p7c_peepholes`: algebraic factoring of `select i1` (`select c, (and x, a), a -> a & (!c | x)` and all 4 `And`/`Or` arm variants + constant-arm `select i1`) exposing shared factors to GVN.
+
+### Offline Verification & 25 Hot GTA VI Shaders (Apples-to-Apples `SLOT_REMAP=1`: `.p8.ll -> .p9a.ll`, 25/25 `dxil.dll` VALID, 3,668/3,668 Warmed `warm-bad.txt = 0 B`)
+- Unit & RTX 5070 hardware GPU parity tests: **43/43 fast tests + 90/90 full GPU parity tests PASSED (0 failed)** (`structure::tests::p9_formula_dag_and_restrict_care_exact`, `mesh_hoist::tests::p9_select_i1_factoring_legacy_f16_range_and_legacy_mul_sinks`, `opt::tests::p9_legacy_mul_saturate_fmax_fmin_and_f32tof16_hw_gpu`, `wave64_tests::`, `lds_sub_tests::`, `valu_tests::`, `the_passes_compute_what_they_did_without_them_on_the_card`).
+- Aggregate 25 hot GTA VI shaders (`SLOT_REMAP=1`, zero regressions on any shader):
+  - Instructions: **`256,085 -> 242,557` (`-13,528` / `-5.3%`)** (`compute_0a5ecfee -3,915 / -13.5%`, `compute_922e1d0e -2,758`, `compute_be6ce5d8 -2,558`, `pixel_2af15279 -1,149 / -9.4%`, `pixel_b3d05023 -1,101 / -9.3%`, `pixel_19acd330 -1,039 / -9.3%`).
+  - `i1` ops: **`62,420 -> 50,796` (`-11,624` / `-18.6%`)**; **`select i1`: `3,725 -> 97` (`-3,628` / `-97.4%`)**; `select`: **`-4,108` (`-9.9%`)**.
+  - `oeq0` (`legacy_mul` zero checks): **`10,725 -> 9,997` (`-728` / `-6.8%`)**; `f16` redundant `0xFFFF` masks: **`158 -> 0` (`-100%`)**; `WaveAllTrue`: **`219 -> 0` (`-100%`, converted to `WaveAnyTrue`)**.
+  - Warmed NVIDIA Blackwell SASS library (`cache-p9a\pipelines\host-pipelines-sdk619.bin`, 3,668/3,668 `warm --used`, `warm-bad.txt = 0 B`): **`170.2 MB -> 165.7 MB` (`-4.47 MB` smaller Blackwell SASS; `-10.9 MB` cumulative since P6b)**.
+
+### Controlled Native 1440p Lossless A/B & Per-Shader GPU Timer Verification (RTX 5070 12 GB, `Scale=1.0`, `cache-p9a`, `q=0`, `exit=0`, `rustc=0`, ALL PNGs visually verified 100% lossless)
+| Run | Config | FPS avg (min–max) | p50 ms (min) | 1% low (pk) | gpu busy | idle ms | prep ms | cb ms | draws/f | pwr / mem% | fb / sh MB | rx PCIe MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `p8-prof-pt7` | P8 (`4b71e6ff`) + `OUR_PASS_TIMING=7` (`q=0`) | 25.24 (24.78–25.74) | 38.5 (37.9) | 11.9 (14.9) | 97.2% | 1.1 | 19.4 | 9.2 | 6,044 | 136 W / 13.2% | 10,776 / 6,293 | 6,472 |
+| **`p9a-prof-pt7`** | **P9a (`OPT_P9=1`) + `OUR_PASS_TIMING=7` (`q=0`)** | **27.05 (26.26–27.80)** | **35.6 (34.9)** | **12.5 (15.1)** | **96.7%** | **1.2** | **16.2** | **7.2** | **5,919** | **140 W / 14.0%** | **10,688 / 6,166** | **6,876** |
+| `p8-ab2` | P8 (`4b71e6ff`, `cache-p8`, `q=0`) | 29.68 (29.11–30.17) | 32.5 (32.0) | 13.8 (18.9) | 94.6% | 1.8 | 18.4 | 8.6 | 5,594 | 147 W / 15.1% | 10,939 / 5,300 | 7,085 |
+| **`p9a-ab1`** | **P9a (`cache-p9a`, `OPT_P9=1`, `q=0`)** | **29.52 (28.64–30.24)** | **33.1 (32.2)** | **13.8 (18.5)** | **95.4%** | **1.6** | **18.0** | **7.5** | **5,943** | **147 W / 15.0%** | **10,838 / 5,627** | **8,301** |
+| `p9a-ab2` | P9a (`cache-p9a`, heavy spawn + CPU submit starve) | 25.55 (23.16–27.12) | 37.1 (35.9) | 10.3 (14.5) | 87.5% | 5.0 | 18.8 | 10.0 | 6,302 | 135 W / 13.0% | 10,949 / 5,618 | 7,966 |
+
+- **Hardware GPU-timer proof (`p8-prof-pt7 -> p9a-prof-pt7`, `q=0`, matched `5,919 vs 6,044` draws, `busy=96.7%`):**
+  - **PT7 FPS:** **`25.24 -> 27.05 fps` (`+1.81 fps` / `+7.2%`)**, **`p50 38.5 -> 35.6 ms` (`-2.9 ms`)**.
+  - **Total GPU card time (5-window avg):** **`37.35 ms -> 34.75 ms` (`-2.61 ms` / `-7.0%`; `-6.74 ms / -16.2%` cumulative vs P6b's `41.49 ms`)**.
+  - **Title draws:** **`17.10 -> 15.80 ms` (`-1.30 ms` / `-7.6%`)** — per-draw timings improved across every top pixel shader: `fd08d25a+2af15279` (`34.5 -> 31.3 us/draw`, `-9.3%`), `b6837618+b3d05023` (`121 -> 81 us/draw`, `-33%`), `0a2ea81c+19acd330` (`5.25 -> 4.65 us/draw`, `-11.4%`), `8c8f0165+4cde9067` (`3.15 -> 2.64 us/draw`, `-16.2%`), `3b408d7e+c5d4ff74` (`13.6 -> 11.9 us/draw`, `-12.5%`), fixed-draw `25ebc920+1cd9bc63=1.0` (`0.463 -> 0.454 ms`) and `7affbd5b+6318f669=1.0` (`0.362 -> 0.354 ms`).
+  - **Title compute (scene-invariant dispatches):** **`14.19 -> 13.50 ms` (`-0.68 ms` / `-4.8%`)** — `0a5ecfee -22.7%`, `71883e40 -13.8%`, `be6ce5d8 -10.8%`, `d9978c76 -6.3%`, `e4a9f58e -6.2%`, `df11dcd0 -3.7%`, `34fb51b8 -3.5%`.
+- **Diagnostic finding from `p9a-ab2`:** heavy random parking-lot spawn (`6,302` draws vs `5,594` in `p8-ab2`) pushed `reaper` object-drop time to `25–33 ms/frame` and exposed `starved_by_submit=2.8–4.7 ms` (`gpu_busy=87.5%`, `idle=5.0 ms`), identifying CPU-side submit/reaper overhead as a key target alongside GPU card passes & barriers for Batch P9b.
+- All three PNGs (`p9a-ab1.png` `1,758,795 B`, `p9a-prof-pt7.png` `1,750,962 B`, `p9a-ab2.png` `1,738,777 B`) visually verified 100% lossless.
+
+
 
 
 

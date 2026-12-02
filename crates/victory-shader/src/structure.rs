@@ -52,6 +52,18 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// Compact algebraic formula that originally produced a [`Bool`] node during
+/// mask structurisation, validated to be strictly acyclic (`child < node`) and
+/// variable-support-safe (`support(child) ⊆ support(node)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Formula {
+    Not(Bool),
+    And(Bool, Bool),
+    Or(Bool, Bool),
+    Xor(Bool, Bool),
+    Ite(Bool, Bool, Bool),
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -65,6 +77,8 @@ pub struct Bools {
     ids: Map<Atom, u32>,
     peels: Map<Bool, Option<(Atom, bool, bool, Bool)>>,
     nots: Map<Bool, Bool>,
+    formulas: Vec<Option<Formula>>,
+    recording: bool,
     overflow: bool,
 }
 
@@ -128,7 +142,36 @@ impl Bools {
             ids: Map::default(),
             peels: Map::default(),
             nots: Map::default(),
+            formulas: vec![None, None],
+            recording: false,
             overflow: false,
+        }
+    }
+
+    /// Validated compact SOP/VALU formula for `b` (strictly acyclic and
+    /// support-subset-safe so every referenced atom dominates any site where
+    /// `b` is emitted).
+    pub fn formula(&self, b: Bool) -> Option<Formula> {
+        self.formulas.get(b.0 as usize).copied().flatten()
+    }
+
+    fn record_formula(&mut self, r: Bool, f: Formula) {
+        if !self.recording || r.0 <= 1 {
+            return;
+        }
+        let idx = r.0 as usize;
+        if self.formulas[idx].is_some() {
+            return;
+        }
+        let ok = match f {
+            Formula::Not(a) => a.0 < r.0,
+            Formula::And(a, b) | Formula::Or(a, b) | Formula::Xor(a, b) => {
+                a.0 < r.0 && b.0 < r.0
+            }
+            Formula::Ite(c, a, b) => c.0 < r.0 && a.0 < r.0 && b.0 < r.0,
+        };
+        if ok {
+            self.formulas[idx] = Some(f);
         }
     }
 
@@ -197,6 +240,7 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
+        self.formulas.push(None);
         self.unique.insert((v, lo, hi), b);
         b
     }
@@ -233,20 +277,31 @@ impl Bools {
     }
 
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        let r = self.ite(a, b, Bool::FALSE);
+        self.record_formula(r, Formula::And(a, b));
+        r
     }
 
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        let r = self.ite(a, Bool::TRUE, b);
+        self.record_formula(r, Formula::Or(a, b));
+        r
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        let r = self.ite(a, Bool::FALSE, Bool::TRUE);
+        self.record_formula(r, Formula::Not(a));
+        r
     }
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
+        let prev = self.recording;
+        self.recording = false;
         let nb = self.not(b);
-        self.ite(a, nb, b)
+        let r = self.ite(a, nb, b);
+        self.recording = prev;
+        self.record_formula(r, Formula::Xor(a, b));
+        r
     }
 
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
@@ -349,13 +404,25 @@ impl Bools {
     }
 
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
+        let prev = self.recording;
+        self.recording = false;
         let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        let res = self.and(a, nb) == Bool::FALSE;
+        self.recording = prev;
+        res
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
     fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+        let prev = self.recording;
+        self.recording = false;
+        let r = self.forget_inner(b, from, memo);
+        self.recording = prev;
+        r
+    }
+
+    fn forget_inner(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
@@ -363,8 +430,8 @@ impl Bools {
         if let Some(&r) = memo.get(&b) {
             return r;
         }
-        let lo = self.forget(lo, from, memo);
-        let hi = self.forget(hi, from, memo);
+        let lo = self.forget_inner(lo, from, memo);
+        let hi = self.forget_inner(hi, from, memo);
         let r = if self.born[v as usize] >= from {
             self.or(lo, hi)
         } else {
@@ -392,8 +459,87 @@ impl Bools {
         r
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
+    /// Count distinct non-terminal BDD nodes in `b` up to `limit`.
+    fn bdd_size(&self, b: Bool, limit: usize) -> usize {
+        if b.0 <= 1 {
+            return 0;
+        }
+        let mut seen: HashSet<Bool> = HashSet::new();
+        let mut stack = vec![b];
+        while let Some(x) = stack.pop() {
+            if x.0 <= 1 || !seen.insert(x) {
+                continue;
+            }
+            if seen.len() >= limit {
+                return limit;
+            }
+            let (_, lo, hi) = self.nodes[x.0 as usize];
+            stack.push(lo);
+            stack.push(hi);
+        }
+        seen.len()
+    }
+
+    /// Coudert-Madre `Restrict(f, c)`: exact BDD minimization under care set `c`
+    /// satisfying `(restrict_care(f, c) & c) == (f & c)` for every lane in `c`,
+    /// never introducing variables outside `support(f)`. Bounded by `budget` so
+    /// compile time stays O(1) on giant shaders.
+    fn restrict_care(
+        &mut self,
+        f: Bool,
+        c: Bool,
+        memo: &mut Map<(Bool, Bool), Bool>,
+        budget: &mut usize,
+    ) -> Bool {
+        if c == Bool::TRUE || f.0 <= 1 || c == Bool::FALSE {
+            return f;
+        }
+        if f == c {
+            return Bool::TRUE;
+        }
+        if *budget == 0 || self.nodes.len() >= MAX_NODES / 2 {
+            return f;
+        }
+        if let Some(&r) = memo.get(&(f, c)) {
+            return r;
+        }
+        *budget -= 1;
+        let (fv, fl, fh) = self.nodes[f.0 as usize];
+        let (cv, cl, ch) = self.nodes[c.0 as usize];
+        let r = if fv < cv {
+            let lo = self.restrict_care(fl, c, memo, budget);
+            let hi = self.restrict_care(fh, c, memo, budget);
+            self.mk(fv, lo, hi)
+        } else if cv < fv {
+            if cl == Bool::FALSE {
+                self.restrict_care(f, ch, memo, budget)
+            } else if ch == Bool::FALSE {
+                self.restrict_care(f, cl, memo, budget)
+            } else {
+                let c_any = self.or(cl, ch);
+                self.restrict_care(f, c_any, memo, budget)
+            }
+        } else if cl == Bool::FALSE {
+            self.restrict_care(fh, ch, memo, budget)
+        } else if ch == Bool::FALSE {
+            self.restrict_care(fl, cl, memo, budget)
+        } else {
+            let lo = self.restrict_care(fl, cl, memo, budget);
+            let hi = self.restrict_care(fh, ch, memo, budget);
+            self.mk(fv, lo, hi)
+        };
+        if memo.len() < (1 << 12) {
+            memo.insert((f, c), r);
+        }
+        r
+    }
+
+    /// `b` with each atom that `known` decides replaced by its value, plus
+    /// (under `VICTORY_OPT_P9`) Coudert-Madre care-set `Restrict` whenever it
+    /// strictly reduces the BDD node count.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+        let prev = self.recording;
+        self.recording = false;
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
@@ -403,6 +549,23 @@ impl Bools {
                 b = self.restrict(b, v, false, &mut Map::default());
             }
         }
+        if crate::emit::opt_p9_on() && b.0 > 1 && known.0 > 1 && self.nodes.len() < MAX_NODES / 2 {
+            if self.implies(known, b) {
+                b = Bool::TRUE;
+            } else {
+                let nb = self.not(b);
+                if self.implies(known, nb) {
+                    b = Bool::FALSE;
+                } else {
+                    let mut budget = 256usize;
+                    let cand = self.restrict_care(b, known, &mut Map::default(), &mut budget);
+                    if cand != b && self.bdd_size(cand, 512) < self.bdd_size(b, 512) {
+                        b = cand;
+                    }
+                }
+            }
+        }
+        self.recording = prev;
         b
     }
 
@@ -451,6 +614,94 @@ impl Bools {
     }
 
     fn prepare_peels(&mut self, roots: impl IntoIterator<Item = Bool>) {
+        self.recording = false;
+        let roots: Vec<Bool> = roots.into_iter().collect();
+        // Validate recorded SOP/VALU formulas for 100% SSA dominance safety:
+        // keep `formulas[id]` ONLY when every child's variable support is a
+        // subset of `id`'s own support (guaranteed acyclic since `child < id`).
+        let n_words = self.atoms.len().div_ceil(64);
+        if crate::emit::opt_p9_on() && n_words > 0 && n_words <= 32 {
+            let mut reach_set: HashSet<Bool> = HashSet::new();
+            let mut work: Vec<Bool> = roots.clone();
+            while let Some(b) = work.pop() {
+                if b.0 <= 1 || !reach_set.insert(b) {
+                    continue;
+                }
+                if reach_set.len() > 65_536 {
+                    reach_set.clear();
+                    break;
+                }
+                let (_, lo, hi) = self.nodes[b.0 as usize];
+                work.extend([lo, hi]);
+                if let Some(f) = self.formulas[b.0 as usize] {
+                    match f {
+                        Formula::Not(a) => work.push(a),
+                        Formula::And(a, c) | Formula::Or(a, c) | Formula::Xor(a, c) => {
+                            work.extend([a, c]);
+                        }
+                        Formula::Ite(c, a, d) => work.extend([c, a, d]),
+                    }
+                }
+            }
+            if !reach_set.is_empty() {
+                let mut sorted: Vec<u32> = reach_set.iter().map(|b| b.0).collect();
+                sorted.sort_unstable();
+                let mut pos: Map<u32, usize> = Map::default();
+                pos.reserve(sorted.len());
+                for (i, &id) in sorted.iter().enumerate() {
+                    pos.insert(id, i);
+                }
+                let mut bits = vec![0u64; sorted.len() * n_words];
+                for (i, &id) in sorted.iter().enumerate() {
+                    let (v, lo, hi) = self.nodes[id as usize];
+                    let base = i * n_words;
+                    if v != TERMINAL {
+                        bits[base + (v as usize) / 64] |= 1u64 << (v & 63);
+                    }
+                    for child in [lo, hi] {
+                        if let Some(&ci) = pos.get(&child.0) {
+                            let cbase = ci * n_words;
+                            for w in 0..n_words {
+                                bits[base + w] |= bits[cbase + w];
+                            }
+                        }
+                    }
+                }
+                let is_subset = |child: Bool, parent_i: usize, bits: &[u64]| -> bool {
+                    if child.0 <= 1 {
+                        return true;
+                    }
+                    let Some(&ci) = pos.get(&child.0) else {
+                        return false;
+                    };
+                    let (cb, pb) = (ci * n_words, parent_i * n_words);
+                    (0..n_words).all(|w| (bits[cb + w] & !bits[pb + w]) == 0)
+                };
+                for (i, &id) in sorted.iter().enumerate() {
+                    if let Some(f) = self.formulas[id as usize] {
+                        let ok = match f {
+                            Formula::Not(a) => is_subset(a, i, &bits),
+                            Formula::And(a, c) | Formula::Or(a, c) | Formula::Xor(a, c) => {
+                                is_subset(a, i, &bits) && is_subset(c, i, &bits)
+                            }
+                            Formula::Ite(c, a, d) => {
+                                is_subset(c, i, &bits)
+                                    && is_subset(a, i, &bits)
+                                    && is_subset(d, i, &bits)
+                            }
+                        };
+                        if !ok {
+                            self.formulas[id as usize] = None;
+                        }
+                    }
+                }
+            } else {
+                self.formulas.fill(None);
+            }
+        } else {
+            self.formulas.fill(None);
+        }
+
         let mut max_var = vec![0u32; 2];
         let sync_max = |nodes: &[(u32, Bool, Bool)], max_var: &mut Vec<u32>| {
             for id in max_var.len()..nodes.len() {
@@ -465,7 +716,7 @@ impl Bools {
                 max_var.push(mv);
             }
         };
-        let mut stack: Vec<Bool> = roots.into_iter().collect();
+        let mut stack: Vec<Bool> = roots;
         let mut cof_memo: Map<(u32, Bool), (Bool, Bool)> = Map::default();
         while let Some(b) = stack.pop() {
             if b.0 <= 1 || self.peels.contains_key(&b) {
@@ -495,6 +746,15 @@ impl Bools {
             match peel {
                 Some((_, _, _, rest)) => stack.push(rest),
                 None => stack.extend([lo, hi]),
+            }
+            if let Some(f) = self.formulas[b.0 as usize] {
+                match f {
+                    Formula::Not(a) => stack.push(a),
+                    Formula::And(a, c) | Formula::Or(a, c) | Formula::Xor(a, c) => {
+                        stack.extend([a, c]);
+                    }
+                    Formula::Ite(c, a, d) => stack.extend([c, a, d]),
+                }
             }
         }
         let mut not_memo: Map<Bool, Option<Bool>> = Map::default();
@@ -800,6 +1060,7 @@ impl<'a> Lanes<'a> {
             }
             // EXEC where known in this block (read or written so far).
             let mut now = None;
+            self.b.recording = true;
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if inst.read(Reg::S(EXEC)).is_some() {
                     let e = self.exec(inst);
@@ -817,6 +1078,7 @@ impl<'a> Lanes<'a> {
                 self.when[b] = Some(self.branch(last));
                 self.wave_any[b] = self.wave_kind(last);
             }
+            self.b.recording = false;
         }
         execs
     }
@@ -827,14 +1089,18 @@ impl<'a> Lanes<'a> {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
-        match self.when[q] {
+        let prev = self.b.recording;
+        self.b.recording = false;
+        let res = match self.when[q] {
             Some(w) if taken => self.b.and(c, w),
             Some(w) => {
                 let nw = self.b.not(w);
                 self.b.and(c, nw)
             }
             None => c,
-        }
+        };
+        self.b.recording = prev;
+        res
     }
 
     /// Joins whose constant fails on some edge, and joins that need another
@@ -1134,6 +1400,8 @@ impl<'a> Lanes<'a> {
             return Some((m, derived));
         }
         if !self.unresolved.contains(&id) {
+            let prev = self.b.recording;
+            self.b.recording = false;
             for value in [true, false] {
                 let b = &mut self.b;
                 let holds = forward.iter().all(|&(e, m)| {
@@ -1141,6 +1409,7 @@ impl<'a> Lanes<'a> {
                     b.implies(e, m)
                 });
                 if holds {
+                    self.b.recording = prev;
                     self.joins.push(Join {
                         block,
                         id,
@@ -1152,6 +1421,7 @@ impl<'a> Lanes<'a> {
                     return Some((m, derived));
                 }
             }
+            self.b.recording = prev;
         }
         if self.phi_join_ids.insert(id) {
             self.phi_joins.push(PhiJoin {
@@ -1253,7 +1523,9 @@ impl<'a> Lanes<'a> {
                 } else {
                     let born = self.born(scc);
                     let u = self.b.atom(Atom::Uniform(scc), born);
-                    (self.b.ite(u, a, c), None)
+                    let r = self.b.ite(u, a, c);
+                    self.b.record_formula(r, Formula::Ite(u, a, c));
+                    (r, None)
                 }
             }
             _ => {
@@ -2029,5 +2301,51 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn p9_formula_dag_and_restrict_care_exact() {
+        let mut b = Bools::new();
+        b.recording = true;
+        let a: Vec<Bool> = (0..6).map(|i| b.atom(Atom::Constant(i + 2), 0)).collect();
+        let d: Vec<Bool> = (0..6).map(|i| b.atom(Atom::Constant(i + 100), 0)).collect();
+        let mut prod_a = a[0];
+        let mut prod_d = d[0];
+        for i in 1..6 {
+            prod_a = b.and(prod_a, a[i]);
+            prod_d = b.and(prod_d, d[i]);
+        }
+        let joined = b.or(prod_a, prod_d);
+        let neg = b.not(joined);
+        // Cancelled variable `(a0 & a1) | (a0 & !a1) == a0`: must not attach a formula to `a0`.
+        let xy = b.and(a[0], a[1]);
+        let n_a1 = b.not(a[1]);
+        let xny = b.and(a[0], n_a1);
+        let cancelled = b.or(xy, xny);
+        assert_eq!(cancelled, a[0]);
+        // Multi-variable care set `(a0 | a1)`: `given(a0 | a1 | a2, a0 | a1) == TRUE`.
+        let c01 = b.or(a[0], a[1]);
+        let f012 = b.or(c01, a[2]);
+        assert_eq!(b.given(f012, c01), Bool::TRUE);
+        // Care set `(a0 & a1) | (!a0 & a2)`: verify `(restrict_care(f, c) & c) == (f & c)`.
+        let na0 = b.not(a[0]);
+        let c_hi = b.and(a[0], a[1]);
+        let c_lo = b.and(na0, a[2]);
+        let care = b.or(c_hi, c_lo);
+        let t1 = b.and(a[1], a[3]);
+        let t2 = b.and(a[2], a[4]);
+        let f = b.ite(a[0], t1, t2);
+        let r = b.given(f, care);
+        let lhs = b.and(r, care);
+        let rhs = b.and(f, care);
+        assert_eq!(lhs, rhs, "Coudert-Madre Restrict must match f on care set");
+        assert!(b.bdd_size(r, 64) <= b.bdd_size(f, 64));
+
+        b.prepare_peels([neg, f, r]);
+        assert_eq!(b.formula(neg), Some(Formula::Not(joined)));
+        assert_eq!(b.formula(joined), Some(Formula::Or(prod_a, prod_d)));
+        assert_eq!(b.formula(a[0]), None);
+        assert_eq!(b.not_cached(joined), Some(neg));
+        assert_eq!(b.not_cached(neg), Some(joined));
     }
 }
