@@ -700,9 +700,9 @@ fn card_limits() -> (u64, u64) {
         if max_mb_env.is_none()
             && active_card_windows_configured()
             && vram_budget.is_some_and(|b| (b >> 20) >= 10 * 1024)
-            && max_bytes < (1024 << 20)
+            && max_bytes < (1280 << 20)
         {
-            max_bytes = 1024 << 20;
+            max_bytes = 1280 << 20;
         }
         if card_all() {
             min_bytes = 0;
@@ -783,31 +783,39 @@ pub(crate) fn card_room_kept() -> u64 {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
-/// (Coder W) `VICTORY_CARD_LISTS=1` (default off; from foxhound 441446d and 8c1fa5d): the copies
-/// in the card's memory whose CPU side changed are taken from a list made as they are touched,
-/// not found by a walk over all of them (~3,900) at every submission; and spread work wakes one
-/// helper thread per job beyond the caller's, not all of them. The same copies are sent, the
-/// same jobs run.
+/// `VICTORY_CARD_LISTS` (default on unless `0`; provenance: Corgansm/victory-corgi
+/// e02057d9f + foxhound 441446d & 8c1fa5d, GPL-3.0-or-later): the copies in the
+/// card's memory whose CPU side changed are taken from a list made as they are
+/// touched (`TOUCHED`), not found by walking all ~3,500 `CARDED` entries at every
+/// submission.
 fn card_lists() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_LISTS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_LISTS").is_none_or(|v| v != "0"))
 }
 
 /// (`VICTORY_CARD_LISTS`) The copies touched since [`card_dirty`] last took them.
 static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
-/// `shadow`, just made with a card side, among [`CARDED`]; with the switch it knows itself, and
-/// one touched before that is on [`TOUCHED`] at once.
+/// `shadow`, just made with a card side, among [`CARDED`]; with `card_lists()`
+/// it knows itself, and one touched before that is queued on [`TOUCHED`] at once.
+/// Dead weak entries in [`CARDED`] are pruned as the list doubles.
 fn carded(shadow: &Arc<Shadow>) {
     let Some(card) = &shadow.card else {
         return;
     };
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    let me = Arc::downgrade(shadow);
     if card_lists() {
-        let _ = card.me.set(Arc::downgrade(shadow));
+        let _ = card.me.set(me.clone());
         if card.has_dirty.load(Ordering::Acquire) {
-            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
+    }
+    static PRUNE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1024);
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    carded.push(me);
+    if carded.len() >= PRUNE_AT.load(Ordering::Relaxed) {
+        carded.retain(|w| w.strong_count() > 0);
+        PRUNE_AT.store((carded.len() * 2).max(1024), Ordering::Relaxed);
     }
 }
 
@@ -1043,10 +1051,10 @@ fn window_card_percent(budget: u64, mapped_bar: bool) -> u64 {
             && (10 * 1024..=12 * 1024).contains(&mb)
             && host().is_some_and(|h| h.nvapi_window_memory())
         {
-            // Keep >=17% local VRAM headroom on 12 GB NVIDIA cards so NVAPI BAR
-            // windows never starve the texture pool (measured p5b2-bar83-ab1: 83%
-            // recovers +0.91 fps vs 90% while cutting shared -1.0 GB and prep -4.2 ms).
-            83
+            // With active rebalancer + same-cell subsumed-tail pruning freeing
+            // ~1.4-1.7 GB of overlapping tails, 87% keeps nvidia-smi fb at ~11.2 GB
+            // (zero texture thrash) while cutting PCIe rx -727 MB/s and raising 1% low.
+            if active_card_windows() { 87 } else { 83 }
         } else if !mapped_bar && (10 * 1024..=12 * 1024).contains(&mb) && active_card_windows() {
             85
         } else {
@@ -1103,9 +1111,9 @@ fn window_mapped_most() -> u64 {
                 };
                 let budget = h.video_memory().map(|[b, ..]| b);
                 if h.nvapi_window_memory()
-                    && budget.is_some_and(|b| (10 * 1024..=12 * 1024).contains(&(b >> 20)))
+                    && budget.is_some_and(|b| (b >> 20) >= 10 * 1024 && (b >> 20) <= 12 * 1024)
                 {
-                    1664
+                    if active_card_windows() { 2048 } else { 1664 }
                 } else {
                     default_window_bar_mb(budget)
                 }
@@ -1943,6 +1951,46 @@ fn for_outside(
     }
     if at < to {
         part(at, to);
+    }
+}
+
+/// Drops empty intervals and merges overlapping or touching intervals in-place
+/// (provenance: DoubleGhosty/cool_fox 5c2570ce8 PR #195, GPL-3.0-or-later).
+fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|&(a, b)| a < b);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (a, b) = ranges[read];
+        if a <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(b);
+        } else {
+            write += 1;
+            ranges[write] = (a, b);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+/// Emits `[from, to)` minus pre-coalesced `skip` intervals, shifted by `-from`, into `out`
+/// (provenance: DoubleGhosty/cool_fox 5c2570ce8 PR #195, GPL-3.0-or-later).
+fn outside_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut at = from;
+    for &(a, b) in &skip[skip.partition_point(|&(_, b)| b <= from)..] {
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at - from, a - from));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        out.push((at - from, to - from));
     }
 }
 
@@ -4473,23 +4521,68 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-static WINDOW_REBALANCE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static WINDOW_REBALANCE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Returns `(start, len)` keys in `entries` (`(start, len, read_only)`) that are
+/// strictly subsumed by another entry in the same `WINDOW` (`4 MiB`) cell whose
+/// writability is equal or broader (`!cover.read_only || entry.read_only`).
+/// Because both `longest_tail` and `holder` scan from `cell = address & !(WINDOW - 1)`,
+/// any same-cell strictly subsumed window can never win a future lookup and can be
+/// evicted immediately once `strong_count == 1 && !has_pending && references == 1`.
+fn same_cell_subsumed_loose_keys(entries: &[(u64, u64, bool)]) -> Vec<(u64, u64)> {
+    if entries.len() < 2 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(u64, u64, u64, bool)> = entries
+        .iter()
+        .map(|&(s, l, ro)| (s & !(WINDOW - 1), s, s.saturating_add(l), ro))
+        .collect();
+    // Within each cell: ascending start, descending end, writable (`false`) before read-only (`true`).
+    sorted.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let mut subsumed = Vec::new();
+    let mut cur_cell = u64::MAX;
+    let mut best_rw_end = 0u64;
+    let mut best_any_end = 0u64;
+    for (cell, start, end, ro) in sorted {
+        if cell != cur_cell {
+            cur_cell = cell;
+            best_rw_end = 0;
+            best_any_end = 0;
+        }
+        let covered = if ro { end <= best_any_end } else { end <= best_rw_end };
+        if covered {
+            subsumed.push((start, end.saturating_sub(start)));
+        } else {
+            best_any_end = best_any_end.max(end);
+            if !ro {
+                best_rw_end = best_rw_end.max(end);
+            }
+        }
+    }
+    subsumed
+}
 
 /// Non-blocking active working-set rebalancer for `LOOSE` windows on GDDR7
 /// (`VICTORY_ACTIVE_CARD_WINDOWS`, throttled to every `500 ms` on `Host::submit`
 /// without calling `settle()`):
-/// 1. Evicts carded `LOOSE` windows unused for `>= 2,500 ms` and `>= 8` frames
-///    once unreferenced by lists and persistent descriptor slots (`references == 1`),
-///    freeing cold boot/menu/loading windows in `2.5 s` instead of `300,000 ms`.
-/// 2. Promotes up to `8` (`<= 32 MiB`) hot CPU-only un-carded `LOOSE` windows
-///    used within the last `500 ms` (`references == 1`) into GDDR7 `DEFAULT`
-///    memory, retiring the old sysmem copy safely after in-flight lists finish.
+/// 1. Immediately evicts same-cell strictly subsumed `LOOSE` windows (0 s idle wait)
+///    once unreferenced (`strong_count == 1 && !has_pending && references == 1`),
+///    reclaiming overlapping tail waste in GDDR7 BAR and shared RAM.
+/// 2. Evicts cold carded/BAR-mapped `LOOSE` windows unused for `>= 2,500 ms` and `>= 8`
+///    frames, and cold sysmem `LOOSE` windows unused for `>= 10,000 ms` and `>= 30` frames.
+/// 3. Promotes up to `8` (`<= 32 MiB`) hot CPU-only un-carded `LOOSE` windows
+///    used within the last `500 ms` (`references == 1`) into GDDR7 memory.
 pub(crate) fn rebalance_card_windows() {
     const EVERY_MS: u64 = 500;
     const COLD_CARD_IDLE_MS: u64 = 2_500;
     const COLD_CARD_IDLE_FRAMES: u64 = 8;
     const HOT_PROMOTE_MS: u64 = 500;
-    const MAX_EVICT_PER_TICK: usize = 32;
+    const MAX_EVICT_PER_TICK: usize = 64;
     const MAX_PROMOTE_PER_TICK: usize = 8;
     const MAX_PROMOTE_BYTES: u64 = 32 << 20;
 
@@ -4508,39 +4601,78 @@ pub(crate) fn rebalance_card_windows() {
         return;
     }
 
-    // Phase 1: Evict cold carded or BAR-mapped LOOSE windows (fast shared-lock precheck first).
-    let has_cold = {
+    // Phase 1: Evict same-cell subsumed windows immediately (0s wait, card or sysmem)
+    // and cold carded/BAR-mapped windows after 2.5s (never evict non-subsumed sysmem
+    // windows early so infrequently-touched sysmem ranges are not re-created/re-copied).
+    let (subsumed_candidates, has_cold) = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        map.values().any(|s| {
+        let entries: Vec<(u64, u64, bool)> = map.iter().map(|(&(s, l), sh)| (s, l, sh.read_only)).collect();
+        let subsumed: Vec<(u64, u64)> = same_cell_subsumed_loose_keys(&entries)
+            .into_iter()
+            .filter(|k| {
+                map.get(k).is_some_and(|s| {
+                    Arc::strong_count(s) == 1
+                        && !s.has_pending.load(Ordering::Acquire)
+                        && crate::host::references(&s.buffer) == 1
+                })
+            })
+            .take(MAX_EVICT_PER_TICK)
+            .collect();
+        let has_cold = map.values().any(|s| {
             (s.card.is_some() || (s.mapped && s.window))
                 && Arc::strong_count(s) == 1
                 && !s.has_pending.load(Ordering::Acquire)
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), COLD_CARD_IDLE_MS, COLD_CARD_IDLE_FRAMES)
                 && crate::host::references(&s.buffer) == 1
-        })
+        });
+        (subsumed, has_cold)
     };
-    if has_cold {
-        let evicted: Vec<Arc<Shadow>> = {
+    let mut evicted_any = false;
+    if !subsumed_candidates.is_empty() || has_cold {
+        let (evicted_subsumed, evicted_cold): (Vec<Arc<Shadow>>, Vec<Arc<Shadow>>) = {
             let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<(u64, u64)> = map
-                .iter()
-                .filter(|(_, s)| {
-                    (s.card.is_some() || (s.mapped && s.window))
-                        && Arc::strong_count(s) == 1
+            let mut sub_out = Vec::new();
+            for k in subsumed_candidates {
+                let ok = map.get(&k).is_some_and(|s| {
+                    Arc::strong_count(s) == 1
                         && !s.has_pending.load(Ordering::Acquire)
-                        && crate::host::long_ago(
-                            s.used.load(Ordering::Relaxed),
-                            COLD_CARD_IDLE_MS,
-                            COLD_CARD_IDLE_FRAMES,
-                        )
                         && crate::host::references(&s.buffer) == 1
-                })
-                .take(MAX_EVICT_PER_TICK)
-                .map(|(k, _)| *k)
-                .collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+                });
+                if ok && let Some(s) = map.remove(&k) {
+                    sub_out.push(s);
+                }
+            }
+            let rem = MAX_EVICT_PER_TICK.saturating_sub(sub_out.len());
+            let cold_keys: Vec<(u64, u64)> = if has_cold && rem > 0 {
+                map.iter()
+                    .filter(|(_, s)| {
+                        (s.card.is_some() || (s.mapped && s.window))
+                            && Arc::strong_count(s) == 1
+                            && !s.has_pending.load(Ordering::Acquire)
+                            && crate::host::long_ago(s.used.load(Ordering::Relaxed), COLD_CARD_IDLE_MS, COLD_CARD_IDLE_FRAMES)
+                            && crate::host::references(&s.buffer) == 1
+                    })
+                    .take(rem)
+                    .map(|(k, _)| *k)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let cold_out = cold_keys.into_iter().filter_map(|k| map.remove(&k)).collect();
+            (sub_out, cold_out)
         };
-        for shadow in evicted {
+        for shadow in evicted_subsumed {
+            evicted_any = true;
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[1].fetch_add(shadow.len, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[4].fetch_add(1, Ordering::Relaxed);
+            WINDOW_REBALANCE_STATS[5].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+        for shadow in evicted_cold {
+            evicted_any = true;
             LET_GO[0].fetch_add(1, Ordering::Relaxed);
             LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
             WINDOW_REBALANCE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -4679,7 +4811,7 @@ pub(crate) fn rebalance_card_windows() {
     }
 
     let prev_log = LAST_LOG_MS.load(Ordering::Relaxed);
-    if (has_cold || promoted_any)
+    if (evicted_any || promoted_any)
         && now >= prev_log.saturating_add(5_000)
         && LAST_LOG_MS
             .compare_exchange(prev_log, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -4688,9 +4820,12 @@ pub(crate) fn rebalance_card_windows() {
         tracing::info!(
             evicted = WINDOW_REBALANCE_STATS[0].load(Ordering::Relaxed),
             evicted_mb = WINDOW_REBALANCE_STATS[1].load(Ordering::Relaxed) >> 20,
+            subsumed = WINDOW_REBALANCE_STATS[4].load(Ordering::Relaxed),
+            subsumed_mb = WINDOW_REBALANCE_STATS[5].load(Ordering::Relaxed) >> 20,
             promoted = WINDOW_REBALANCE_STATS[2].load(Ordering::Relaxed),
             promoted_mb = WINDOW_REBALANCE_STATS[3].load(Ordering::Relaxed) >> 20,
             window_card_mb = WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+            window_mapped_mb = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >> 20,
             "GDDR7 LOOSE window working-set rebalancer (VICTORY_ACTIVE_CARD_WINDOWS)"
         );
     }
@@ -6103,16 +6238,29 @@ impl Shadow {
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
+    #[cfg(test)]
     fn note_landing(&self, from: usize, to: usize) {
+        self.note_landings(&[(from, to)]);
+    }
+
+    /// Batched [`Shadow::note_landing`] acquiring `landings` once per batch
+    /// (provenance: DoubleGhosty/cool_fox 5c2570ce8 PR #195, GPL-3.0-or-later).
+    fn note_landings(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() {
+            return;
+        }
         let first = self.start as usize / KERNEL_PAGE;
-        let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
         let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
         if bits.is_empty() {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
             bits.resize(all.div_ceil(64), 0);
         }
-        for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
+        for &(from, to) in ranges {
+            let pages = (self.start as usize + from) / KERNEL_PAGE - first
+                ..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
+            for page in pages {
+                bits[page / 64] |= 1 << (page % 64);
+            }
         }
         self.landing.store(true, Ordering::Release);
     }
@@ -6348,6 +6496,12 @@ impl Shadow {
     /// Whether shaders were ever declared to write it.
     pub(crate) fn written(&self) -> bool {
         self.written.load(Ordering::Relaxed)
+    }
+
+    /// Stripe bitmask of [`Self::merging`] covering offsets `[lo, hi)` of this copy.
+    pub(crate) fn merge_mask_of(&self, lo: usize, hi: usize) -> u64 {
+        let base = self.start as usize;
+        Self::merge_mask(base.saturating_add(lo), base.saturating_add(hi))
     }
 
     fn merge_mask(from_addr: usize, to_addr: usize) -> u64 {
@@ -6856,6 +7010,180 @@ impl Shadow {
     }
 }
 
+/// Prepared read-only landing state for a card-resident [`Shadow`], holding
+/// striped `merging` read guards and a coalesced `dirty`/`sent`/`masks` skip list
+/// once for all pieces (provenance: DoubleGhosty/cool_fox 5c2570ce8 PR #195,
+/// adapted to striped `merging` and `card.masks`, GPL-3.0-or-later).
+pub(crate) struct CardLanding<'a> {
+    shadow: &'a Shadow,
+    _merging: MergeReadGuard<'a>,
+    skip: Vec<(usize, usize)>,
+}
+
+impl<'a> CardLanding<'a> {
+    pub(crate) fn prepare(shadow: &'a Shadow, from: usize, to: usize, mask: u64, fetched_after: u64) -> Option<Self> {
+        let card = shadow.card.as_ref()?;
+        let waiting = std::time::Instant::now();
+        let merging = shadow.merge_read(mask);
+        crate::land::spent(crate::land::stat::LOCK, waiting);
+        let mut skip = Vec::new();
+        if from < to
+            && (card.has_dirty.load(Ordering::Acquire)
+                || card.has_sent.load(Ordering::Acquire)
+                || card.has_masks.load(Ordering::Acquire))
+        {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            skip.extend(dirty.iter().copied().filter(|&(a, b)| a < to && b > from));
+            if card.has_sent.load(Ordering::Acquire) {
+                let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.near(fetched_after, from, to, &mut skip);
+            }
+            if card.has_masks.load(Ordering::Acquire) {
+                card.masks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .near(fetched_after, from, to, &mut skip);
+            }
+            drop(dirty);
+            coalesce_ranges(&mut skip);
+        }
+        Some(Self { shadow, _merging: merging, skip })
+    }
+
+    /// # Safety
+    /// Same as [`Shadow::land_card`].
+    pub(crate) unsafe fn land_pieces(&self, pieces: &[(usize, usize, usize)], notes: &mut crate::land::Notes) -> u64 {
+        // SAFETY: caller's.
+        unsafe { self.land_pieces_at(pieces, notes, crate::land::beside_on()) }
+    }
+
+    #[cfg_attr(not(test), inline)]
+    unsafe fn land_pieces_at(&self, pieces: &[(usize, usize, usize)], notes: &mut crate::land::Notes, beside: bool) -> u64 {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        struct Clear<'b>(&'b mut (Vec<(usize, usize)>, Vec<(usize, usize)>));
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.0.clear();
+                self.0.1.clear();
+            }
+        }
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let guard = Clear(&mut scratch);
+            let (parts, landed) = (&mut guard.0.0, &mut guard.0.1);
+            let mut put = 0u64;
+            let mut on_merged = |idx: usize, merged: u64| {
+                let (lo, hi, _) = pieces[idx];
+                self.shadow.walls_merged(hi - lo, merged as usize);
+                if merged > 0 {
+                    landed.push((lo, hi));
+                }
+                put += merged;
+            };
+            crate::land::with_batch(|batch| {
+                for (idx, &(lo, hi, now)) in pieces.iter().enumerate() {
+                    if lo >= hi || hi > self.shadow.len as usize {
+                        continue;
+                    }
+                    let slice: &[(usize, usize)] = if self.skip.is_empty() {
+                        &[(0, hi - lo)]
+                    } else {
+                        outside_into(lo, hi, &self.skip, parts);
+                        parts.as_slice()
+                    };
+                    // SAFETY: inside the mapping (checked above), in a range
+                    // declared and not done with, which no refresh writes; the
+                    // title's bytes are kept out by `_merging`; the caller's.
+                    unsafe {
+                        batch.push(
+                            self.shadow.start as usize + lo,
+                            now as *const u8,
+                            self.shadow.data.add(lo),
+                            slice,
+                            true,
+                            notes,
+                            beside,
+                            self.shadow,
+                            idx,
+                            &mut on_merged,
+                        );
+                    }
+                }
+                batch.flush(&mut on_merged);
+            });
+            if !landed.is_empty() {
+                self.shadow.note_landings(landed);
+            }
+            put
+        })
+    }
+}
+
+/// Prepared read-only landing state for a PC-memory [`Shadow`], holding
+/// striped `merging` read guards and the snapshot base pointer once for all pieces
+/// (provenance: DoubleGhosty/cool_fox 5c2570ce8 PR #195, adapted to striped
+/// `merging`, GPL-3.0-or-later).
+pub(crate) struct BackLanding<'a> {
+    shadow: &'a Shadow,
+    _merging: MergeReadGuard<'a>,
+    held: *mut u8,
+}
+
+// SAFETY: `held` points into `shadow.before`, whose allocation stays pinned while
+// `_merging` is held (before `copy_back_done` runs); jobs land disjoint 64 KiB blocks.
+unsafe impl Sync for BackLanding<'_> {}
+
+impl<'a> BackLanding<'a> {
+    pub(crate) fn prepare(shadow: &'a Shadow, mask: u64) -> Option<Self> {
+        if shadow.card.is_some() {
+            return None;
+        }
+        let waiting = std::time::Instant::now();
+        let merging = shadow.merge_read(mask);
+        crate::land::spent(crate::land::stat::LOCK, waiting);
+        let held = shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr)?;
+        Some(Self { shadow, _merging: merging, held })
+    }
+
+    pub(crate) fn land_pieces(&self, pieces: &[(usize, usize)], notes: &mut crate::land::Notes) -> u64 {
+        self.land_pieces_at(pieces, notes, crate::land::beside_on())
+    }
+
+    #[cfg_attr(not(test), inline)]
+    fn land_pieces_at(&self, pieces: &[(usize, usize)], notes: &mut crate::land::Notes, beside: bool) -> u64 {
+        let mut put = 0u64;
+        let mut on_merged = |_, merged: u64| put += merged;
+        crate::land::with_batch(|batch| {
+            for &(at, n) in pieces {
+                if n == 0 || at + n > self.shadow.len as usize {
+                    continue;
+                }
+                // SAFETY: inside the copy's mapping (checked above) and inside the
+                // snapshot's allocation; `_merging` keeps out what else writes them.
+                unsafe {
+                    batch.push(
+                        self.shadow.start as usize + at,
+                        self.shadow.data.add(at),
+                        self.held.add(at),
+                        &[(0, n)],
+                        false,
+                        notes,
+                        beside,
+                        self.shadow,
+                        0,
+                        &mut on_merged,
+                    );
+                }
+            }
+            batch.flush(&mut on_merged);
+        });
+        put
+    }
+}
+
 impl Shadow {
     /// [`Shadow::card_merge_relay`] of several pieces, each within one
     /// 64 KiB block of title memory: from and to (offsets in the copy), and
@@ -6871,102 +7199,46 @@ impl Shadow {
     /// # Safety
     /// The third of each piece is the address of its bytes, which stay as
     /// they are during the call.
+    #[cfg(test)]
     pub(crate) unsafe fn land_card(
         &self,
         pieces: impl Iterator<Item = (usize, usize, usize)> + Clone,
         fetched_after: u64,
         notes: &mut crate::land::Notes,
     ) -> u64 {
-        let Some(card) = &self.card else {
+        let mut collected = Vec::new();
+        let (mut from, mut to, mut mask) = (usize::MAX, 0usize, 0u64);
+        for (lo, hi, now) in pieces {
+            if lo < hi && hi <= self.len as usize {
+                from = from.min(lo);
+                to = to.max(hi);
+                mask |= self.merge_mask_of(lo, hi);
+                collected.push((lo, hi, now));
+            }
+        }
+        if collected.is_empty() {
+            return 0;
+        }
+        let Some(prepared) = CardLanding::prepare(self, from, to, mask, fetched_after) else {
             return 0;
         };
-        let mut mask = 0u64;
-        let base_addr = self.start as usize;
-        for (lo, hi, _) in pieces.clone() {
-            if lo < hi && hi <= self.len as usize {
-                mask |= Self::merge_mask(base_addr + lo, base_addr + hi);
-            }
-        }
-        let waiting = std::time::Instant::now();
-        let _merging = self.merge_read(mask);
-        crate::land::spent(crate::land::stat::LOCK, waiting);
-        let (from, to) = pieces.clone().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        let skip: Vec<(usize, usize)> =
-            if !card.has_dirty.load(Ordering::Acquire)
-                && !card.has_sent.load(Ordering::Acquire)
-                && !card.has_masks.load(Ordering::Acquire)
-            {
-                Vec::new()
-            } else {
-                let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
-                if card.has_sent.load(Ordering::Acquire) {
-                    let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.near(fetched_after, from, to, &mut skip);
-                }
-                if card.has_masks.load(Ordering::Acquire) {
-                    card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, from, to, &mut skip);
-                }
-                skip
-            };
-        // Both sources of protected bytes can overlap. Join them once so
-        // each piece can find its first overlapping range by end address.
-        let skip = if skip.len() > 1 { joined(skip) } else { skip };
-        let mut partial = Vec::new();
-        let mut put = 0;
-        for (lo, hi, now) in pieces {
-            if lo >= hi || hi > self.len as usize {
-                continue;
-            }
-            let near = &skip[skip.partition_point(|&(_, end)| end <= lo)..];
-            let whole = [(0, hi - lo)];
-            let parts: &[(usize, usize)] = if near.first().is_none_or(|&(start, _)| start >= hi) {
-                &whole
-            } else {
-                partial.clear();
-                for_outside(lo, hi, near.iter().copied(), |a, b| partial.push((a - lo, b - lo)));
-                &partial
-            };
-            // SAFETY: inside the mapping (checked above), in a range
-            // declared and not done with, which no refresh writes; the
-            // title's bytes are kept out by the lock; the caller's.
-            // Where title memory is not mapped the CPU's side keeps what
-            // the card wrote, as before.
-            let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), parts, true, notes, self) };
-            self.walls_merged(hi - lo, merged as usize);
-            if merged > 0 {
-                self.note_landing(lo, hi);
-            }
-            put += merged;
-        }
-        put
+        // SAFETY: caller's.
+        unsafe { prepared.land_pieces(&collected, notes) }
     }
 
     /// [`Shadow::relay_merge`] of a piece `[at, at + n)` (within one 64 KiB
     /// block of title memory) of a copy in the PC's memory; on any thread,
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
+    #[cfg(test)]
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if n == 0 || at + n > self.len as usize {
             return 0;
         }
-        let waiting = std::time::Instant::now();
-        let _merging = self.merge_read(Self::merge_mask(self.start as usize + at, self.start as usize + at + n));
-        crate::land::spent(crate::land::stat::LOCK, waiting);
-        // The snapshot's memory stays where it is until the range is done
-        // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(prepared) = BackLanding::prepare(self, self.merge_mask_of(at, at + n)) else {
             return 0;
         };
-        // SAFETY: inside the copy's mapping (checked above), which only the
-        // card writes there, and inside the snapshot's allocation, which
-        // holds the copy's length (`writing`): these offsets are in a range
-        // declared and not done with, whose bytes it holds, and the lock
-        // keeps out what else writes them. Title memory that is not there
-        // is looked at again when the next flight that declared the range
-        // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        prepared.land_pieces(&[(at, n)], notes)
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -7180,6 +7452,171 @@ mod land_tests {
             let last = writer.join().expect("nothing undone");
             assert!((1..LEN / 4).step_by(4 * 331).all(|i| dword(i).load(Ordering::Relaxed) == last));
         });
+    }
+
+    #[test]
+    fn card_landing_matches_card_merge_relay_with_overlapping_dirty_sent_and_unaligned_pieces() {
+        assert!(crate::safecopy::on());
+        const PIECES: usize = 6;
+        const LEN: usize = PIECES * PIECE;
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        for view in [false, true] {
+            let (a, b) = (memory(LEN, view), memory(LEN, view));
+            let (Some(one), Some(many)) = (copy_of(a, LEN), copy_of(b, LEN)) else {
+                return;
+            };
+            // SAFETY: the two memories and the two mappings.
+            let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+            for round in 0..20u32 {
+                let base: Vec<u8> = (0..LEN).map(|_| random(&mut seed) as u8).collect();
+                let (mut held, mut title, mut now) = (base.clone(), base.clone(), base);
+                let (mut dirty, mut sent) = (vec![(2 * PIECE, 3 * PIECE)], Vec::new());
+                for k in 0..80 {
+                    let at = random(&mut seed) % (LEN - 16) & !1;
+                    let n = (random(&mut seed) % 1200).max(4).min(LEN - at);
+                    match k % 4 {
+                        0 | 1 => now[at..at + n].fill(random(&mut seed) as u8),
+                        2 => title[at..at + n].fill(random(&mut seed) as u8),
+                        _ => {
+                            let byte = random(&mut seed) as u8;
+                            held[at..at + n].fill(byte);
+                            title[at..at + n].fill(byte);
+                            if k % 8 == 3 {
+                                dirty.push((at, at + n));
+                            } else {
+                                sent.push((at, at + n, u64::from(round % 3) + (k as u64 / 16)));
+                            }
+                        }
+                    }
+                }
+                let after = 4u64;
+                for (shadow, at) in [(&one, a), (&many, b)] {
+                    crate::watch::writing(at, LEN);
+                    bytes(at).copy_from_slice(&title);
+                    bytes(shadow.data as usize).copy_from_slice(&held);
+                    let card = shadow.card.as_ref().unwrap();
+                    *card.dirty.lock().unwrap() = dirty.clone();
+                    card.has_dirty.store(!dirty.is_empty(), Ordering::Release);
+                    let sent_runs = super::SentRuns::of(&sent);
+                    card.has_sent.store(!sent_runs.is_empty(), Ordering::Release);
+                    *card.sent.lock().unwrap() = sent_runs;
+                }
+                let pieces = [
+                    (5, PIECE - 3),
+                    (PIECE + 12, 2 * PIECE - 8),
+                    (2 * PIECE, 3 * PIECE),
+                    (3 * PIECE + 3, 4 * PIECE - 7),
+                    (4 * PIECE, 5 * PIECE),
+                    (5 * PIECE + 17, 6 * PIECE - 1),
+                ];
+                let mut scratch = Vec::new();
+                for &(lo, hi) in &pieces {
+                    one.card_merge_relay(lo, &now[lo..hi], after, &mut scratch);
+                }
+                let addressed: Vec<_> = pieces.iter().map(|&(lo, hi)| (lo, hi, now.as_ptr() as usize + lo)).collect();
+                let mask = many.merge_mask_of(0, LEN);
+                crate::land::reset_watch_landing_calls();
+                crate::land::Notes::with_reused(|notes| {
+                    let landing = super::CardLanding::prepare(&many, 0, LEN, mask, after).unwrap();
+                    // SAFETY: inside owned allocations.
+                    unsafe { landing.land_pieces_at(&addressed, notes, view) };
+                    notes.flush();
+                });
+                if !view {
+                    assert!(crate::land::watch_landing_calls() < PIECES as u64, "round {round}");
+                }
+                assert_eq!(bytes(a), bytes(b), "title view={view} round={round}");
+                assert_eq!(bytes(one.data as usize), bytes(many.data as usize), "CPU view={view} round={round}");
+                let bits = many.landings.lock().unwrap();
+                if !bits.is_empty() {
+                    let first_page = many.start as usize / super::KERNEL_PAGE;
+                    let (p2_first, p2_end) = (
+                        (many.start as usize + 2 * PIECE) / super::KERNEL_PAGE - first_page,
+                        (many.start as usize + 3 * PIECE).div_ceil(super::KERNEL_PAGE) - first_page,
+                    );
+                    assert!(
+                        (p2_first..p2_end).all(|page| (bits[page / 64] >> (page % 64)) & 1 == 0),
+                        "piece 2 view={view} round={round}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn back_landing_batch_matches_single_piece_land_back() {
+        assert!(crate::safecopy::on());
+        const PIECES: usize = 6;
+        const LEN: usize = PIECES * PIECE;
+        let mut seed = 0x9988_7766_5544_3322u64;
+        let pieces = [
+            (7usize, PIECE - 11),
+            (PIECE + 4, PIECE - 8),
+            (2 * PIECE, PIECE),
+            (3 * PIECE + 3, PIECE - 9),
+            (4 * PIECE, PIECE),
+            (5 * PIECE + 13, PIECE - 21),
+        ];
+        for view in [false, true] {
+            let (a, b) = (memory(LEN, view), memory(LEN, view));
+            let (Some(mut one), Some(mut many)) = (copy_of(a, LEN), copy_of(b, LEN)) else {
+                return;
+            };
+            (one.card, many.card) = (None, None);
+            // SAFETY: the two memories and the two mappings.
+            let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+            for round in 0..16u32 {
+                let base: Vec<u8> = (0..LEN).map(|_| random(&mut seed) as u8).collect();
+                let (mut now, mut title) = (base.clone(), base.clone());
+                for (block, &(at, n)) in pieces.iter().enumerate().filter(|(b, _)| *b != 2) {
+                    let mut p = at;
+                    while p < at + n {
+                        now[p] ^= (round as u8).wrapping_add(1);
+                        p += 4096;
+                    }
+                    now[at + n - 1] ^= (round as u8).wrapping_add(1);
+                    title[block * PIECE + 2048..block * PIECE + 2112].fill(0x77);
+                }
+                for (shadow, at) in [(&one, a), (&many, b)] {
+                    crate::watch::writing(at, LEN);
+                    bytes(at).copy_from_slice(&title);
+                    bytes(shadow.data as usize).copy_from_slice(&now);
+                    *shadow.before.lock().unwrap() = Some(base.clone());
+                }
+                let mut notes_one = crate::land::Notes::default();
+                for &(at, n) in &pieces {
+                    // SAFETY: inside owned allocations.
+                    unsafe {
+                        crate::land::piece_at(
+                            a + at,
+                            one.data.add(at),
+                            one.before.lock().unwrap().as_mut().unwrap().as_mut_ptr().add(at),
+                            &[(0, n)],
+                            false,
+                            &mut notes_one,
+                            view,
+                            &one,
+                        );
+                    }
+                }
+                notes_one.flush();
+                crate::land::reset_watch_landing_calls();
+                let mask = many.merge_mask_of(0, LEN);
+                crate::land::Notes::with_reused(|notes_many| {
+                    super::BackLanding::prepare(&many, mask).unwrap().land_pieces_at(&pieces, notes_many, view);
+                    notes_many.flush();
+                });
+                if !view {
+                    assert_eq!(crate::land::watch_landing_calls(), 2, "round {round}");
+                }
+                assert_eq!(bytes(a), bytes(b), "title view={view} round={round}");
+                assert_eq!(
+                    one.before.lock().unwrap().as_deref(),
+                    many.before.lock().unwrap().as_deref(),
+                    "before view={view} round={round}"
+                );
+            }
+        }
     }
 }
 
@@ -8440,6 +8877,37 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn same_cell_subsumed_loose_keys_prunes_shorter_tails_and_respects_cells_and_writability() {
+        let cell0 = 0x1_0000_0000u64;
+        let cell1 = cell0 + WINDOW;
+        let entries = [
+            // Longer tail in cell0 (read-write) subsumes shorter tails in cell0 (both rw and ro).
+            (cell0 + 0x10_0000, WINDOW - 0x10_0000, false),
+            (cell0 + 0x20_0000, WINDOW - 0x20_0000, false),
+            (cell0 + 0x20_0000, 0x10_0000, true),
+            // Same start, shorter len: subsumed by longer tail starting at same address.
+            (cell0 + 0x10_0000, 0x10_0000, false),
+            // Read-only cover in cell1 subsumes read-only child, but MUST NOT subsume writable child.
+            (cell1, WINDOW, true),
+            (cell1 + 0x10_0000, 0x10_0000, true),
+            (cell1 + 0x20_0000, 0x10_0000, false),
+            // Cross-cell span from cell0 extending into cell1 must NOT subsume cell1 entries.
+            (cell0, 2 * WINDOW, false),
+        ];
+        let mut got = super::same_cell_subsumed_loose_keys(&entries);
+        got.sort_unstable();
+        let mut want = vec![
+            (cell0 + 0x10_0000, WINDOW - 0x10_0000),
+            (cell0 + 0x10_0000, 0x10_0000),
+            (cell0 + 0x20_0000, WINDOW - 0x20_0000),
+            (cell0 + 0x20_0000, 0x10_0000),
+            (cell1 + 0x10_0000, 0x10_0000),
+        ];
+        want.sort_unstable();
+        assert_eq!(got, want);
     }
 }
 

@@ -5154,16 +5154,40 @@ impl RelayBack {
             let cut: Vec<(usize, usize)> = order.iter().map(|&p| (start(pieces[p].0) + pieces[p].1, pieces[p].2)).collect();
             let jobs = land::jobs(&cut);
             let put: Vec<std::sync::atomic::AtomicU64> = self.work.iter().map(|_| Default::default()).collect();
-            land::each(jobs.len(), &|j| {
-                let working = std::time::Instant::now();
-                let mut notes = land::Notes::default();
-                for &p in &order[jobs[j].clone()] {
-                    let (i, at, n) = pieces[p];
-                    put[i].fetch_add(self.work[i].0.land_back(at, n, &mut notes), Ordering::Relaxed);
-                }
-                notes.flush();
-                land::spent(land::stat::BACK_ALL, working);
-            });
+            // Keep per-run striped `merging` lock scope inside `land::each` so
+            // `merge_under_writes` on the submitting thread never stalls behind
+            // a whole landing's union stripe mask, while still coalescing direct
+            // guard spans and reusing thread-local `Notes`/`Batch` scratch.
+            if !jobs.is_empty() {
+                land::each(jobs.len(), &|j| {
+                    let working = std::time::Instant::now();
+                    thread_local! {
+                        static BATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    land::Notes::with_reused(|notes| {
+                        BATCH.with(|cell| {
+                            let mut batch = cell.borrow_mut();
+                            for run in order[jobs[j].clone()].chunk_by(|&a, &b| pieces[a].0 == pieces[b].0) {
+                                let i = pieces[run[0]].0;
+                                let shadow = &self.work[i].0;
+                                batch.clear();
+                                let mut mask = 0u64;
+                                for &p in run {
+                                    let (_, at, n) = pieces[p];
+                                    mask |= shadow.merge_mask_of(at, at + n);
+                                    batch.push((at, n));
+                                }
+                                if let Some(landing) = crate::shadow::BackLanding::prepare(shadow, mask) {
+                                    put[i].fetch_add(landing.land_pieces(&batch, notes), Ordering::Relaxed);
+                                }
+                            }
+                            batch.clear();
+                        });
+                        notes.flush();
+                    });
+                    land::spent(land::stat::BACK_ALL, working);
+                });
+            }
             land::count(land::stat::JOBS, jobs.len() as u64);
             written.extend(put.iter().map(|p| p.load(Ordering::Relaxed)));
         } else {
@@ -6648,6 +6672,10 @@ impl Host {
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
+            // Keep per-run striped `merging` lock scope inside `land::each` so
+            // `merge_under_writes` on the submitting thread never stalls behind
+            // a whole landing's union stripe mask, while still coalescing direct
+            // guard spans and reusing thread-local `Notes`/`Batch` scratch.
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 if let Some(check) = &check {
@@ -6656,16 +6684,36 @@ impl Host {
                         unsafe { check.look(i, data) };
                     }
                 }
-                let mut notes = land::Notes::default();
-                let mut merged = 0;
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
-                    let addressed = run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize));
-                    // SAFETY: the mapping of the fetched bytes, `total` of
-                    // them; the copy into it has run, and the next waits
-                    // for this call.
-                    merged += unsafe { run[0].0.land_card(addressed, after, &mut notes) };
+                thread_local! {
+                    static ADDRESSED: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
-                notes.flush();
+                let mut merged = 0u64;
+                land::Notes::with_reused(|notes| {
+                    ADDRESSED.with(|cell| {
+                        let mut addressed = cell.borrow_mut();
+                        for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                            let shadow = &run[0].0;
+                            addressed.clear();
+                            let (mut lo_min, mut hi_max, mut mask) = (usize::MAX, 0usize, 0u64);
+                            for (_, lo, hi, at) in run {
+                                lo_min = lo_min.min(*lo);
+                                hi_max = hi_max.max(*hi);
+                                mask |= shadow.merge_mask_of(*lo, *hi);
+                                addressed.push((*lo, *hi, data + *at as usize));
+                            }
+                            if let Some(landing) =
+                                crate::shadow::CardLanding::prepare(shadow, lo_min, hi_max, mask, after)
+                            {
+                                // SAFETY: the mapping of the fetched bytes, `total` of
+                                // them; the copy into it has run, and the next waits
+                                // for this call.
+                                merged += unsafe { landing.land_pieces(&addressed, notes) };
+                            }
+                        }
+                        addressed.clear();
+                    });
+                    notes.flush();
+                });
                 put.fetch_add(merged, Ordering::Relaxed);
                 land::spent(land::stat::CARD_ALL, working);
             });

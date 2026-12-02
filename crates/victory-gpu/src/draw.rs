@@ -6820,7 +6820,7 @@ impl State {
                         if forwarded_src == address as usize
                             && let Some((buffer, gpu)) = list.place_fill_from_card(address as usize, size as usize)
                         {
-                            host.constant_at(index, &buffer, gpu, size);
+                            host.constant_at(index, &buffer, gpu, size, true);
                             continue;
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
@@ -6829,7 +6829,7 @@ impl State {
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants_resolved(to, forwarded_src, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        host.constant_at(index, &buffer, gpu, size, true);
                     }
                     Some(view) => {
                         host.make_at(index, &view);

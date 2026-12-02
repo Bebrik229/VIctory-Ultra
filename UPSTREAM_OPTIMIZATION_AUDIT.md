@@ -315,5 +315,38 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 - **Rejected switch:** `VICTORY_BIND_SAME=1` had `0.0%` hit rate (`5 / 39,131` binds) and added CPU overhead (`prep +2.7 ms`); stays default OFF.
 - **Note for `run-bench.ps1`:** `run-bench.ps1` explicitly defaults `VICTORY_ACTIVE_CARD_WINDOWS=0` if unset; standalone `victory.exe` and future benchmarks with `VICTORY_ACTIVE_CARD_WINDOWS=1` get both `TARGETED_BUFFER_BARRIERS` and `ACTIVE_CARD_WINDOWS` enabled.
 
+---
+
+## 13. Batch P7a (2026-12-02) — `LIVING` Constant Slots, Default-ON `CARD_LISTS`, Coalesced Landing & Same-Cell Subsumed-Tail Pruning
+
+### Zero-Code Switch A/B Screening on `cache-p7` (commit `8cb4717d`, 3,668/3,668 pipelines, `q=0`, ALL PNGs verified lossless)
+| Run | Config | FPS avg (min–max) | p50 ms | 1% low | gpu busy | prep ms | draws/f | fb / sh MB | rx PCIe MB/s | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `p7-base-ab1` | `8cb4717d` (`ACTIVEWIN=1`) | 26.23 (25.20–27.60) | 36.7 | 11.8 | 96.5% | 18.1 | 6,009 | 11,203 / 5,710 | 8,316 | Baseline |
+| `p7-sw-nodefertex` | `+ VICTORY_DEFER_TEXTURE_UAV_BARRIERS=0` | 26.52 (24.90–27.60) | 36.7 | 11.3 | 96.3% | 18.7 | 5,955 | 10,967 / 5,600 | 8,202 | **REJECT** (`0.0 ms` p50 delta; `+0.6 ms` prep; `-0.5` 1% low; legacy texture UAV barriers execute identically to global compute barriers on Blackwell) |
+| `p7-sw-guardhot` | `+ VICTORY_GUARD_HOT=200;LANE_CORE=1` | 24.96 | 38.0 | 10.9 | 93.4% | 22.3 | 6,203 | — | — | **HARD REJECT** (`-1.27 fps`, `+4.2 ms` prep) |
+
+### Implemented in Batch P7a (`victory-gpu` only — reuses `cache-p7` with `q=0`)
+| Item | Source / Attribution | Files | Verification |
+|---|---|---|---|
+| `LIVING` permanent constant-slot bypass (`kept: bool` on `constant_slot`/`constant_at`) | `Corgansm/victory-corgi` `6bf8fcff7` (Corgan, GPL-3.0-or-later) | `descriptor.rs`, `descriptor/host.rs`, `draw.rs`, `host/card_steps.rs` | Eliminates `3,000–3,400` lock/ref-retire paths per frame on permanent `own.between` constant buffers |
+| Default-ON `VICTORY_CARD_LISTS` + `CARDED` dead-weak pruning + lock-free `card_dirty_listed` | `Corgansm/victory-corgi` `e02057d9f` (Corgan, GPL-3.0-or-later) | `shadow.rs`, `shadow/parts.rs` | Verified `CARD_LISTS=1` beats `=0` (`prep 19.2 vs 20.1 ms`, `fps 27.36 vs 26.79`) |
+| Coalesced `land::Batch` + `coalesce_guard_spans` + per-run scoped `CardLanding`/`BackLanding` | `DoubleGhosty/cool_fox` `5c2570ce8` (PR #195, GPL-3.0-or-later; adapted to 64-stripe `merging` + `card.masks`) | `land.rs`, `land/tests.rs`, `shadow.rs`, `host.rs` | `land::tests` + `land_tests` parity tests pass; per-run stripe scoping avoids stalling `merge_under_writes` |
+| Immediate same-cell subsumed-tail `LOOSE` pruning + 12 GB GDDR7 active rebalancer (`87% / 2048 MiB / 1280 MiB`) | Original architectural impl (GPL-3.0-or-later) | `shadow.rs` | `window_tests` pass; reclaims `766–905` subsumed `LOOSE` windows (`1,361–1,696 MB`), keeping `window_mapped_mb = 1,600 MB` without cold sysmem re-copy churn |
+
+### Controlled Native 1440p Lossless A/B (RTX 5070 12 GB, `Scale=1.0`, `Settle=35, Measure=45`, `cache-p7`, `q=0`, `exit=0`, `rustc=0`, ALL PNGs verified lossless)
+| Run | Config | FPS avg (min–max) | p50 ms | 1% low | gpu busy | idle ms | prep ms | back ms | draws/f | fb / sh MB | rx PCIe MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `p7-base-ab1` | `8cb4717d` (`ACTIVEWIN=1`) | 26.23 (25.20–27.60) | 36.7 | 11.8 | 96.5% | 1.3 | 18.1 | 9.0 | 6,009 | 11,203 / 5,710 | 8,316 |
+| `p7a-ab1` | Initial P7a (`83%`, union stripe lock, 10s sysmem evict) | 26.85 (23.00–28.30) | 35.2 | 10.5 | 92.8% | 2.7 | 19.8 | 9.6 | 5,643 | 10,916 / 6,004 | 7,089 |
+| `p7a-vram-ab1` | Initial P7a (`87% / 2048 / 1280`, union stripe lock) | 26.77 (25.20–28.20) | 36.0 | 12.5 | 95.7% | 1.6 | 19.8 | 9.3 | 5,971 | 11,219 / 5,624 | 7,589 |
+| **`p7a-fix-ab1`** | **Final P7a (per-run stripe lock, no sysmem cold evict, `CARD_LISTS=1`)** | **27.36 (25.60–28.40)** | **35.6** | **12.5** | **95.9%** | **1.5** | **19.2** | **9.0** | **5,870** | **11,117 / 5,738** | **7,550** |
+| `p7a-fix-ncl` | Final P7a with `VICTORY_CARD_LISTS=0` | 26.79 (24.90–27.80) | 36.5 | 13.1 | 94.6% | 2.1 | 20.1 | 8.8 | 6,290 | 11,112 / 5,738 | 7,575 |
+
+- **Tests:** `cargo test -p victory-gpu --lib -- land::tests:: land_tests:: window_tests:: copied_and_take_tests::` -> **28 passed, 0 failed (`0.76s`)**.
+- **Net P7a win vs `p7-base-ab1`:** **`+1.13 fps` (`+4.3%`)**, **`-1.1 ms` `p50`**, **`+0.7` `1% low`**, **`-766 MB/s` (`-9.2%`) PCIe `rx`**, **`-86 MB` `fb`**.
+- **Rejected intermediate sub-experiments:** holding union `merging.read()` outside `land::each` (stalled `merge_under_writes`, `+0.6 ms` prep); `10s` cold sysmem window eviction (`+12 MB/f` re-copying).
+
+
 
 

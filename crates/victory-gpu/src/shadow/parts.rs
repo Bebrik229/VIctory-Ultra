@@ -165,27 +165,21 @@ pub(crate) fn card_dirty(
     (out, masked)
 }
 
-/// [`card_dirty`] from [`TOUCHED`] (`VICTORY_CARD_LISTS`).
+/// [`card_dirty`] from [`TOUCHED`] (`VICTORY_CARD_LISTS`; provenance:
+/// Corgansm/victory-corgi e02057d9f + foxhound 441446d, GPL-3.0-or-later).
 fn card_dirty_listed(
     sent_as: u64,
 ) -> (
     Vec<(Arc<Shadow>, Vec<(usize, usize)>)>,
     Vec<Vec<crate::masked::Masked>>,
 ) {
-    static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    {
-        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-            carded.retain(|weak| weak.strong_count() > 0);
-            KEPT.store(carded.len(), Ordering::Relaxed);
-        }
-    }
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     let relay_on = relay();
-    let (mut out, mut masked) = (Vec::new(), Vec::new());
+    let mut items: Vec<(Arc<Shadow>, Vec<(usize, usize)>, Vec<crate::masked::Masked>)> =
+        Vec::with_capacity(touched.len());
     for weak in touched {
         let Some(shadow) = weak.upgrade() else {
             continue;
@@ -198,9 +192,16 @@ fn card_dirty_listed(
         }
         let (ranges, pages) = take_card_dirty_one(&shadow, c, sent_as, fetched, relay_on);
         if !ranges.is_empty() || !pages.is_empty() {
-            out.push((shadow, ranges));
-            masked.push(pages);
+            items.push((shadow, ranges, pages));
         }
+    }
+    // Preserve creation order as when all `CARDED` entries were scanned.
+    items.sort_unstable_by_key(|(shadow, ..)| shadow.id);
+    let mut out = Vec::with_capacity(items.len());
+    let mut masked = Vec::with_capacity(items.len());
+    for (shadow, ranges, pages) in items {
+        out.push((shadow, ranges));
+        masked.push(pages);
     }
     (out, masked)
 }

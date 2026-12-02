@@ -468,3 +468,115 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
+#[test]
+fn coalesce_guard_spans_merges_contiguous_pages_and_preserves_gaps() {
+    let mut empty: Vec<(usize, usize)> = Vec::new();
+    coalesce_guard_spans(&mut empty);
+    assert!(empty.is_empty());
+
+    let mut single = vec![(0x1000, 0x2000)];
+    coalesce_guard_spans(&mut single);
+    assert_eq!(single, vec![(0x1000, 0x2000)]);
+
+    let mut spans = vec![(0x5000, 0x6000), (0x1000, 0x1F00), (0x2080, 0x3000), (0x3000, 0x4000), (0x1200, 0x2800)];
+    coalesce_guard_spans(&mut spans);
+    assert_eq!(spans, vec![(0x1000, 0x4000), (0x5000, 0x6000)]);
+}
+
+#[test]
+fn jobs_for_scales_with_workers_and_preserves_block_boundaries() {
+    assert!(jobs_for(&[], 4).is_empty());
+    let pieces: Vec<(usize, usize)> = (0..128).map(|b| (b * BLOCK + 16, BLOCK - 32)).collect();
+    let single = jobs_for(&pieces, 1);
+    assert_eq!((single.len(), single.first()), (1, Some(&(0..128))));
+    let multi = jobs_for(&pieces, 4);
+    assert!(multi.len() >= 2 && multi.len() <= 16);
+    assert_eq!(multi.iter().cloned().flatten().collect::<Vec<_>>(), (0..128).collect::<Vec<_>>());
+    assert!(multi.windows(2).all(|w| pieces[w[0].end - 1].0 / BLOCK != pieces[w[1].start].0 / BLOCK));
+}
+
+#[test]
+fn batch_direct_coalesces_watch_landing_calls_and_matches_piece_by_piece() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    assert!(crate::safecopy::on());
+
+    const BLOCKS: usize = 6;
+    const LEN: usize = BLOCKS * BLOCK;
+    // SAFETY: plain allocations of our own.
+    let (a, b) = unsafe {
+        (
+            VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize,
+            VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize,
+        )
+    };
+    assert!(a != 0 && b != 0);
+
+    let mut random = Random(0x5150_7777_u64);
+    let base: Vec<u8> = (0..LEN).map(|_| random.next() as u8).collect();
+    let mut there = base.clone();
+    for i in (0..LEN).step_by(97) {
+        there[i] ^= 0x3C;
+    }
+    let piece_specs = [
+        (0usize, vec![(0, BLOCK)]),
+        (BLOCK, vec![(0, BLOCK)]),
+        (2 * BLOCK, vec![(0, BLOCK)]),
+        (3 * BLOCK + 12, vec![(0, 200), (300, BLOCK - 20)]),
+        (4 * BLOCK, vec![(0, BLOCK)]),
+        (5 * BLOCK + 4, vec![(0, BLOCK - 12)]),
+    ];
+    let mut now = base.clone();
+    // Blocks 0..1 and 3..5 have contiguous differing pages; block 2 is untouched.
+    for (block, (off, parts)) in piece_specs.iter().enumerate().filter(|(b, _)| *b != 2) {
+        for &(p0, p1) in parts {
+            let mut p = p0;
+            while p < p1 {
+                now[off + p] ^= 0xA5;
+                p += PAGE;
+            }
+            now[off + p1 - 1] ^= 0xA5;
+        }
+        if block == 3 {
+            now[3 * BLOCK + BLOCK - 24] ^= 0xA5;
+        }
+    }
+    // SAFETY: inside `a` and `b` allocations.
+    unsafe {
+        std::ptr::copy_nonoverlapping(there.as_ptr(), a as *mut u8, LEN);
+        std::ptr::copy_nonoverlapping(there.as_ptr(), b as *mut u8, LEN);
+    }
+
+    let (mut held_a, mut held_b) = (base.clone(), base);
+    let mut notes_a = Notes::default();
+    for (idx, (off, parts)) in piece_specs.iter().enumerate() {
+        // SAFETY: inside owned allocations.
+        unsafe { piece_at(a + off, now.as_ptr().add(*off), held_a.as_mut_ptr().add(*off), parts, idx % 2 == 0, &mut notes_a, false, std::ptr::null()) };
+    }
+    notes_a.flush();
+
+    reset_watch_landing_calls();
+    Notes::with_reused(|notes_b| {
+        with_batch(|batch| {
+            let mut on = |_, _| {};
+            for (idx, (off, parts)) in piece_specs.iter().enumerate() {
+                // SAFETY: inside owned allocations.
+                unsafe { batch.push(b + off, now.as_ptr().add(*off), held_b.as_mut_ptr().add(*off), parts, idx % 2 == 0, notes_b, false, std::ptr::null(), idx, &mut on) };
+            }
+            batch.flush(&mut on);
+        });
+        notes_b.flush();
+    });
+
+    assert_eq!(watch_landing_calls(), 2);
+    assert_eq!(held_a, held_b);
+    // SAFETY: inside `a` and `b` allocations.
+    unsafe {
+        assert_eq!(std::slice::from_raw_parts(a as *const u8, LEN), std::slice::from_raw_parts(b as *const u8, LEN));
+        assert!(crate::watch::landed_lately(b, PAGE, 1));
+        assert!(!crate::watch::landed_lately(b + 2 * BLOCK, BLOCK, 1));
+        assert!(crate::watch::landed_lately(b + 3 * BLOCK, PAGE, 1));
+        VirtualFree(a as _, 0, MEM_RELEASE);
+        VirtualFree(b as _, 0, MEM_RELEASE);
+    }
+}

@@ -873,6 +873,12 @@ unsafe impl Send for Own {}
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
+/// Every `between` buffer made, kept alive for the life of the process so the
+/// descriptor slots pointing at them need not hold COM references or retire on
+/// every fill (`constant_slot`'s `kept = false`; provenance:
+/// Corgansm/victory-corgi 6bf8fcff7, Corgansm, GPL-3.0-or-later).
+static LIVING: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -1198,8 +1204,8 @@ impl Host {
         // order.)
         let patch_slot = |op: &Op| {
             if let To::Slot(heap, index) = &op.to {
-                // A heap that is gone has no readers.
-                crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                // A heap that is gone has no readers; `own.between` is in `LIVING`.
+                crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32, false);
             }
         };
         if ops.len() < 256 {
@@ -1239,6 +1245,7 @@ impl Host {
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
+        LIVING.lock().unwrap_or_else(|e| e.into_inner()).push(between.clone());
         let list = self.new_list().ok()?;
         Some(Own { list, between })
     }
