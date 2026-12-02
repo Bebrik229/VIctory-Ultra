@@ -8722,6 +8722,32 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 /// Count of read-only NVAPI `LOOSE` windows upgraded on demand for UAV access.
 static NVAPI_WINDOW_UPGRADED: AtomicU64 = AtomicU64::new(0);
 
+/// Per-key build serialization for `LOOSE` so slow D3D12 / NVAPI / VirtualAlloc
+/// allocations run outside `LOOSE.write()` without duplicate twin allocations.
+static LOOSE_BUILDING: Mutex<
+    Option<std::collections::HashMap<(u64, u64), Arc<Mutex<()>>, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
+> = Mutex::new(None);
+
+fn loose_building_ticket(key: (u64, u64)) -> Arc<Mutex<()>> {
+    let mut guard = LOOSE_BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(Default::default)
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn loose_building_release(key: (u64, u64), ticket: Arc<Mutex<()>>) {
+    let mut guard = LOOSE_BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut()
+        && let Some(cur) = map.get(&key)
+        && Arc::ptr_eq(cur, &ticket)
+        && Arc::strong_count(cur) == 2
+    {
+        map.remove(&key);
+    }
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -8742,137 +8768,168 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, writable: bool) -
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    let resolve_key = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| -> (u64, u64) {
+        if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if any && fine() && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
     // Shared read-lock fast path for all window modes including `fine()`/`tails()`
     // (provenance: aleksesipenko/VIctory-RTX c5e3de3e0; kitty-core/Kitty6 42046f5, GPL-3.0).
-    {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        let key = if unsized_ask && tails() {
-            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            longest_tail(there, address, end)
-        } else if any && fine() && !unsized_ask {
-            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            Some(holder(there, address, end).unwrap_or(named))
-        } else {
-            Some(named)
-        };
-        if let Some(shadow) = key.and_then(|key| map.get(&key))
-            && (!writable || !shadow.read_only)
-        {
-            note(shadow);
-            return Some(shadow.clone());
-        }
-    }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
-    let mut replacing_readonly = None;
-    if let Some(shadow) = map.get(&(start, len)) {
-        if !writable || !shadow.read_only {
-            note(shadow);
-            return Some(shadow.clone());
-        }
-        replacing_readonly = Some(shadow.clone());
-    }
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if replacing_readonly.is_none()
-        && let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true))
-    {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    // One buffer in the card's memory, filled by the CPU through the bus.
-    // Skip NVAPI read-only window path when a UAV-writable buffer is requested.
-    let allow_mapped = !writable || host().is_some_and(|h| h.mapped_card_memory());
-    if allow_mapped
-        && replacing_readonly.is_none()
-        && let Some((buffer, data, read_only)) = window_mapped_for(len)
-    {
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-        shadow.window = true;
-        shadow.mapped = true;
-        shadow.read_only = read_only;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    let (buffer, data, card) = if card_cpu_staging()
-        && let Some(on_card) = window_card_for(len)
-    {
-        if let Some(cpu) = CpuBacking::new(len) {
-            let ptr = cpu.ptr();
-            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            (on_card, ptr, Some(Card::new_cpu(cpu, len)))
-        } else {
-            WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
-            drop(on_card);
-            let (buffer, data) = host()?.shared_buffer(len)?;
-            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-            (buffer, data, None)
-        }
-    } else {
-        let (buffer, data) = host()?.shared_buffer(len)?;
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-        // With room for windows on the card (`window_card_most`): shaders get a
-        // buffer there, and the one just made is the CPU's side.
-        match window_card_for(len) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-                (on_card, data, Some(Card::new(buffer, len)))
+    loop {
+        let (start, len) = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            let key = resolve_key(&map);
+            if let Some(shadow) = map.get(&key)
+                && (!writable || !shadow.read_only)
+            {
+                note(shadow);
+                return Some(shadow.clone());
             }
-            None => (buffer, data, None),
-        }
-    };
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(
-        start = format_args!("{start:#x}"),
-        len,
-        "loose memory copied to the host"
-    );
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.card = card;
-    if let Some(old) = &replacing_readonly {
-        shadow.used.store(old.used.load(Ordering::Relaxed), Ordering::Relaxed);
-        shadow.asked[0].store(old.asked[0].load(Ordering::Relaxed), Ordering::Relaxed);
-        shadow.asked[1].store(old.asked[1].load(Ordering::Relaxed), Ordering::Relaxed);
-        shadow.unsized_asks.store(old.unsized_asks.load(Ordering::Relaxed), Ordering::Relaxed);
-    }
-    let shadow = Arc::new(shadow);
-    carded(&shadow);
-    note(&shadow);
-    let old = map.insert((start, len), shadow.clone());
-    drop(map);
-    if let Some(old) = old {
-        let n = NVAPI_WINDOW_UPGRADED.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == 1 || n.is_power_of_two() {
-            tracing::info!(
-                upgraded = n,
+            key
+        };
+        let ticket = loose_building_ticket((start, len));
+        let _only = ticket.lock().unwrap_or_else(|e| e.into_inner());
+        let replacing_readonly = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            let current_key = resolve_key(&map);
+            if current_key != (start, len) {
+                drop(map);
+                drop(_only);
+                loose_building_release((start, len), ticket);
+                continue;
+            }
+            if let Some(shadow) = map.get(&(start, len)) {
+                if !writable || !shadow.read_only {
+                    note(shadow);
+                    let out = shadow.clone();
+                    drop(map);
+                    drop(_only);
+                    loose_building_release((start, len), ticket);
+                    return Some(out);
+                }
+                Some(shadow.clone())
+            } else {
+                None
+            }
+        };
+        // All D3D12 / NVAPI / VirtualAlloc resource creation runs outside `LOOSE.write()`.
+        let built: Option<Arc<Shadow>> = (|| {
+            // In place, if asked for and the window's memory can be opened: the
+            // window is the title's own memory, with nothing to copy.
+            if replacing_readonly.is_none()
+                && let Some(placed) = crate::port::place_for(start, len, true)
+                    .or_else(|| crate::inplace::place_for(start, len, true))
+            {
+                return Some(Arc::new(Shadow::placed(placed, start, len, true)));
+            }
+            // One buffer in the card's memory, filled by the CPU through the bus.
+            // Skip NVAPI read-only window path when a UAV-writable buffer is requested.
+            let allow_mapped = !writable || host().is_some_and(|h| h.mapped_card_memory());
+            if allow_mapped
+                && replacing_readonly.is_none()
+                && let Some((buffer, data, read_only)) = window_mapped_for(len)
+            {
+                crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+                shadow.window = true;
+                shadow.mapped = true;
+                shadow.read_only = read_only;
+                return Some(Arc::new(shadow));
+            }
+            let (buffer, data, card) = if card_cpu_staging()
+                && let Some(on_card) = window_card_for(len)
+            {
+                if let Some(cpu) = CpuBacking::new(len) {
+                    let ptr = cpu.ptr();
+                    crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+                    (on_card, ptr, Some(Card::new_cpu(cpu, len)))
+                } else {
+                    WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                    drop(on_card);
+                    let (buffer, data) = host()?.shared_buffer(len)?;
+                    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+                    (buffer, data, None)
+                }
+            } else {
+                let (buffer, data) = host()?.shared_buffer(len)?;
+                crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+                // With room for windows on the card (`window_card_most`): shaders get a
+                // buffer there, and the one just made is the CPU's side.
+                match window_card_for(len) {
+                    Some(on_card) => {
+                        crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+                        (on_card, data, Some(Card::new(buffer, len)))
+                    }
+                    None => (buffer, data, None),
+                }
+            };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::debug!(
                 start = format_args!("{start:#x}"),
                 len,
-                "NVAPI read-only LOOSE window upgraded to writable UAV buffer on demand"
+                "loose memory copied to the host"
             );
+            let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+            shadow.window = true;
+            shadow.card = card;
+            if let Some(old) = &replacing_readonly {
+                shadow.used.store(old.used.load(Ordering::Relaxed), Ordering::Relaxed);
+                shadow.asked[0].store(old.asked[0].load(Ordering::Relaxed), Ordering::Relaxed);
+                shadow.asked[1].store(old.asked[1].load(Ordering::Relaxed), Ordering::Relaxed);
+                shadow.unsized_asks.store(old.unsized_asks.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            Some(Arc::new(shadow))
+        })();
+        let Some(shadow) = built else {
+            drop(_only);
+            loose_building_release((start, len), ticket);
+            return None;
+        };
+        let (result, old, unused) = {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&(start, len))
+                && (!writable || !existing.read_only)
+            {
+                note(existing);
+                (existing.clone(), None, Some(shadow))
+            } else {
+                if shadow.card.is_some() {
+                    carded(&shadow);
+                }
+                note(&shadow);
+                let old = map.insert((start, len), shadow.clone());
+                (shadow, old, None)
+            }
+        };
+        drop(_only);
+        loose_building_release((start, len), ticket);
+        drop(unused);
+        if let Some(old) = old {
+            let n = NVAPI_WINDOW_UPGRADED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                tracing::info!(
+                    upgraded = n,
+                    start = format_args!("{start:#x}"),
+                    len,
+                    "NVAPI read-only LOOSE window upgraded to writable UAV buffer on demand"
+                );
+            }
+            crate::host::retire(old);
         }
-        crate::host::retire(old);
+        return Some(result);
     }
-    Some(shadow)
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,

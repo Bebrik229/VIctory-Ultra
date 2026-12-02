@@ -25,6 +25,10 @@ pub(crate) struct Rec {
     narrow: AtomicU8,
     hazard: Mutex<hazard::HazardState>,
     hazard_armed: AtomicBool,
+    /// Mirrors `hazard.is_active_opaque()` lock-free so `collect_compute_upcoming`
+    /// and `before_dispatch_with` skip redundant descriptor walks and mutex locks
+    /// when no barrier is pending/owed and active sets are already fully opaque.
+    active_opaque: AtomicBool,
 }
 
 impl Rec {
@@ -40,6 +44,7 @@ impl Rec {
             narrow: AtomicU8::new(narrow::State::START.0),
             hazard: Mutex::new(hazard::HazardState::new()),
             hazard_armed: AtomicBool::new(false),
+            active_opaque: AtomicBool::new(true),
         }
     }
 
@@ -47,6 +52,7 @@ impl Rec {
     fn disarm_hazard_if_off(&self) {
         if self.hazard_armed.swap(false, Relaxed) {
             self.hazard.lock().unwrap_or_else(|e| e.into_inner()).restart();
+            self.active_opaque.store(true, Relaxed);
         }
     }
 
@@ -99,6 +105,7 @@ impl Rec {
         self.narrow.store(narrow::State::START.0, Relaxed);
         self.hazard_armed.store(false, Relaxed);
         self.hazard.lock().unwrap_or_else(|e| e.into_inner()).restart();
+        self.active_opaque.store(true, Relaxed);
     }
 
     /// Carries narrowed barrier state across `list::cut()` after the parent
@@ -110,6 +117,19 @@ impl Rec {
         haz.restart();
         haz.had_graphics_draw = state.drawn_since_wait();
         haz.had_uav_draw = state.uav_drawn_since_wait();
+        self.active_opaque.store(true, Relaxed);
+    }
+
+    /// Whether an upcoming compute dispatch actually needs `collect_compute_upcoming`:
+    /// `false` when no wait is pending or owed for `fetch` AND both `active_reads`
+    /// and `active_writes` are already fully opaque (merging into them is a no-op).
+    #[inline]
+    pub(crate) fn needs_upcoming(&self, fetch: bool) -> bool {
+        let state = self.narrowed();
+        if state.pending() || (fetch && state.owed_fetch()) {
+            return true;
+        }
+        !self.active_opaque.load(Relaxed)
     }
 
     #[inline]
@@ -134,10 +154,10 @@ impl Rec {
     pub(crate) fn title_wait_kind(&self, kind: narrow::WaitKind) {
         let joined = if hazard::defer_dispatch_barriers_active() {
             self.hazard_armed.store(true, Relaxed);
-            self.hazard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .title_wait(&self.narrow, kind)
+            let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let j = haz.title_wait(&self.narrow, kind);
+            self.active_opaque.store(haz.is_active_opaque(), Relaxed);
+            j
         } else {
             self.disarm_hazard_if_off();
             let (state, joined) = self.narrowed().wait();
@@ -159,10 +179,10 @@ impl Rec {
     ) {
         let joined = if hazard::defer_dispatch_barriers_active() {
             self.hazard_armed.store(true, Relaxed);
-            self.hazard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .title_wait_buffers(&self.narrow, kind, named_reads, named_writes)
+            let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let j = haz.title_wait_buffers(&self.narrow, kind, named_reads, named_writes);
+            self.active_opaque.store(haz.is_active_opaque(), Relaxed);
+            j
         } else {
             self.disarm_hazard_if_off();
             let (state, joined) = self.narrowed().wait();
@@ -197,10 +217,10 @@ impl Rec {
         }
         let absorbed = if hazard::defer_dispatch_barriers_active() {
             self.hazard_armed.store(true, Relaxed);
-            self.hazard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .full_wait(&self.narrow, fetch)
+            let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let a = haz.full_wait(&self.narrow, fetch);
+            self.active_opaque.store(haz.is_active_opaque(), Relaxed);
+            a
         } else {
             self.disarm_hazard_if_off();
             let state = self.narrowed();
@@ -266,12 +286,16 @@ impl Rec {
             self.before_plain(narrow::Use::Dispatch { wide, fetch });
             return;
         }
+        if !self.needs_upcoming(fetch) {
+            return;
+        }
         self.hazard_armed.store(true, Relaxed);
-        let step = self
-            .hazard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .before_dispatch(&self.narrow, wide, fetch);
+        let step = {
+            let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let step = haz.before_dispatch(&self.narrow, wide, fetch);
+            self.active_opaque.store(haz.is_active_opaque(), Relaxed);
+            step
+        };
         match step {
             hazard::DispatchStep::Emit { scope, owed_only } => {
                 narrow::count(narrow::Count::AtDispatch);
@@ -309,11 +333,12 @@ impl Rec {
             return;
         }
         self.hazard_armed.store(true, Relaxed);
-        let step = self
-            .hazard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .before_draw(&self.narrow, fetch, writes_uav);
+        let step = {
+            let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let step = haz.before_draw(&self.narrow, fetch, writes_uav);
+            self.active_opaque.store(haz.is_active_opaque(), Relaxed);
+            step
+        };
         if let Some((scope, owed_only)) = step {
             narrow::count(narrow::Count::AtDraw);
             if owed_only {
@@ -382,11 +407,12 @@ impl Rec {
             return;
         }
         self.hazard_armed.store(true, Relaxed);
-        let step = self
-            .hazard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .before_other(&self.narrow);
+        let step = {
+            let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let step = haz.before_other(&self.narrow);
+            self.active_opaque.store(haz.is_active_opaque(), Relaxed);
+            step
+        };
         if let Some((scope, owed_only)) = step {
             narrow::count(narrow::Count::AtOther);
             if owed_only {
@@ -408,11 +434,12 @@ impl Rec {
             return;
         }
         self.hazard_armed.store(true, Relaxed);
-        let step = self
-            .hazard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .before_other(&self.narrow);
+        let step = {
+            let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let step = haz.before_other(&self.narrow);
+            self.active_opaque.store(haz.is_active_opaque(), Relaxed);
+            step
+        };
         if let Some((scope, owed_only)) = step {
             narrow::count(narrow::Count::AtOther);
             if owed_only {

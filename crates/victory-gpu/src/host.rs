@@ -615,7 +615,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// Whether list-translation worker threads accumulate retired `ID3D12Resource`s
-/// in a thread-local batch (`VICTORY_BATCH_RETIRE=1`, opt-in, off by default;
+/// in a thread-local batch (`VICTORY_BATCH_RETIRE`, on by default unless `"0"`;
 /// `VICTORY_AB` can flip it live).
 fn batch_retire_enabled() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_BATCH_RETIRE") {
@@ -626,7 +626,7 @@ fn batch_retire_enabled() -> bool {
 }
 
 fn parse_batch_retire_switch(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim() == "1")
+    raw.is_none_or(|v| v.trim() != "0")
 }
 
 /// [`retire`] for a resource.
@@ -774,12 +774,11 @@ mod retire_batch_tests {
     }
 
     #[test]
-    fn batch_retire_switch_defaults_off_and_accepts_only_one() {
-        assert!(!parse_batch_retire_switch(None));
+    fn batch_retire_switch_defaults_on_and_disables_only_on_zero() {
+        assert!(parse_batch_retire_switch(None));
         assert!(!parse_batch_retire_switch(Some("0")));
-        assert!(!parse_batch_retire_switch(Some("")));
-        assert!(!parse_batch_retire_switch(Some("false")));
-        assert!(!parse_batch_retire_switch(Some("2")));
+        assert!(!parse_batch_retire_switch(Some(" 0 ")));
+        assert!(parse_batch_retire_switch(Some("")));
         assert!(parse_batch_retire_switch(Some("1")));
         assert!(parse_batch_retire_switch(Some(" 1 ")));
     }
@@ -1590,6 +1589,10 @@ pub(crate) struct HostList {
     has_aliases: std::sync::atomic::AtomicBool,
     /// Lock-free hint set when [`HostList::place_copy`] records a `Step::Placed`.
     pub(super) has_placed: std::sync::atomic::AtomicBool,
+    /// Lock-free hint set when [`HostList::defer_copy`] records a `Step::Copy`.
+    pub(super) has_copy: std::sync::atomic::AtomicBool,
+    /// Lock-free hint set when [`HostList::defer`] records a `Step::Run`.
+    pub(super) has_run: std::sync::atomic::AtomicBool,
     /// Reusable device-local scratch buffer for same-buffer [`HostList::place_copy`].
     pub(super) place_between: Mutex<Option<(ID3D12Resource, u64)>>,
     /// The list that runs those transitions just before this one, made
@@ -3505,7 +3508,7 @@ enum PlannedPrelude {
     Barriers(PreludeBarriers),
 }
 
-const PARALLEL_PRELUDE_BARRIERS: usize = 512;
+const PARALLEL_PRELUDE_BARRIERS: usize = 64;
 
 fn parallel_preludes(runs: &[&HostList]) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4535,43 +4538,46 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::Arc;
-    // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
-    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    // Where each copy is in it, if shaders may be writing it (none begins to
-    // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
-    let mut places: ByCopy<Option<usize>> = ByCopy::default();
-    for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
-                        spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
+fn stale_under_flights_from(
+    runs: &[&HostList],
+    walked: Option<&walk::Walked>,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let mut spans = match walked {
+        Some(w) => w.stale_spans(),
+        None => {
+            use std::sync::Arc;
+            let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            let mut places: ByCopy<Option<usize>> = ByCopy::default();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Refresh(shadow, address, len) = step {
+                        let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                            shadow.writes_pending().then(|| {
+                                spans.push((shadow.clone(), *address, *address + *len));
+                                spans.len() - 1
+                            })
+                        });
+                        if let Some(i) = *place {
+                            let s = &mut spans[i];
+                            (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
+                        }
+                    }
                 }
             }
+            spans
         }
-    }
+    };
     if late_exact() {
-        // The title's bytes are put in beside the flights' writes; a
-        // settle is still due where that could not be done. At most this
-        // many changed runs go up to copies in the card's memory, each a
-        // copy of its own there. With [`card_steps`] the pages of the
-        // title's ring of constants come here too, which were waited for
-        // before: hundreds of short runs each, at about 1.5 us a run.
         let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
         spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
         return spans;
     }
     spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
     spans
+}
+
+fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    stale_under_flights_from(runs, None)
 }
 
 /// How many parts of submissions, and lists, the line's thread gives to the
@@ -4611,7 +4617,7 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| l.has_copy.load(Ordering::Relaxed) || l.has_run.load(Ordering::Relaxed)) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -5859,6 +5865,8 @@ impl Host {
                 aliases: Mutex::default(),
                 has_aliases: std::sync::atomic::AtomicBool::new(false),
                 has_placed: std::sync::atomic::AtomicBool::new(false),
+                has_copy: std::sync::atomic::AtomicBool::new(false),
+                has_run: std::sync::atomic::AtomicBool::new(false),
                 place_between: Mutex::default(),
                 prelude,
                 pipelines,
@@ -7782,13 +7790,13 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            let stale = if behind { stale_under_flights_from(runs, walked.as_ref()) } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges);
                 settled += settling.elapsed();
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
+        } else if behind && !stale_under_flights_from(runs, walked.as_ref()).is_empty() {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
@@ -7863,7 +7871,10 @@ impl Host {
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
-        let declared = declared_writes(runs);
+        let declared = match batch.walked.as_ref() {
+            Some(w) => w.declared_writes(),
+            None => declared_writes(runs),
+        };
         let (card, mut card_order, take) = if publish {
             let mut order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
             (None, None, self.card_take(&declared, &picked, Some(&mut *order)))
@@ -8673,6 +8684,8 @@ impl HostList {
         self.uav_dirty.store(true, Ordering::Relaxed);
         self.budget_dirty.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
+        self.has_copy.store(false, Ordering::Relaxed);
+        self.has_run.store(false, Ordering::Relaxed);
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         self.state_lost.store(false, Ordering::Relaxed);
@@ -9551,6 +9564,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
+        self.has_copy.store(true, Ordering::Relaxed);
         deferred.title_written();
         self.changed_something();
         self.changed_ro_tex();
@@ -10123,6 +10137,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
+        self.has_run.store(true, Ordering::Relaxed);
         deferred.title_written();
         drop(deferred);
         self.changed_something();

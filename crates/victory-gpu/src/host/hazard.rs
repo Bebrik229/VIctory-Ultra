@@ -321,6 +321,11 @@ impl HazardState {
     }
 
     #[inline]
+    pub(crate) fn is_active_opaque(&self) -> bool {
+        self.active_reads.is_fully_opaque() && self.active_writes.is_fully_opaque()
+    }
+
+    #[inline]
     pub(crate) fn set_upcoming(&mut self, summary: AccessSummary) {
         self.upcoming = Some(summary);
     }

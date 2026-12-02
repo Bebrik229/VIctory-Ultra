@@ -51,9 +51,13 @@ struct Walk {
     asked: Option<(usize, usize)>,
     /// Guarded-view span when `ask_once_guards() != 0`.
     guarded: Option<(usize, usize)>,
+    /// The span of all its refreshes across every part (for `stale_under_flights`).
+    all: (usize, usize),
     /// What is refreshed in front of the steps, as [`front_spans`] has it:
     /// its refreshes up to its first write by shaders in each part.
     front: (usize, usize),
+    /// Ranges declared written by shaders in `Step::GpuWrite` (deduped lazily).
+    gpu_writes: Vec<(usize, usize)>,
     /// The part that last gave it to shaders (0: none).
     given: u32,
 }
@@ -71,7 +75,9 @@ impl Walked {
                     shadow: shadow.clone(),
                     asked: shadow.asked_ahead().then_some((usize::MAX, 0)),
                     guarded: (ask_guards && shadow.is_guarded()).then_some((usize::MAX, 0)),
+                    all: (usize::MAX, 0),
                     front: (usize::MAX, 0),
+                    gpu_writes: Vec::new(),
                     given: 0,
                 });
                 copies.len() - 1
@@ -82,6 +88,7 @@ impl Walked {
     /// asking takes it, and as [`front_spans`] takes it.
     fn refreshed(&mut self, i: usize, from: usize, to: usize, part: u32) {
         let c = &mut self.copies[i];
+        c.all = (c.all.0.min(from), c.all.1.max(to));
         if let Some(asked) = &mut c.asked {
             *asked = (asked.0.min(from), asked.1.max(to));
         }
@@ -91,6 +98,33 @@ impl Walked {
         if c.given != part {
             c.front = (c.front.0.min(from), c.front.1.max(to));
         }
+    }
+
+    /// Per-copy refresh spans for copies with flights' shader writes pending
+    /// (same semantics as scanning all `Step::Refresh` in `stale_under_flights`).
+    pub(super) fn stale_spans(&self) -> Vec<(Arc<crate::shadow::Shadow>, usize, usize)> {
+        self.copies
+            .iter()
+            .filter(|c| c.all.0 < c.all.1 && c.shadow.writes_pending())
+            .map(|c| (c.shadow.clone(), c.all.0, c.all.1))
+            .collect()
+    }
+
+    /// Per-copy shader write ranges declared across `runs`, deduplicated per copy.
+    pub(super) fn declared_writes(&self) -> Vec<Declared> {
+        let mut back: Vec<Declared> = Vec::new();
+        for c in &self.copies {
+            if c.gpu_writes.is_empty() {
+                continue;
+            }
+            let mut ranges = c.gpu_writes.clone();
+            if ranges.len() > 1 {
+                ranges.sort_unstable();
+                ranges.dedup();
+            }
+            back.push((c.shadow.clone(), ranges));
+        }
+        back
     }
 
     /// The write-watched and guarded ranges the submission's asking asks about.
@@ -177,9 +211,14 @@ impl Batch {
                         last = i;
                         walked.refreshed(i, *at, *at + *len, part);
                     }
-                    Step::GpuWrite(shadow, ..) => {
+                    Step::GpuWrite(shadow, at, len) => {
                         let i = walked.place(shadow);
-                        walked.copies[i].given = part;
+                        let c = &mut walked.copies[i];
+                        c.given = part;
+                        let r = (*at, *at + *len);
+                        if c.gpu_writes.last().copied() != Some(r) {
+                            c.gpu_writes.push(r);
+                        }
                     }
                     Step::Texture(staging) if wide_textures() => {
                         if self.texture_due(staging) {

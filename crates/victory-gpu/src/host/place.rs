@@ -782,10 +782,13 @@ pub(super) fn redirect_fills(runs: &[&HostList], written: &[(usize, usize)]) {
     if mode == 0 || written.is_empty() {
         return;
     }
+    let Some(first_placed) = runs.iter().position(|l| l.has_placed.load(Relaxed)) else {
+        return;
+    };
     // Copies at their place seen so far whose bytes are known at submission: (dst, src, len).
     let mut known: Vec<(usize, usize, usize)> = Vec::new();
     let meets = |a: usize, b: usize, c: usize, d: usize| a < d && c < b;
-    for list in runs {
+    for list in &runs[first_placed..] {
         let mut deferred = list.deferred();
         for step in deferred.copies.iter_mut() {
             // What title memory this step writes, if any.

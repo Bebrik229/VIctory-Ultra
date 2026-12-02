@@ -14,7 +14,7 @@ pub(super) static IDLE: Pool = Pool(Mutex::new(Vec::new()));
 
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
 }
 
 fn make() -> Option<Prelude> {

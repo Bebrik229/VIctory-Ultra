@@ -1231,13 +1231,13 @@ impl QueueMarks {
     }
 }
 
-/// `VICTORY_QUEUE_MARKS=1` (default off): the texture queue's marks
+/// `VICTORY_QUEUE_MARKS` (default on unless `"0"`): the texture queue's marks
 /// ([`QueueMarks`]) spare its lock where a note would change nothing, and
 /// the due slots are ordered after the lock is let go
 /// ([`TextureQueue::due_and_census`], foxhound 2de963d).
 fn queue_marks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_MARKS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_MARKS").is_none_or(|v| v != "0"))
 }
 
 /// (`VICTORY_QUEUE_MARKS`) The lock not taken, by place: a slot's record,
@@ -4248,7 +4248,10 @@ impl HostHeap {
                     }
                 }
                 if made.twin && self.twins.get(index as usize).is_some() {
-                    self.copy_from(self.raw + index, slot_at(made.at + 1));
+                    match batch.as_deref_mut() {
+                        Some(b) if !b.now => self.queue_copy_from(self.raw + index, slot_at(made.at + 1), b),
+                        _ => self.copy_from(self.raw + index, slot_at(made.at + 1)),
+                    }
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else if has_twins {
                     self.clear_twin(index);
@@ -4281,7 +4284,6 @@ impl HostHeap {
                 match batch.as_deref_mut() {
                     None => self.keep_ref(index, kept.as_ref()),
                     Some(batch) => {
-                        let _ = batch.now;
                         list_kept = true;
                         if let Some(k) = &kept {
                             batch.keep.push(k.clone());
@@ -4289,7 +4291,10 @@ impl HostHeap {
                     }
                 }
                 if twin && self.twins.get(index as usize).is_some() {
-                    self.copy_from(self.raw + index, slot_at(next_at + 1));
+                    match batch.as_deref_mut() {
+                        Some(b) if !b.now => self.queue_copy_from(self.raw + index, slot_at(next_at + 1), b),
+                        _ => self.copy_from(self.raw + index, slot_at(next_at + 1)),
+                    }
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else if has_twins {
                     self.clear_twin(index);
@@ -4307,8 +4312,84 @@ impl HostHeap {
                 (next_at, cold_idx, listed)
             }
         };
-        self.copy_from(index, slot_at(at));
+        match batch.as_deref_mut() {
+            Some(b) if !b.now => self.queue_copy_from(index, slot_at(at), b),
+            _ => self.copy_from(index, slot_at(at)),
+        }
         Some((wkey, listed, &views.cold[cold_idx as usize]))
+    }
+
+    /// Queues a single-slot descriptor copy into `batch` to be flushed with one
+    /// `ID3D12Device::CopyDescriptors` call per table ([`HostHeap::flush_copy_batch`]).
+    fn queue_copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE, batch: &mut CopyBatch) {
+        let Some(target) = self.resolve_for_write(to, true) else {
+            return;
+        };
+        match target {
+            SlotTarget::Title { phys } => {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(phys as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                for bank in &self.banks {
+                    batch.dst.push(bank.cpu(phys, self.step));
+                    batch.src.push(from);
+                }
+            }
+            SlotTarget::Dyn { bank, phys, shared, .. } => {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(phys as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                if shared {
+                    for bk in &self.banks {
+                        batch.dst.push(bk.cpu(phys, self.step));
+                        batch.src.push(from);
+                    }
+                } else {
+                    batch.dst.push(self.banks[bank].cpu(phys, self.step));
+                    batch.src.push(from);
+                }
+            }
+        }
+    }
+
+    /// Flushes all descriptor copies queued in `batch` in a single D3D12
+    /// `CopyDescriptors` call (null range sizes = 1 descriptor per handle).
+    pub(crate) fn flush_copy_batch(&self, batch: &mut CopyBatch) {
+        let n = batch.dst.len();
+        if n == 0 {
+            return;
+        }
+        debug_assert_eq!(n, batch.src.len());
+        if let Some(host) = host() {
+            if n == 1 {
+                // SAFETY: valid destination/source handles in our heaps.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        batch.dst[0],
+                        batch.src[0],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                // SAFETY: `dst` and `src` have `n` valid 1-descriptor handles; `None` sizes mean 1 each.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        n as u32,
+                        batch.dst.as_ptr(),
+                        None,
+                        n as u32,
+                        batch.src.as_ptr(),
+                        None,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+        }
+        batch.dst.clear();
+        batch.src.clear();
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
@@ -8947,8 +9028,10 @@ struct ListView {
 #[derive(Default)]
 pub(crate) struct CopyBatch {
     pub(crate) keep: Vec<ID3D12Resource>,
-    /// (Fox T, `VICTORY_LIST_HOLD=1`) The copies done at once, one by one,
-    /// as without a batch: only the holds go to the list.
+    pub(crate) dst: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub(crate) src: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    /// When `true`, copies are emitted one-by-one immediately instead of
+    /// batched into `(dst, src)` for [`HostHeap::flush_copy_batch`].
     pub(crate) now: bool,
 }
 

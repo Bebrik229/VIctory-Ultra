@@ -2063,6 +2063,8 @@ impl State {
             view_memo.shrink_to(1 << 11);
         }
         copy_batch.keep.clear();
+        copy_batch.dst.clear();
+        copy_batch.src.clear();
         copy_batch.now = false;
         *last_bind = None;
         *cache_gen = cache_gen.wrapping_add(1);
@@ -3077,7 +3079,9 @@ impl State {
             self.replay(list);
         }
         if compute {
-            if crate::host::hazard::defer_dispatch_barriers_active() && crate::host::narrow::kept()
+            if crate::host::hazard::defer_dispatch_barriers_active()
+                && crate::host::narrow::kept()
+                && list.list.needs_upcoming(fetch)
             {
                 let summary = self.collect_compute_upcoming(p, indirect_bufs);
                 list.list.set_upcoming(summary);
@@ -6227,15 +6231,23 @@ impl State {
                 if table_named_only() != 0
                     && let Some(built) = known.built.as_mut()
                 {
-                    let all: Vec<u32>;
-                    let need: &[u32] = match named_need(group, n) {
-                        Some(need) => need,
-                        None => {
-                            all = (0..n).collect();
-                            &all
+                    let mut missing: Vec<u32> = Vec::new();
+                    match named_need(group, n) {
+                        Some(need) => {
+                            for &k in need {
+                                if !bit(built, k) {
+                                    missing.push(k);
+                                }
+                            }
                         }
-                    };
-                    let missing: Vec<u32> = need.iter().copied().filter(|&k| !bit(built, k)).collect();
+                        None => {
+                            for k in 0..n {
+                                if !bit(built, k) {
+                                    missing.push(k);
+                                }
+                            }
+                        }
+                    }
                     if !missing.is_empty() {
                         for &k in &missing {
                             set_bit(built, k);
@@ -6638,7 +6650,9 @@ impl State {
         let recording = self.recording;
         let hold = crate::descriptor::host::list_hold();
         let mut batch = std::mem::take(&mut self.copy_batch);
-        batch.now = true;
+        batch.dst.clear();
+        batch.src.clear();
+        batch.now = false;
         let mut ready_srv = [0u64; 4];
         let mut ro_ready_srv = [0u64; 4];
         let mut depth_srv = [0u64; 4];
@@ -6820,7 +6834,7 @@ impl State {
                         if forwarded_src == address as usize
                             && let Some((buffer, gpu)) = list.place_fill_from_card(address as usize, size as usize)
                         {
-                            host.constant_at(index, &buffer, gpu, size, true);
+                            host.constant_at(index, &buffer, gpu, size, !hold);
                             continue;
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
@@ -6829,7 +6843,7 @@ impl State {
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants_resolved(to, forwarded_src, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size, true);
+                        host.constant_at(index, &buffer, gpu, size, !hold);
                     }
                     Some(view) => {
                         host.make_at(index, &view);
@@ -6891,6 +6905,7 @@ impl State {
                 }
             }
         });
+        host.flush_copy_batch(&mut batch);
         if hold {
             for resource in batch.keep.drain(..) {
                 list.keep(&resource);
@@ -7441,7 +7456,7 @@ impl State {
                 // narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
                 unsafe {
                     list.list.raw().ExecuteIndirect(
-                        &signature,
+                        signature,
                         1,
                         &args.buffer,
                         offset,
@@ -7486,7 +7501,7 @@ impl State {
                 // narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
                 unsafe {
                     list.list.raw().ExecuteIndirect(
-                        &signature,
+                        signature,
                         1,
                         &args.buffer,
                         offset,
@@ -7529,7 +7544,7 @@ impl State {
                 // buffers, and narrowed indirect-fetch barrier set; `args.refresh` holds `args`.
                 unsafe {
                     list.list.raw().ExecuteIndirect(
-                        &signature,
+                        signature,
                         1,
                         &args.buffer,
                         offset,
@@ -7693,7 +7708,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             list.list.raw().ExecuteIndirect(
-                &signature,
+                signature,
                 max,
                 &bounded,
                 at,
@@ -7801,13 +7816,24 @@ mod thread_tests {
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+/// once and served lock-free without COM refcount churn.
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    const FAST_SLOTS: usize = 16;
+    static FAST: [std::sync::OnceLock<((u32, u32), &'static ID3D12CommandSignature)>; FAST_SLOTS] =
+        [const { std::sync::OnceLock::new() }; FAST_SLOTS];
+    for slot in &FAST {
+        let Some(&(k, sig)) = slot.get() else {
+            break;
+        };
+        if k == (kind, stride) {
+            return Some(sig);
+        }
+    }
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some(&(_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -7832,9 +7858,14 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         once!(error = %e, kind, stride, "host command signature refused");
         return None;
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
-    Some(signature)
+    let leaked: &'static ID3D12CommandSignature = Box::leak(Box::new(signature?));
+    made.push(((kind, stride), leaked));
+    for slot in &FAST {
+        if slot.set(((kind, stride), leaked)).is_ok() {
+            break;
+        }
+    }
+    Some(leaked)
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data

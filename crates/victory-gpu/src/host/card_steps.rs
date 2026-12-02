@@ -626,17 +626,72 @@ impl Drop for Lists {
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList], clone_fills: bool) -> Lists {
-    let cap: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+    let any_copy = runs.iter().any(|l| l.has_copy.load(Ordering::Relaxed));
     let (mut does, mut steps) = KEPT_LISTS.take();
     does.clear();
     steps.clear();
-    does.reserve(cap);
+    if any_copy {
+        let cap: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+        does.reserve(cap);
+        steps.reserve(cap);
+    }
     // `steps`: which step each is. One list's lock at a time: a submission
     // may name a list twice.
-    steps.reserve(cap);
     for list in runs {
         let list_address = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
+            if !any_copy {
+                match step {
+                    Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => continue,
+                    Step::Fill(_, src, len, to) => {
+                        if !read_blocked(written, *src, *len) {
+                            continue;
+                        }
+                        let fill = if clone_fills { to.clone() } else { None };
+                        does.push(Does::Fill {
+                            src: *src,
+                            len: *len,
+                            asked: true,
+                            to: to.is_some(),
+                        });
+                        steps.push(RecordedStep { place: (list_address, i), fill });
+                    }
+                    Step::Texture(staging) | Step::TextureReady(staging) => {
+                        let (at, len) = staging.memory();
+                        if !touches(written, at, at + len) {
+                            continue;
+                        }
+                        does.push(Does::Read { from: at, to: at + len, asked: true });
+                        steps.push(RecordedStep { place: (list_address, i), fill: None });
+                    }
+                    &Step::Plane((at, len), _) => {
+                        let end = at.saturating_add(len);
+                        if !touches(written, at, end) {
+                            continue;
+                        }
+                        does.push(Does::Read { from: at, to: end, asked: true });
+                        steps.push(RecordedStep { place: (list_address, i), fill: None });
+                    }
+                    Step::Run(_) => {
+                        does.push(Does::Run);
+                        steps.push(RecordedStep { place: (list_address, i), fill: None });
+                    }
+                    Step::Placed(p) => {
+                        does.push(Does::Placed { dst: p.dst, src: p.src, len: p.len });
+                        steps.push(RecordedStep { place: (list_address, i), fill: None });
+                    }
+                    &Step::Copy(dst, src, len) => {
+                        does.push(Does::Copy {
+                            dst,
+                            src,
+                            len,
+                            asked: copy_blocked(written, dst, src, len).is_some(),
+                        });
+                        steps.push(RecordedStep { place: (list_address, i), fill: None });
+                    }
+                }
+                continue;
+            }
             let mut fill = None;
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
@@ -646,13 +701,14 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList], clone_fills: bool) ->
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
                 Step::Fill(_, src, len, to) => {
-                    if clone_fills {
+                    let asked = read_blocked(written, *src, *len);
+                    if clone_fills && (asked || any_copy) {
                         fill = to.clone();
                     }
                     Does::Fill {
                         src: *src,
                         len: *len,
-                        asked: read_blocked(written, *src, *len),
+                        asked,
                         to: to.is_some(),
                     }
                 }
@@ -694,7 +750,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    let first = runs.iter().position(|l| l.has_placed.load(Ordering::Relaxed))?;
     if first + 1 == runs.len() {
         return None;
     }
@@ -970,6 +1026,7 @@ impl Host {
         let (does, steps) = (&lists.does, &mut lists.steps);
         let by_order = placed_order();
         let chosen = plan(&does, stage(), by_order, &mut None);
+        #[cfg(feature = "diagnostics")]
         if does.iter().any(|d| matches!(d, Does::Placed { .. })) {
             match (&chosen, by_order) {
                 (Err(BEHIND_PLACED), false) => crate::port_rt::count(crate::port_rt::REFUSED_OFF),

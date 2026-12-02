@@ -1398,6 +1398,19 @@ pub(crate) fn once() -> bool {
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
 fn guard_blocks_parallel(spans: &[(usize, usize)]) -> (Vec<usize>, bool) {
+    if port_guard() && spans.len() >= 4 {
+        let per = spread_each(spans.len(), |i| {
+            let (first, last) = spans[i];
+            guard(first * PAGE, last * PAGE)
+        });
+        let mut out = Vec::new();
+        let mut any_some = false;
+        for blocks in per.into_iter().flatten() {
+            any_some = true;
+            out.extend(blocks);
+        }
+        return (out, any_some);
+    }
     let mut out = Vec::new();
     let mut any_some = false;
     for &(first, last) in spans {

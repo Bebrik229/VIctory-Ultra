@@ -622,6 +622,37 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - `victory-submit` `joined`: **`23.69 -> 21.46–21.97 ms` (`-1.72 to -2.23 ms`)**; `land.merge_ms`: **`3.45 -> 2.91–3.14 ms`**; `land.guards_ms`: **`5.28 -> 4.01–4.48 ms`**; PCIe `rx`: **`8,837 -> 7,500–7,597 MB/s` (`-1,240 MB/s`)**.
   - **Exposed CPU wall confirmed:** speeding up `victory-submit` exposed `VICTORY_THIN` (`181.68 ms`, `THIN wait 4.57 -> 7.28 ms`), while single-switch probe `p7d-switches-diag` (`+VICTORY_BATCH_RETIRE=1`, PNG `1,713,568 B` lossless) immediately proved `-16.90 ms` `VICTORY_THIN` (`184.59 -> 167.69 ms`), `-2.25 ms` `THIN wait`, **`29.68 fps` (peak `30.83`), `p50 32.57 ms`**, directly validating the Phase 7C target.
 
+---
+
+## 21. Phase 7C (2026-12-02) — Parallel Command Preparation & Zero-Contention Submission Architecture
+
+### Implemented Architectural Changes (Original Implementations, GPL-3.0-or-later)
+1. **Default-Enabled Proven Parallel Pipeline Switches:**
+   - `crates/victory-gpu/src/host.rs`: defaulted `VICTORY_BATCH_RETIRE=1` (`parse_batch_retire_switch`), added lock-free `HostList::has_copy` / `has_run` (`AtomicBool`) fast-pathing `joinable()`, and lowered `PARALLEL_PRELUDE_BARRIERS` (`512 -> 64`) for parallel prelude recording.
+   - `crates/victory-gpu/src/host/prelude_pool.rs`: defaulted `VICTORY_PRELUDE_POOL=1` unless `"0"`.
+   - `crates/victory-gpu/src/descriptor/host.rs`: defaulted `VICTORY_QUEUE_MARKS=1` unless `"0"`.
+2. **Batched `CopyDescriptors` & Zero-Contention `VICTORY_THIN` Recording (`descriptor/host.rs`, `draw.rs`, `host/hazard.rs`, `host/rec.rs`):**
+   - Added `HostHeap::queue_copy_from` + `HostHeap::flush_copy_batch` (one `ID3D12Device::CopyDescriptors` call per descriptor table instead of 30–60 individual `CopyDescriptorsSimple(1, ...)` calls) wired in `draw.rs::build_slots`.
+   - Passed `kept = !hold` to `host.constant_at` (`draw.rs`) when CBV scratch is already retained on `list.scratch_held` / `list.shared_scratch` until post-GPU `list.reset()`, eliminating thousands of redundant COM retirements per frame.
+   - Replaced global `Mutex<Vec>` + COM `Clone` in `host_signature(kind, stride)` (`5,526x/f`) with a lock-free 16-slot `OnceLock` fast path returning `Option<&'static ID3D12CommandSignature>`.
+   - Mirrored `HazardState::is_active_opaque()` lock-free to `Rec::active_opaque` + `Rec::needs_upcoming(fetch)`, skipping both `collect_compute_upcoming` and `self.hazard.lock()` when already opaque with no pending/owed wait; removed per-table-hit `Vec<u32>` allocation in `tables_with_extents`.
+3. **Lock-Free `LOOSE` Allocation & Single-Walk Submission (`shadow.rs`, `host/walk.rs`, `host.rs`, `host/card_steps.rs`, `host/place.rs`, `watch.rs`):**
+   - Moved all D3D12 / NVAPI / `VirtualAlloc` allocations in `shadow::loose()` outside `LOOSE.write()` via per-key `LOOSE_BUILDING` ticket coordination.
+   - Piggybacked `all` refresh spans and `gpu_writes` onto `Walked` (`host/walk.rs`) so `stale_under_flights_from` and `declared_writes` consume `Walked` directly instead of re-scanning all ~33,000 deferred steps + rebuilding `ByCopy`/`HashSet` twice per submission.
+   - Parallelized `guard_blocks_parallel` (`watch.rs`) via `spread_each` under `port_guard()` (`RwLock::read` + per-block `Claims`).
+   - Fast-pathed `card_steps::does_of` (`!any_copy`), `cut_for` (`has_placed`), `place::redirect_fills` (`has_placed`), and gated diagnostic double-`plan()` under `#[cfg(feature = "diagnostics")]`.
+
+### Verification & Live Native 1440p Lossless Results (`cache-p9a`, `q=0`, `exit=0`, `rustc_max=0`, PNGs verified 100% lossless)
+- **Unit Tests:** **128/128 passed, 0 failed** (`host::walk`, `host::card_steps`, `host::hazard`, `host::narrow`, `host::place`, `watch::tests`, `descriptor::host`).
+- **Live Steady-State (`p7b-diag` -> `p7c-diag` -> `p7c-v2-diag`, PNGs `1,718,224 B` & `1,765,913 B` verified lossless):**
+  - `victory-list-0..6` lock waits (`p7b-diag-tl` -> `p7c-diag-tl`): **`151.4 ms -> 0.00 ms` (ZERO worker lock contention)**.
+  - `victory-submit` `joined`: **`23.70 -> 20.76 ms` (`-2.94 ms` / `-12.4%`)**; `stale`: **`1.47 -> 0.88 ms` (`-40.1%`)**; `card_steps` planning: **`5.00 -> 2.63 ms` (`-47.4%`)**; `lists' steps`: **`9.70 -> 9.42 ms`**.
+  - `VICTORY_THIN`: **`171.91 -> 167.27 ms`** (`dispatch`: **`34.05 -> 29.11 ms`**, **`-14.5%`**); `reaper`: **`23.37 -> 21.49 ms`**.
+  - **Frame Pacing & GPU Saturation:** `1% low` **`13.96 -> 14.94 fps` (`+7.0%`)**, `p95` **`50.99 -> 49.88 ms`**, `p99` **`62.50 -> 60.01 ms`**, GPU busy **`93.8% -> 96.2%`** (`card_idle_ms` **`2.15 -> 1.33 ms`**, `-38.1%`; `idle_behind` `1.32 -> 0.81 ms`).
+  - **Memory Headroom:** `shared_used_mb` **`4,670 -> 3,918 MB` (`-752 MB`)**, `vram_used_mb` **`9,545 -> 9,058 MB` (`-487 MB`)**.
+  - **Clear Bottleneck Transition:** With GPU now **96–98% saturated** (`idle_behind = 0.81 ms`), advancing from ~29–30 FPS toward 40–60 FPS native 1440p requires **Phase 8** (eliminating 354 global barriers/f + redundant buffer barriers) and **Phase 9** (adaptive VRAM residency eliminating ~7 GB/s PCIe RX from `LOOSE` windows).
+
+
 
 
 
