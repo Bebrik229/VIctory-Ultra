@@ -78,11 +78,17 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
-/// Sharded retirement queues to avoid global mutex contention across list-recording threads.
-const RETIRED_SHARDS: usize = 16;
+/// Sharded retirement queues across 64 cache-line-padded shards with an atomic
+/// `oldest` watermark so recording threads avoid false sharing and `bury()`
+/// skips empty or future shards lock-free (provenance: ToLIManl/VIctory-Hydra
+/// PR #26 `5d7f3ef1b`, justadudeinbulgaria, GPL-3.0-or-later).
+const RETIRED_SHARDS: usize = 64;
 
 #[repr(align(64))]
-struct RetiredShard(Mutex<std::collections::VecDeque<(u64, Retired)>>);
+struct RetiredShard {
+    oldest: std::sync::atomic::AtomicU64,
+    queue: Mutex<std::collections::VecDeque<(u64, Retired)>>,
+}
 
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
@@ -90,8 +96,12 @@ struct RetiredShard(Mutex<std::collections::VecDeque<(u64, Retired)>>);
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: [RetiredShard; RETIRED_SHARDS] =
-    [const { RetiredShard(Mutex::new(std::collections::VecDeque::new())) }; RETIRED_SHARDS];
+static RETIRED: [RetiredShard; RETIRED_SHARDS] = [const {
+    RetiredShard {
+        oldest: std::sync::atomic::AtomicU64::new(u64::MAX),
+        queue: Mutex::new(std::collections::VecDeque::new()),
+    }
+}; RETIRED_SHARDS];
 
 /// Picks a stable cache-aligned retirement shard per thread without shared atomic contention.
 fn retired_shard() -> &'static RetiredShard {
@@ -598,6 +608,26 @@ fn merge_retired_batch(queue: &mut std::collections::VecDeque<(u64, Retired)>, b
     queue.extend(tail);
 }
 
+fn push_retired_entry(entry: (u64, Retired)) {
+    let shard = retired_shard();
+    let at = entry.0;
+    let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+    insert_retired(&mut q, entry);
+    shard.oldest.fetch_min(at, Ordering::Release);
+}
+
+fn push_retired_batch(batch: &mut Vec<(u64, Retired)>) {
+    if batch.is_empty() {
+        return;
+    }
+    let shard = retired_shard();
+    let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+    merge_retired_batch(&mut q, batch);
+    if let Some(&(front, _)) = q.front() {
+        shard.oldest.fetch_min(front, Ordering::Release);
+    }
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -610,8 +640,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
-    insert_retired(&mut shard, (started, Retired::Any(Box::new(crate::reaper::tag(object)))));
+    push_retired_entry((started, Retired::Any(Box::new(crate::reaper::tag(object)))));
 }
 
 /// Whether list-translation worker threads accumulate retired `ID3D12Resource`s
@@ -647,8 +676,7 @@ fn retire_resource_with(object: ID3D12Resource, batch_on: bool) {
     if !batch_on {
         flush_retired();
         if let Some(back) = entry {
-            let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
-            insert_retired(&mut shard, back);
+            push_retired_entry(back);
         }
         return;
     }
@@ -659,16 +687,12 @@ fn retire_resource_with(object: ID3D12Resource, batch_on: bool) {
         into_batch(target, taken, BATCH_MOST)
     });
     match flush {
-        Ok(Err(back)) => {
-            let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
-            insert_retired(&mut shard, back);
-        }
+        Ok(Err(back)) => push_retired_entry(back),
         Ok(Ok(true)) => flush_retired(),
         Ok(Ok(false)) => {}
         Err(_) => {
             if let Some(back) = entry {
-                let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
-                insert_retired(&mut shard, back);
+                push_retired_entry(back);
             }
         }
     }
@@ -694,8 +718,7 @@ struct RetiredBatch {
 impl Drop for RetiredBatch {
     fn drop(&mut self) {
         if !self.entries.is_empty() {
-            let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
-            merge_retired_batch(&mut shard, &mut self.entries);
+            push_retired_batch(&mut self.entries);
         }
     }
 }
@@ -723,8 +746,7 @@ pub(crate) fn flush_retired() {
     let _ = BATCH.try_with(|b| {
         let mut guard = b.borrow_mut();
         if !guard.entries.is_empty() {
-            let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
-            merge_retired_batch(&mut shard, &mut guard.entries);
+            push_retired_batch(&mut guard.entries);
         }
     });
 }
@@ -744,8 +766,7 @@ pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
     }
     RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
     let mut batch: Vec<(u64, Retired)> = objects.into_iter().map(|object| (started, Retired::Resource(object))).collect();
-    let mut shard = retired_shard().0.lock().unwrap_or_else(|e| e.into_inner());
-    merge_retired_batch(&mut shard, &mut batch);
+    push_retired_batch(&mut batch);
 }
 
 #[cfg(test)]
@@ -813,15 +834,25 @@ fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     uav_pool::drain_retired_uavs(finished);
     for shard in &RETIRED {
+        if shard.oldest.load(Ordering::Acquire) > finished {
+            continue;
+        }
         let done: Vec<(u64, Retired)> = {
-            let mut retired = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
             let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-            if n == 0 {
-                continue;
-            }
-            retired.drain(..n).collect()
+            let popped = if n == 0 {
+                Vec::new()
+            } else {
+                retired.drain(..n).collect()
+            };
+            shard
+                .oldest
+                .store(retired.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
+            popped
         };
-        crate::reaper::dispose(done);
+        if !done.is_empty() {
+            crate::reaper::dispose(done);
+        }
     }
 }
 

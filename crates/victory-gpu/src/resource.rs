@@ -1523,18 +1523,20 @@ pub(crate) fn is_castable_e5_raw(raw: usize) -> bool {
 }
 
 /// Whether `R32_UINT` UAV textures are created with `R9G9B9E5_SHAREDEXP` in
-/// their castable format list (`VICTORY_CAST_E5=1` opt-in; off by default so
-/// `R32_UINT` UAVs retain hardware lossless color compression while
-/// `VICTORY_DIRECT_ALIAS_COPY=1` performs single-pass `CopyTextureRegion`).
+/// their castable format list (`VICTORY_CAST_E5`, default ON when the adapter
+/// supports relaxed format casting + `ID3D12Device10` + Enhanced Barriers; set
+/// `VICTORY_CAST_E5=0` to fall back to `VICTORY_DIRECT_ALIAS_COPY` copies).
 #[cfg(windows)]
 pub(crate) fn cast_e5() -> bool {
+    let hw_ok = || {
+        crate::host::host().is_some_and(|h| h.casts_relaxed_formats && h.device10.is_some())
+            && crate::host::narrow::kept()
+    };
     if let Some(on) = crate::ab::pick("VICTORY_CAST_E5") {
-        return on
-            && crate::host::host().is_some_and(|h| h.casts_relaxed_formats && h.device10.is_some());
+        return on && hw_ok();
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CAST_E5").is_some_and(|v| v == "1"))
-        && crate::host::host().is_some_and(|h| h.casts_relaxed_formats && h.device10.is_some())
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAST_E5").is_none_or(|v| v != "0")) && hw_ok()
 }
 
 /// Whether `texture` was created as castable between `R32_UINT` and

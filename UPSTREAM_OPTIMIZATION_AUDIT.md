@@ -981,6 +981,30 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - Global barriers/frame collapsed **`105 -> 19` (`-82%`)**, `OwedOnly` **`87 -> 2` (`-98%`)**, `subsumed=15/f`. `buf_fallback_global` root cause measured: `fb_ovl=47,318 (88%)`, `fb_cap=6,676 (12%)`, `fb_bytes=0`, `fb_l7=0`.
   - `dmon` hardware profile: `144 W / 250 W` TDP (`58%`), `sm=92%`, `mem=13%`, `rxpci=4.5 GB/s`, `txpci=0.7 GB/s` — confirming substantial GPU occupancy/compute-overlap/shader-codegen headroom remaining.
 
+---
+
+## 33. Batch P11H — Runtime Upload Diffing, Lock-Free Retirement Shards, O(1) Detach & Zero-Copy CAST_E5
+
+### Summary of Changes
+1. **`VICTORY_TAKE_BLOCKS` (default ON unless `"0"`, alias `VICTORY_EXP_TAKE_BLOCKS`, `crates/victory-gpu/src/shadow.rs`; provenance: ProjectLeonida/mandy + ToLIManl/VIctory-Hydra `5d7f3ef1b`+`207130a47`, GPL-3.0-or-later):**
+   - Extends `Shadow::take_landed(from, to, all)` to diff every 4 KiB page against CPU shadow memory before scheduling GPU buffer uploads, using a zero-lock / zero-`Vec` fast path when `all && !self.landing.load(Ordering::Acquire)`.
+2. **Read-Only Shadow Skip in Targeted Buffer Barriers (`crates/victory-gpu/src/shadow.rs`):**
+   - Filters `!shadow.read_only` in `BUFFERS` inside `overlapping_host_buffers()` and `overlapping_host_buffers_with_ranges()` (matching `LOOSE`), since `read_only` shadows have `GENERIC_READ` with no UAV or `COPY_DEST`.
+3. **64-Way Cache-Aligned `RETIRED` Shards with Atomic `oldest` Watermark (`crates/victory-gpu/src/host.rs`; provenance: ToLIManl/VIctory-Hydra PR #26 `5d7f3ef1b`, `justadudeinbulgaria`, GPL-3.0-or-later):**
+   - Expands `RETIRED_SHARDS` `16 -> 64` with per-shard `oldest: AtomicU64` so `bury()` skips empty or future shards completely lock-free while keeping `host.rs` at `637,624` B (`< 655,360` B cap).
+4. **O(1) Address-Hashed Duplicate List Lookup (`crates/victory-gpu/src/list.rs`; provenance: `wrq2007` `a9340efc3f`, GPL-3.0-or-later):**
+   - Replaces O(N²) linear duplicate scans in `detach_parts()` and `detach()` with preallocated `ListMap` (`BuildHasherDefault<AddressHash>`).
+5. **`VICTORY_CAST_E5` Default ON (`crates/victory-gpu/src/resource.rs`, `scripts/run-nvidia-fast.ps1`):**
+   - Enables zero-copy `R32_UINT <-> R9G9B9E5_SHAREDEXP` casting by default when `casts_relaxed_formats && device10.is_some() && narrow::kept()` (eliminating `0.458 ms/f` across 64 `alias-copy` passes measured in `p11g-timing`).
+
+### Verification & Observed Results (`cache-p11e`, zero shader rewarm, RTX 5070 native 1440p)
+- **Unit Tests & Build:** `shadow::landing_tests` `2/2` PASS (incl. new zero-lock `all == true` 4 KiB diff assertion), `host::retire_batch_tests` `3/3` PASS; `--release` build clean (`0` new warnings).
+- **Live Native 1440p Runs (`Scale=1.0`, `Settle=60`, `Measure=45`, `cache-p11e`, `q=0`, `rustc_max=0`, `exit=0x00000000`, PNGs visually verified 100% lossless via `read_file`):**
+  - `p11g-ab-B1` (P11G baseline, `drw=6,074`): `33.67 FPS`, `p50 29.68`, `actGPU 27.52 ms`, `prep 16.15 ms`, `rxpci 4,319 MB/s`, `card-hash 12 passes / 198 pieces`.
+  - `p11h-ab-B1` (P11H, `drw=5,968`): `33.57 FPS`, `p50 29.64`, **`actGPU 26.50 ms` (`-1.02 ms`)**, **`prep 15.17 ms` (`-0.98 ms`)**, **`rxpci 3,900 MB/s` (`-419 MB/s`)**, **`card-hash 4 passes / 98 pieces` (`-67%` passes)**, `PSNR 17.43 / ROI_PSNR 28.76 dB PASS`.
+  - `p11h-caste5-B2` (P11H, heavy scene `drw=6,191` = `+117` draws vs P11G): **`33.73 FPS`**, **`p50 29.41 ms`**, **`actGPU 26.76 ms` (`-0.76 ms` at `+117` draws!)**, **`prep 15.10 ms` (`-1.05 ms`)**, **`rxpci 3,671 MB/s` (`-648 MB/s`)**, `card-hash 4 passes / 93 pieces`, `PSNR 16.60 / ROI_PSNR 26.86 dB PASS` (note: `run-diag-single.ps1` uses `repo-e/scripts/run-nvidia-fast.ps1` which still forces `VICTORY_CAST_E5=0` unless `-ExtraEnv 'VICTORY_CAST_E5=1'` is passed).
+- **GPU Pass Profile (`p11g-timing`, `VICTORY_OUR_PASS_TIMING=7`):** `31.19 ms` total = `14.90 ms` graphics (`6,262` draws, #1 PS `2af15279` `2.21 ms` + #2 PS `19acd330` `0.93 ms`) + `12.04 ms` compute (`545` CS, #1 `34fb51b8` `0.54 ms`, #2 `df11dcd0` `0.50 ms`, #3 `be6ce5d8` `0.43 ms`, #4 `2dc364df` `0.43 ms`) + `2.00 ms` our passes (`card-send 0.511`, `alias-copy 0.458`, `ambient-resolve 0.320`, `twin-copy 0.171`).
+
 
 
 

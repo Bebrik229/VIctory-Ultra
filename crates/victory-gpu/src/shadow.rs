@@ -4681,7 +4681,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -4689,14 +4689,23 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
+        // `all == true` (`VICTORY_TAKE_BLOCKS`): zero-lock fast path when `landing == false`
+        // skips identical 4 KiB pages and marks only mutated pages dirty.
+        write(4);
+        let (from, to) = page(0, 6);
+        copy.take_landed(from, to, true);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(super::joined(dirty), [part(4, 5)]);
+        assert_eq!(side[4 * KERNEL_PAGE + 9], 8);
         drop(room);
     }
 
@@ -7210,75 +7219,142 @@ impl Shadow {
         self.landing.store(true, Ordering::Release);
     }
 
+    /// `VICTORY_TAKE_BLOCKS` (or legacy alias `VICTORY_EXP_TAKE_BLOCKS`; default ON unless `"0"`):
+    /// diffs every 4 KiB block of `known` card refreshes against CPU shadow memory before
+    /// scheduling GPU uploads, using a zero-lock / zero-Vec fast path when `!self.landing`
+    /// (provenance: ProjectLeonida/mandy + ToLIManl/VIctory-Hydra `5d7f3ef1b`+`207130a47`,
+    /// GPL-3.0-or-later).
+    #[inline]
+    fn take_blocks_on() -> bool {
+        if let Some(on) = crate::ab::pick("VICTORY_TAKE_BLOCKS") {
+            return on;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            if let Some(v) = std::env::var_os("VICTORY_TAKE_BLOCKS") {
+                v != "0"
+            } else if let Some(v) = std::env::var_os("VICTORY_EXP_TAKE_BLOCKS") {
+                v != "0"
+            } else {
+                true
+            }
+        })
+    }
+
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
-    /// is written since: where it may be only the landing that wrote it, the
-    /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// is written since: where it may be only the landing that wrote it (or
+    /// every 4 KiB page when `all == true`), pages identical to the CPU shadow
+    /// are left unsent ([`land_echo`] / [`Self::take_blocks_on`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
-        // Runs of pages noted, and not noted (any more).
-        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
-        {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-            let mut at = from;
-            while at < to {
-                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
-                // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
-                }
-                match runs.last_mut() {
-                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
-                    _ => runs.push((at, next, noted)),
-                }
-                at = next;
-            }
-            // Clear the lock-free `landing` hint once every page bit has been drained
-            // (under `self.landings` lock, race-free with `note_landings`).
-            if bits.iter().all(|&w| w == 0) {
-                self.landing.store(false, Ordering::Release);
-            }
-        }
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
-        TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
-                if !noted {
-                    self.copy(from, to);
-                    continue;
+        // Zero-lock / zero-Vec fast path when `all == true` and no landing bits need clearing.
+        if all && !self.landing.load(Ordering::Acquire) {
+            TITLE.with_borrow_mut(|title| {
+                let mut chunk_from = from;
+                while chunk_from < to {
+                    let chunk_to = (chunk_from + PAGE).min(to);
+                    title.resize(chunk_to - chunk_from, 0);
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(
+                        title.as_mut_ptr(),
+                        chunk_from as *const u8,
+                        chunk_to - chunk_from,
+                        false,
+                    );
+                    let mut at = chunk_from;
+                    while at < chunk_to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(chunk_to);
+                        let src = &title[at - chunk_from..next - chunk_from];
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there: no shader's range
+                        // holds it, and the parts of a refresh lie apart.
+                        let held = unsafe {
+                            std::slice::from_raw_parts_mut(self.data.add(at - start), next - at)
+                        };
+                        if src == held {
+                            echo_same += (next - at) as u64;
+                        } else {
+                            echo_diff += (next - at) as u64;
+                            held.copy_from_slice(src);
+                            let (lo, hi) = (at - start, next - start);
+                            match dirty_runs.last_mut() {
+                                Some((_, end)) if *end == lo => *end = hi,
+                                _ => dirty_runs.push((lo, hi)),
+                            }
+                        }
+                        at = next;
+                    }
+                    chunk_from = chunk_to;
                 }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+            });
+        } else {
+            // Runs of pages noted, and not noted (any more).
+            let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+            {
+                let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
-                        echo_same += (next - at) as u64;
-                    } else {
-                        echo_diff += (next - at) as u64;
-                        held.copy_from_slice(title);
-                        let (lo, hi) = (at - start, next - start);
-                        match dirty_runs.last_mut() {
-                            Some((_, end)) if *end == lo => *end = hi,
-                            _ => dirty_runs.push((lo, hi)),
-                        }
+                    let page = at / KERNEL_PAGE - first;
+                    let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                    // (A page looked at in part is looked at again.)
+                    if landed && next - at == KERNEL_PAGE {
+                        bits[page / 64] &= !(1 << (page % 64));
+                    }
+                    let noted = landed || all;
+                    match runs.last_mut() {
+                        Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+                        _ => runs.push((at, next, noted)),
                     }
                     at = next;
                 }
+                // Clear the lock-free `landing` hint once every page bit has been drained
+                // (under `self.landings` lock, race-free with `note_landings`).
+                if bits.iter().all(|&w| w == 0) {
+                    self.landing.store(false, Ordering::Release);
+                }
             }
-        });
+            TITLE.with_borrow_mut(|title| {
+                for (from, to, noted) in runs {
+                    if !noted {
+                        self.copy(from, to);
+                        continue;
+                    }
+                    title.resize(to - from, 0);
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                    let mut at = from;
+                    while at < to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                        let title = &title[at - from..next - from];
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there: no shader's range
+                        // holds it, and the parts of a refresh lie apart.
+                        let held = unsafe {
+                            std::slice::from_raw_parts_mut(self.data.add(at - start), next - at)
+                        };
+                        if title == held {
+                            echo_same += (next - at) as u64;
+                        } else {
+                            echo_diff += (next - at) as u64;
+                            held.copy_from_slice(title);
+                            let (lo, hi) = (at - start, next - start);
+                            match dirty_runs.last_mut() {
+                                Some((_, end)) if *end == lo => *end = hi,
+                                _ => dirty_runs.push((lo, hi)),
+                            }
+                        }
+                        at = next;
+                    }
+                }
+            });
+        }
         if echo_same != 0 {
             ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
         }
@@ -7300,8 +7376,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                let blocks = Self::take_blocks_on();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };
@@ -8904,6 +8983,7 @@ pub(crate) fn overlapping_host_buffers(
         for (_, entry) in map.range((floor, 0)..(end, 0)) {
             if entry.end > start
                 && let Some(shadow) = &entry.shadow
+                && !shadow.read_only
                 && !push(&shadow.buffer)
             {
                 for slot in out[..len].iter_mut() {
@@ -8994,6 +9074,7 @@ pub(crate) fn overlapping_host_buffers_with_ranges(
         for (_, entry) in map.range((floor, 0)..(end, 0)) {
             if entry.end > start
                 && let Some(shadow) = &entry.shadow
+                && !shadow.read_only
                 && !push(shadow)
             {
                 for slot in out[..len].iter_mut() {
@@ -9064,6 +9145,7 @@ pub(crate) fn overlapping_host_buffer_raws(
         for (_, entry) in map.range((floor, 0)..(end, 0)) {
             if entry.end > start
                 && let Some(shadow) = &entry.shadow
+                && !shadow.read_only
                 && !push(&shadow.buffer)
             {
                 return None;
