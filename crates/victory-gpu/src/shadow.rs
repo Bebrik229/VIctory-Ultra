@@ -3491,41 +3491,23 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Title memory the title asked for write-combined (the console's 0x400
-/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
-static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
-
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
 /// console, the GDK's read-back memory is cacheable).
 pub fn title_memory_write_combined(at: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
+    crate::subrange::title_memory_write_combined(at, len);
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
 /// write-combined regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
-    let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| {
-        if len == 0 {
-            from != at
-        } else {
-            to <= at || from >= end
-        }
-    });
+    crate::subrange::write_combined_freed(at, len);
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
-/// (in one region the title asked for so: regions are hundreds of MB to GB).
+/// (coalesced across adjacent split sub-regions).
 fn is_write_combined(start: u64, len: u64) -> bool {
-    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
-    all.iter()
-        .any(|&(from, to)| from <= start && start + len <= to)
+    crate::subrange::is_write_combined(start, len)
 }
 
 pub(crate) use crate::gpu_ro::{
@@ -3549,7 +3531,7 @@ fn wc_no_back() -> bool {
 /// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, default `1024` = 1 MiB so small
 /// cutscene readback buffers still copy back cleanly while large write-combined
 /// buffers stay on the card).
-fn wc_no_back_min() -> u64 {
+pub(crate) fn wc_no_back_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
         std::env::var("VICTORY_WC_NO_BACK_MIN_KB")
@@ -5144,14 +5126,65 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        if len == 0 {
+            return;
+        }
+        let mut ranges: Option<Vec<(u64, u64)>> = None;
+        if gpu_ro_skip()
+            && let Some(ro_rem) = writable_subranges(address, len)
+        {
+            let kept: u64 = ro_rem.iter().map(|&(a, b)| b - a).sum();
+            GPU_RO_LEFT.fetch_add(len - kept, Ordering::Relaxed);
+            ranges = Some(ro_rem);
+        }
+        if self.can_wc_subrange_skip() {
+            let min_wc = wc_no_back_min();
+            match &mut ranges {
+                Some(cur) => {
+                    let mut next = Vec::with_capacity(cur.len());
+                    let mut wc_clipped = 0u64;
+                    for &(a, b) in cur.iter() {
+                        if let Some((rem, c)) = crate::subrange::non_wc_subranges(a, b - a, min_wc) {
+                            wc_clipped += c;
+                            next.extend(rem);
+                        } else {
+                            next.push((a, b));
+                        }
+                    }
+                    if wc_clipped > 0 {
+                        crate::subrange::WC_SUBRANGE_LEFT.fetch_add(wc_clipped, Ordering::Relaxed);
+                        *cur = next;
+                    }
+                }
+                None => {
+                    if let Some((rem, wc_clipped)) = crate::subrange::non_wc_subranges(address, len, min_wc) {
+                        crate::subrange::WC_SUBRANGE_LEFT.fetch_add(wc_clipped, Ordering::Relaxed);
+                        ranges = Some(rem);
+                    }
+                }
+            }
+        }
+        if let Some(ranges) = ranges {
+            for (a, b) in ranges {
+                list.defer_gpu_write(self, a as usize, (b - a) as usize);
+            }
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    #[inline]
+    pub(crate) fn can_wc_subrange_skip(&self) -> bool {
+        crate::subrange::wc_subrange_skip()
+            && (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
     }
 
     /// Shaders of `list` may write `[address, address + len)` through an
     /// unordered-access view. Unlike [`Shadow::gpu_writes`] (which also serves
     /// explicit host-recorded `CopyBufferRegion` destinations), this subtracts
     /// sub-ranges whose title page protection forbids GPU writes
-    /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
+    /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled,
+    /// and write-combined sub-ranges when `VICTORY_WC_SUBRANGE=1` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
         if self.place.is_some() || self.read_only {
@@ -5168,10 +5201,11 @@ impl Shadow {
         if len == 0 {
             return;
         }
+        let mut ranges: Option<Vec<(u64, u64)>> = None;
         if gpu_ro_skip()
-            && let Some(ranges) = writable_subranges(address, len)
+            && let Some(ro_rem) = writable_subranges(address, len)
         {
-            let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
+            let kept: u64 = ro_rem.iter().map(|&(a, b)| b - a).sum();
             let clipped = len - kept;
             GPU_RO_LEFT.fetch_add(clipped, Ordering::Relaxed);
             {
@@ -5179,7 +5213,7 @@ impl Shadow {
                 let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
                 let set = seen.get_or_insert_with(Default::default);
                 if set.len() < 64 && set.insert((address, len)) {
-                    let kept_desc: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
+                    let kept_desc: Vec<String> = ro_rem.iter().map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
                     tracing::info!(
                         declared = format_args!("{address:#x}..{:#x}", address + len),
                         clipped_mb = format_args!("{:.1}", clipped as f64 / 1e6),
@@ -5188,6 +5222,38 @@ impl Shadow {
                     );
                 }
             }
+            ranges = Some(ro_rem);
+        }
+        if self.can_wc_subrange_skip() {
+            let min_wc = wc_no_back_min();
+            match &mut ranges {
+                Some(cur) => {
+                    let mut next = Vec::with_capacity(cur.len());
+                    let mut wc_clipped = 0u64;
+                    for &(a, b) in cur.iter() {
+                        if let Some((rem, c)) = crate::subrange::non_wc_subranges(a, b - a, min_wc) {
+                            wc_clipped += c;
+                            next.extend(rem);
+                        } else {
+                            next.push((a, b));
+                        }
+                    }
+                    if wc_clipped > 0 {
+                        self.written.store(true, Ordering::Relaxed);
+                        crate::subrange::WC_SUBRANGE_LEFT.fetch_add(wc_clipped, Ordering::Relaxed);
+                        *cur = next;
+                    }
+                }
+                None => {
+                    if let Some((rem, wc_clipped)) = crate::subrange::non_wc_subranges(address, len, min_wc) {
+                        self.written.store(true, Ordering::Relaxed);
+                        crate::subrange::WC_SUBRANGE_LEFT.fetch_add(wc_clipped, Ordering::Relaxed);
+                        ranges = Some(rem);
+                    }
+                }
+            }
+        }
+        if let Some(ranges) = ranges {
             if !ranges.is_empty() {
                 self.written.store(true, Ordering::Relaxed);
                 for (a, b) in ranges {
@@ -9913,8 +9979,16 @@ mod write_combined_tests {
         );
         write_combined_freed(base + 0x10_0000, 0x1000);
         assert!(
-            !is_write_combined(base as u64, 0x1000),
-            "part of it decommitted"
+            !is_write_combined(base as u64 + 0x10_0000, 0x1000),
+            "decommitted sub-range cleared"
+        );
+        assert!(
+            !is_write_combined(base as u64, 0x20_0000),
+            "span crossing decommitted hole is not whole-WC"
+        );
+        assert!(
+            is_write_combined(base as u64, 0x1000),
+            "unfreed prefix stays WC under sub-range splitting"
         );
         let other = base + 0x1000_0000;
         title_memory_write_combined(other, 0x10_0000);

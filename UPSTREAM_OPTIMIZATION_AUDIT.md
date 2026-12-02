@@ -600,6 +600,29 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
     4. `victory-relay` landing (`0.53 ms` spread + `0.37 ms` job) -> unblocks title frame pacing (`WaitOnAddress` / `Present`).
   - Parallelizable / eliminable work: `card_steps` WC subrange exclusion (`30088427` -> Phase 7D), `VirtualProtect` & guard-lock churn (Phase 7D), `retire_resource` + `HostHeap.textures` + `LOOSE` lock contention & per-draw descriptor/compute overhead in `VICTORY_THIN` + `victory-submit` (Phase 7C), barrier reduction (Phase 8), adaptive VRAM residency for the `5,259 MB` `LOOSE` windows (Phase 9), and explicit multi-queue overlap (Phase 10).
 
+---
+
+## 20. Phase 7D (2026-12-02) — Memory Tracking Architecture (`0x2404` WC Sub-Range Clipping + Word-Scan Guards + Sharded Journal Notes)
+
+### Semantic Review & Integration of `30088427` / `ce4f1ac2`
+- **Provenance & Attribution:** Integrated `30088427` (rebased `ce4f1ac2` on `re/phase4-blackwell`, GPL-3.0-or-later) after semantic review against P7a stripe locking, P9b `VirtualAlloc` `Card::staging`, and `RE_FINDINGS_FOR_BARRIER_AGENT.md`:
+  - `crates/victory-gpu/src/subrange.rs`, `shadow.rs`, `watch.rs`, `land.rs`, `host.rs`, `host/card_batch.rs`, `lib.rs`, `crates/victory-hle/src/modules/xmem.rs`: tracks fine-grained WC sub-ranges (`PAGE_WRITECOMBINE` without `PAGE_GRAPHICS_READONLY` inside the 174 MiB MegaBuffer `0x10d30000+0xae00000`) via `XMemAlloc`/`VirtualAlloc`/`VirtualFree` hooks; clips `0x2404` WC sub-ranges from `card-compare` and `card-rehash` (`VICTORY_WC_SUBRANGE=1`, `VICTORY_SUBRANGE_REHASH=1`) while strictly preserving the 100 MiB WB readback sub-region (`0x2004`), small WC buffers (`< VICTORY_WC_NO_BACK_MIN_KB=1024`), aliases, and `VirtualFree`/placeholder trimming.
+  - Supported by RE agent's unmasked `PAGE_GUARD` audit across all 12,032 pages of `0x2404` proving 0 CPU reads of GPU-written bytes in that range.
+- **Additional Phase 7D `watch.rs` Improvements (Original Architectural Implementations, GPL-3.0-or-later):**
+  1. **Word-level 64-block scan in `clean_spans` (`clean_spans_in`) & `guard()` (`watch.rs`):** replaced O(N) per-block `SeqCst` `contains()` / `range().count()` loops across ~150,000 view blocks (~10 GB) with 64-bit word `Acquire` scans (`Bits::word_acquire`, `Blocks::all`, `absent & !held`), eliminating 64× redundant atomic loads.
+  2. **Sharded `note_shared_extra` in `ask_once_submission` (`watch.rs`):** kept `VICTORY_PORT_JOURNAL=1` on the shared `JOURNAL.read()` + sharded-note write path even when `VICTORY_ASK_ONCE_GUARDS=1` arms guarded blocks (`extra_armed`), reducing exclusive `JOURNAL.write()` hold time to the pointer swap of `j.ahead`.
+  3. **Zero-allocation stack `ClaimOne` (`watch.rs`):** replaced per-page `Claims::wait_for(&[page])` heap `Vec` allocation in `publish()`.
+
+### Verification & Controlled Native 1440p Lossless Result (`cache-p9a`, `q=0`, `exit=0`, `rustc=0`, ALL PNGs visually verified 100% lossless)
+- **Unit Tests:** **46/46 passed, 0 failed** (`clean_spans_word_scan_matches_block_oracle` 1/1, `subrange` 2/2, `write_combined_tests` 1/1, `gpu_ro` 5/5, `watch::tests` 37/37) + `land::tests` 10/10.
+- **Timeline & Steady-State Comparison (`p7b-diag` -> `p7d-wc-diag` -> `p7d-final-diag`, identical env `VICTORY_MEMORY_CATEGORIES=1;VICTORY_TIMELINE=75,5,...`, PNGs `1,725,489 B` & `1,737,122 B` verified 100% lossless):**
+  - `submit: steps given to the card` (trace avg/max): **`0.860 / 7.719 ms -> 0.159 / 1.126 ms` (`-81.5%`, `5.4×` faster)**.
+  - `card_steps` planning (15-window avg): **`5.10 -> 2.90 ms` (`-2.20 ms`)**; `card_steps` fills: **`3,082 -> 257–303/f` (`-91%`)**; `CARD_COMPARE` pieces: **`3,123 -> 2,420` (`-22.5%`)**; `CARD_HASH` rehash pieces: **`381 -> 197` (`-48.3%`)** (`237.2 MB/f` WC clipped, `184` rehash pieces skipped).
+  - `asking: ahead & the rest` (trace avg): **`0.479 -> 0.245 ms` (`-48.9%`)**; `asking: guards & journal` (trace avg): **`0.698 -> 0.483 ms` (`-30.8%`)**; `submit: asking the write watch` (trace avg): **`1.083 -> 0.819 ms` (`-24.4%`)**.
+  - `victory-submit` `joined`: **`23.69 -> 21.46–21.97 ms` (`-1.72 to -2.23 ms`)**; `land.merge_ms`: **`3.45 -> 2.91–3.14 ms`**; `land.guards_ms`: **`5.28 -> 4.01–4.48 ms`**; PCIe `rx`: **`8,837 -> 7,500–7,597 MB/s` (`-1,240 MB/s`)**.
+  - **Exposed CPU wall confirmed:** speeding up `victory-submit` exposed `VICTORY_THIN` (`181.68 ms`, `THIN wait 4.57 -> 7.28 ms`), while single-switch probe `p7d-switches-diag` (`+VICTORY_BATCH_RETIRE=1`, PNG `1,713,568 B` lossless) immediately proved `-16.90 ms` `VICTORY_THIN` (`184.59 -> 167.69 ms`), `-2.25 ms` `THIN wait`, **`29.68 fps` (peak `30.83`), `p50 32.57 ms`**, directly validating the Phase 7C target.
+
+
 
 
 

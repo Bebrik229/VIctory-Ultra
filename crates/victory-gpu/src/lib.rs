@@ -100,6 +100,8 @@ mod memory;
 #[cfg(windows)]
 mod gpu_ro;
 #[cfg(windows)]
+mod subrange;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod stamp;
@@ -164,6 +166,8 @@ pub use gpu_ro::{title_memory_gpu_readonly, title_memory_gpu_writable};
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use shadow::title_memory_write_combined;
+#[cfg(windows)]
+pub use subrange::{title_memory_region, title_memory_region_cleared};
 #[cfg(windows)]
 pub use watch::{
     Remapping, kernel_writing, set_range_lock, title_memory_allocated, title_memory_by_range, title_memory_freed,

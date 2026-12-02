@@ -1024,6 +1024,7 @@ pub(super) unsafe fn record_rehash(
             let page_iter = pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize));
             ranges.iter().copied().chain(page_iter).map(|(a, b)| shadow.card_run(a, b)).collect()
         };
+        let runs = crate::subrange::clip_rehash_runs(shadow, runs);
         let total_pieces_u64: u64 = runs.iter().map(|r| u64::from(r.pieces)).sum();
         if total_pieces_u64 == 0 {
             continue;

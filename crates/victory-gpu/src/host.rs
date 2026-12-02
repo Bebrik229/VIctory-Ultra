@@ -3398,22 +3398,30 @@ impl CardPlan {
         }
     }
 
-    /// Verification mode (`VICTORY_GPU_RO_CHECK=1`): warns if any compared
-    /// 64 KiB piece that changed on the card overlaps a GPU-read-only region.
+    /// Verification mode (`VICTORY_GPU_RO_CHECK=1`) and sub-region audit
+    /// (`VICTORY_WC_AUDIT=1`): warns if any compared 64 KiB piece that changed
+    /// on the card overlaps a GPU-read-only region, and buckets compared/changed
+    /// pieces by memory protection sub-region when `VICTORY_WC_AUDIT=1`.
     fn check_gpu_ro(&self, differs: &[u32]) {
-        if !crate::shadow::gpu_ro_check() {
+        let ro_check = crate::shadow::gpu_ro_check();
+        let wc_audit = crate::subrange::audit_on();
+        if !ro_check && !wc_audit {
             return;
         }
         static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
             let (base, shadow_len) = r.shadow.span();
             for p in 0..r.span.pieces {
-                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
-                    continue;
-                }
+                let changed = differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d));
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 let at = base + lo as u64;
                 let len = (hi - lo) as u64;
+                if wc_audit {
+                    crate::subrange::audit_piece(base, shadow_len, at, changed);
+                }
+                if !ro_check || !changed {
+                    continue;
+                }
                 if crate::shadow::overlaps_gpu_readonly(at, len) {
                     let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
                     if n <= 16 || n.is_power_of_two() {
@@ -12245,6 +12253,7 @@ impl Meter {
                 );
             }
             crate::draw::uav_write_mask_line(frames);
+            crate::subrange::stats_line(frames);
         }
         {
             let [own, asking, still, all] =

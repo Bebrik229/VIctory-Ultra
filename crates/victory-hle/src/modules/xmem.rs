@@ -68,12 +68,17 @@ const HOST_PROTECTION: u32 = 0x1ff;
 /// hardware. (`PAGE_GRAPHICS_NOACCESS`, 0x800, is intentionally excluded
 /// because titles pass `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS` on empty
 /// `MEM_RESERVE_PLACEHOLDER` reservations before replacing sub-ranges.)
+const PAGE_WRITECOMBINE: u32 = 0x0000_0400;
 const PAGE_GRAPHICS_NOACCESS: u32 = 0x0000_0800;
 const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
 const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
 const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
 const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
 const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+#[allow(dead_code)]
+const PAGE_GRAPHICS_COHERENT: u32 = 0x0002_0000;
+#[allow(dead_code)]
+const PAGE_GRAPHICS_NOCACHE: u32 = 0x0004_0000;
 const PAGE_GRAPHICS_RO_MASK: u32 =
     PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
 const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
@@ -175,12 +180,14 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
-            // Still record console GPU page-protection bits (e.g.
-            // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
-            // sub-regions of a shared placed buffer).
+            // Record console GPU page-protection bits, PAGE_WRITECOMBINE (0x400),
+            // full sub-region metadata, and protection telemetry (previously
+            // skipped by the early return).
             if !base.is_null() {
                 note_gpu_protection(base as usize, size, asked);
+                victory_gpu::title_memory_region(base as usize, size, asked, flags, true);
             }
+            note_protection(asked, kind, flags, base as usize, size);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -254,19 +261,20 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, span);
     }
-    // Write-combined: memory the title's CPU writes and does not read.
-    if !at.is_null() && asked & 0x400 != 0 {
-        victory_gpu::title_memory_write_combined(at as usize, size);
-    }
     if !at.is_null() {
-        // Fresh reservation: clear any stale GPU-read-only records in case a
-        // previously split reservation was released with len == 0.
+        // Fresh reservation: clear any stale GPU-read-only / WC / region
+        // records in case a previously split reservation was released with len == 0.
         if kind & MEM_RESERVE != 0
             && let Some((page_at, page_size)) = host_pages(at as usize, size)
         {
             victory_gpu::title_memory_gpu_writable(page_at, page_size);
+            victory_gpu::title_memory_region_cleared(page_at, page_size);
         }
         note_gpu_protection(at as usize, size, asked);
+        if asked & PAGE_WRITECOMBINE != 0 {
+            victory_gpu::title_memory_write_combined(at as usize, size);
+        }
+        victory_gpu::title_memory_region(at as usize, size, asked, flags, false);
     }
     // The title may pass MEM_RESERVE_PLACEHOLDER directly, without the
     // console's PAGES_64K bits. Track the actual reservation made above so
@@ -2409,6 +2417,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         && let Some((page_at, page_size)) = host_pages(address as usize, size)
     {
         victory_gpu::title_memory_gpu_writable(page_at, page_size);
+        victory_gpu::title_memory_region_cleared(page_at, page_size);
     }
     ok
 }

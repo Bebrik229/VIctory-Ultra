@@ -909,6 +909,11 @@ unsafe fn merge_pages(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            if crate::subrange::audit_on() {
+                let page_addr = ((title + from) / PAGE) * PAGE;
+                let cpu_cowrite = crate::watch::written_since_taken(page_addr, PAGE);
+                crate::subrange::audit_merged_page(page_addr, done.dwords, cpu_cowrite);
+            }
             if let Some(notes) = notes.as_deref_mut() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)

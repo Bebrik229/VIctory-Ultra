@@ -1172,11 +1172,19 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
 /// asking with a number taken now, holding the journal shared and their
 /// parts for writing; the number.
 fn note_shared(written: &[(usize, u16)]) -> u64 {
+    note_shared_extra(written, &[])
+}
+
+fn note_shared_extra(written: &[(usize, u16)], extra_whole: &[usize]) -> u64 {
     let j = journal();
-    let mut held = j.notes.hold(shards_of_pages(written.iter().map(|w| w.0)), true);
+    let shards = shards_of_pages(written.iter().map(|w| w.0).chain(extra_whole.iter().copied()));
+    let mut held = j.notes.hold(shards, true);
     let now = next_asking();
     for &(page, parts) in written {
         held.note(page, parts, now);
+    }
+    for &page in extra_whole {
+        held.note(page, WHOLE, now);
     }
     port7_count(P7_SHARED_NOTES, 1);
     now
@@ -1406,14 +1414,36 @@ fn guard_blocks_parallel(spans: &[(usize, usize)]) -> (Vec<usize>, bool) {
 /// write under way) are excluded so `Journal::ahead` never caches them as clean.
 fn clean_spans(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let g = guards_shared();
+    clean_spans_in(&g.clean, &g.absent, spans)
+}
+
+fn clean_spans_in(clean: &Blocks, absent: &Blocks, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for &(first, last) in spans {
+        if first >= last {
+            continue;
+        }
         let mut start = None;
-        for block in first..last {
-            if g.clean.contains(block) || g.absent.contains(block) {
-                start.get_or_insert(block);
-            } else if let Some(s) = start.take() {
-                out.push((s, block));
+        for word in first / 64..last.div_ceil(64) {
+            let base = word * 64;
+            let lo = first.max(base);
+            let hi = last.min(base + 64);
+            let mask = in_word(base, first, last);
+            let ok = (clean.word_acquire(word) | absent.word_acquire(word)) & mask;
+            if ok == mask {
+                start.get_or_insert(lo);
+            } else if ok == 0 {
+                if let Some(s) = start.take() {
+                    out.push((s, lo));
+                }
+            } else {
+                for block in lo..hi {
+                    if (ok >> (block - base)) & 1 != 0 {
+                        start.get_or_insert(block);
+                    } else if let Some(s) = start.take() {
+                        out.push((s, block));
+                    }
+                }
             }
         }
         if let Some(s) = start {
@@ -1579,8 +1609,8 @@ pub(crate) fn ask_once_submission(ranges: &[(usize, usize)], guarded_in: &[(usiz
         }
     }
     note_hot(&written);
-    if port_journal() && armed.is_empty() && extra_armed.is_empty() {
-        let now = note_shared(&written);
+    if port_journal() {
+        let now = note_shared_extra(&written, &extra_armed);
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.kept = !asked.is_empty();
@@ -1588,6 +1618,12 @@ pub(crate) fn ask_once_submission(ranges: &[(usize, usize)], guarded_in: &[(usiz
         STANDING.store(if j.kept { now } else { 0 }, std::sync::atomic::Ordering::Release);
         KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
         drop(j);
+        if !extra_armed.is_empty() {
+            armed.extend(extra_armed);
+        }
+        if !armed.is_empty() && light() {
+            publish(&armed);
+        }
         drop(_held);
         cold::sweep();
         spent.end();
@@ -2489,6 +2525,35 @@ impl Drop for Claims {
     }
 }
 
+/// Stack-only claim of a single block ([`BUSY`]), avoiding per-block heap allocation.
+struct ClaimOne(usize);
+
+impl ClaimOne {
+    fn wait_for(block: usize) -> ClaimOne {
+        let mut spun = 0u64;
+        let mut tries = 0u32;
+        while !BUSY.try_set(block) {
+            tries += 1;
+            spun += 1;
+            if tries < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        if spun != 0 {
+            port6_count(P6_CLAIM_SPINS, spun);
+        }
+        ClaimOne(block)
+    }
+}
+
+impl Drop for ClaimOne {
+    fn drop(&mut self) {
+        BUSY.clear(self.0);
+    }
+}
+
 /// Renderer port #6's counts since the last line: faults opened under the
 /// shared lock; nanoseconds they waited for the lock; refreshes' guards
 /// done shared; blocks a refresh could not claim (left written); spins for
@@ -2737,6 +2802,11 @@ impl Bits {
         self.piece(word).map_or(0, |piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst))
     }
 
+    /// Sixty-four of them with acquire ordering (for read-only scans under `GUARDS`).
+    fn word_acquire(&self, word: usize) -> u64 {
+        self.piece(word).map_or(0, |piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Whether it was set, and is no more.
     fn take(&self, block: usize) -> bool {
         self.any(block, block + 1) && {
@@ -2970,7 +3040,7 @@ fn publish(pages: &[usize]) {
         // clears the bit after this sets it, never before.
         let g = guards_shared();
         for &page in pages {
-            let _claim = Claims::wait_for(&[page]);
+            let _claim = ClaimOne::wait_for(page);
             if g.clean.contains(page) || g.held.contains(page) {
                 PUBLISHED.set(page);
                 if BESIDE.any(page, page + 1) {
@@ -3453,6 +3523,14 @@ impl Blocks {
 
     fn word(&self, word: usize) -> u64 {
         self.0.word(word)
+    }
+
+    fn word_acquire(&self, word: usize) -> u64 {
+        self.0.word_acquire(word)
+    }
+
+    fn all(&self, first: usize, last: usize) -> bool {
+        self.0.all(first, last)
     }
 
     fn contains(&self, block: usize) -> bool {
@@ -3980,10 +4058,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            if (first >= last || g.clean.all(first, last)) && !BESIDE.any(first, last) {
                 return None;
             }
-            Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
+            let mut unsure = Vec::new();
+            for word in first / 64..last.div_ceil(64) {
+                let mask = in_word(word * 64, first, last);
+                let bits = g.absent.word_acquire(word) & !g.held.word_acquire(word) & mask;
+                if bits != 0 {
+                    unsure.extend(BitsOf(bits).map(|bit| word * 64 + bit));
+                }
+            }
+            Some(unsure)
         };
         // (Renderer port #6: shared, a look only. A block a fault opens
         // meanwhile was clean, read-only and unwritten when looked at.)
@@ -4314,7 +4400,7 @@ fn cover_range(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claim
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     if let Some(claims) = claims
         && !claims.holds(block)
         && !claims.try_one(block)
@@ -4341,7 +4427,8 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
     }
-    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    let old_base = if crate::subrange::audit_guard_on() { old & !PAGE_GUARD } else { old };
+    if done && matches!(old_base, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -4358,7 +4445,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -4372,7 +4459,8 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
                 &mut old,
             ) != 0
         };
-        if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        let old_base = if crate::subrange::audit_guard_on() { old & !PAGE_GUARD } else { old };
+        if done && !matches!(old_base, PAGE_READWRITE | PAGE_READONLY) {
             // What is there is not for us to guard (code, or memory the
             // title protects itself): as it was.
             // SAFETY: as above.
@@ -4496,7 +4584,7 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &Guards, blocks: &[usize]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -4510,9 +4598,9 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
-            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
-            {
+            let ok = VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0;
+            let old_base = if crate::subrange::audit_guard_on() { old & !PAGE_GUARD } else { old };
+            if ok && !matches!(old_base, PAGE_READONLY | PAGE_READWRITE) {
                 // Not what we left there: the address is other memory's
                 // (code's, say), which keeps its protection.
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
@@ -4896,16 +4984,17 @@ fn came_back(at: usize, write: bool) -> bool {
 /// Whether `at` is in a committed page of a view that can be read.
 fn readable_view(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    let prot = if crate::subrange::audit_guard_on() { info.Protect & !PAGE_GUARD } else { info.Protect };
     n != 0
         && info.State == MEM_COMMIT
         && info.Type == MEM_MAPPED
-        && matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+        && matches!(prot, PAGE_READONLY | PAGE_READWRITE)
 }
 
 /// Title memory that could not be written with what was to go there (what a
@@ -5200,6 +5289,18 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::subrange::audit_guard_on()
+            && crate::subrange::handle_audit_guard_fault(
+                r.ExceptionInformation[1],
+                r.ExceptionInformation[0],
+                r.ExceptionAddress as usize,
+                ours.is_some(),
+            )
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
@@ -5322,13 +5423,14 @@ fn not_rearmed(at: Option<usize>) {
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualQuery,
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+    let prot = if crate::subrange::audit_guard_on() { info.Protect & !PAGE_GUARD } else { info.Protect };
+    n != 0 && info.State == MEM_COMMIT && prot == PAGE_READWRITE
 }
 
 /// Serializes tests that mutate the process-wide `JOURNAL::kept` / `ask_once` state.
@@ -7859,5 +7961,51 @@ mod cold_tests {
         title_memory_freed(at, len);
         // SAFETY: our allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn clean_spans_word_scan_matches_block_oracle() {
+        let clean = Blocks::new();
+        let absent = Blocks::new();
+        // Mix aligned, unaligned, multi-word clean runs, absent runs, and dirty holes.
+        for b in 3..130 {
+            if b != 63 && b != 64 && b != 97 {
+                clean.insert(b);
+            }
+        }
+        absent.insert(63);
+        absent.insert(200);
+        for b in 256..384 {
+            clean.insert(b);
+        }
+        absent.insert(384);
+        clean.insert(511);
+        clean.insert(512);
+
+        let spans = [
+            (0, 0),
+            (5, 5),
+            (0, 140),
+            (60, 70),
+            (63, 65),
+            (199, 202),
+            (250, 400),
+            (510, 515),
+        ];
+        let mut expected = Vec::new();
+        for &(first, last) in &spans {
+            let mut start = None;
+            for block in first..last {
+                if clean.contains(block) || absent.contains(block) {
+                    start.get_or_insert(block);
+                } else if let Some(s) = start.take() {
+                    expected.push((s, block));
+                }
+            }
+            if let Some(s) = start {
+                expected.push((s, last));
+            }
+        }
+        assert_eq!(clean_spans_in(&clean, &absent, &spans), expected);
     }
 }
