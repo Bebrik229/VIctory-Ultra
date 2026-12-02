@@ -29,6 +29,8 @@ pub(crate) struct Rec {
     /// and `before_dispatch_with` skip redundant descriptor walks and mutex locks
     /// when no barrier is pending/owed and active sets are already fully opaque.
     active_opaque: AtomicBool,
+    /// Mirrors `hazard.has_pending_targeted()` lock-free (`VICTORY_P8_DEFER_BUF` / `VICTORY_P8_TEX_TARGETED`).
+    has_pending_targeted: AtomicBool,
 }
 
 impl Rec {
@@ -45,14 +47,22 @@ impl Rec {
             hazard: Mutex::new(hazard::HazardState::new()),
             hazard_armed: AtomicBool::new(false),
             active_opaque: AtomicBool::new(true),
+            has_pending_targeted: AtomicBool::new(false),
         }
     }
 
     #[inline]
     fn disarm_hazard_if_off(&self) {
         if self.hazard_armed.swap(false, Relaxed) {
-            self.hazard.lock().unwrap_or_else(|e| e.into_inner()).restart();
+            let (bufs, texs) = {
+                let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+                let drained = haz.drain_all_targeted();
+                haz.restart();
+                drained
+            };
             self.active_opaque.store(true, Relaxed);
+            self.has_pending_targeted.store(false, Relaxed);
+            self.emit_targeted_drained(&bufs, &texs);
         }
     }
 
@@ -106,6 +116,7 @@ impl Rec {
         self.hazard_armed.store(false, Relaxed);
         self.hazard.lock().unwrap_or_else(|e| e.into_inner()).restart();
         self.active_opaque.store(true, Relaxed);
+        self.has_pending_targeted.store(false, Relaxed);
     }
 
     /// Carries narrowed barrier state across `list::cut()` after the parent
@@ -118,18 +129,158 @@ impl Rec {
         haz.had_graphics_draw = state.drawn_since_wait();
         haz.had_uav_draw = state.uav_drawn_since_wait();
         self.active_opaque.store(true, Relaxed);
+        self.has_pending_targeted.store(false, Relaxed);
     }
 
     /// Whether an upcoming compute dispatch actually needs `collect_compute_upcoming`:
-    /// `false` when no wait is pending or owed for `fetch` AND both `active_reads`
-    /// and `active_writes` are already fully opaque (merging into them is a no-op).
+    /// `false` when no wait is pending or owed for `fetch`, no targeted barriers are
+    /// pending, AND both `active_reads` and `active_writes` are already fully opaque.
     #[inline]
     pub(crate) fn needs_upcoming(&self, fetch: bool) -> bool {
         let state = self.narrowed();
-        if state.pending() || (fetch && state.owed_fetch()) {
+        if state.pending() || (fetch && state.owed_fetch()) || self.has_pending_targeted.load(Relaxed) {
             return true;
         }
         !self.active_opaque.load(Relaxed)
+    }
+
+    /// Whether a barrier requesting `needs_writes`/`needs_reads` can be provably elided as empty
+    /// (`VICTORY_P8_ELIDE_EMPTY`).
+    #[inline]
+    pub(crate) fn can_elide_empty(&self, needs_writes: bool, needs_reads: bool) -> bool {
+        if !hazard::p8_elide_empty() || !hazard::defer_dispatch_barriers_active() {
+            return false;
+        }
+        self.hazard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .can_elide_empty(needs_writes, needs_reads)
+    }
+
+    /// Defers targeted buffer barriers until a conflicting dispatch, draw, untracked action, or list close.
+    pub(crate) fn latch_buf_barriers(
+        &self,
+        items: impl IntoIterator<Item = hazard::PendingBufBarrier>,
+    ) {
+        self.hazard_armed.store(true, Relaxed);
+        let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+        haz.latch_buf_barriers(items);
+        self.has_pending_targeted.store(haz.has_pending_targeted(), Relaxed);
+    }
+
+    /// Defers targeted texture UAV barriers until a conflicting dispatch, draw, untracked action,
+    /// `ensure_state` transition, or list close.
+    pub(crate) fn latch_tex_barriers(
+        &self,
+        items: impl IntoIterator<Item = hazard::PendingTexBarrier>,
+    ) {
+        self.hazard_armed.store(true, Relaxed);
+        let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+        haz.latch_tex_barriers(items);
+        self.has_pending_targeted.store(haz.has_pending_targeted(), Relaxed);
+    }
+
+    /// Retires any pending non-`UAV->UAV` texture barrier satisfied by a D3D12 transition.
+    #[inline]
+    pub(crate) fn on_texture_transitioned(&self, raw: usize) {
+        if !self.has_pending_targeted.load(Relaxed) || !hazard::p8_tex_uav_elide() {
+            return;
+        }
+        let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+        haz.on_texture_transitioned(raw);
+        self.has_pending_targeted.store(haz.has_pending_targeted(), Relaxed);
+    }
+
+    fn emit_targeted_drained(
+        &self,
+        bufs: &[hazard::PendingBufBarrier],
+        texs: &[ID3D12Resource],
+    ) {
+        if !bufs.is_empty() {
+            if let Some(list7) = &self.list7 {
+                if bufs.len() <= 64 {
+                    let mut raw = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; 64];
+                    for (slot, b) in raw.iter_mut().zip(bufs) {
+                        // SAFETY: `b.resource` outlives `emit_buffer_barriers` below.
+                        slot.write(unsafe {
+                            make_buffer_barrier(
+                                &b.resource,
+                                b.before.0,
+                                b.after.0,
+                                b.before.1,
+                                b.after.1,
+                            )
+                        });
+                    }
+                    // SAFETY: `0..bufs.len()` initialized above on an open list.
+                    unsafe {
+                        let slice = std::slice::from_raw_parts(
+                            raw.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
+                            bufs.len(),
+                        );
+                        emit_buffer_barriers(list7, slice);
+                    }
+                } else {
+                    let raw: Vec<D3D12_BUFFER_BARRIER> = bufs
+                        .iter()
+                        .map(|b| unsafe {
+                            make_buffer_barrier(
+                                &b.resource,
+                                b.before.0,
+                                b.after.0,
+                                b.before.1,
+                                b.after.1,
+                            )
+                        })
+                        .collect();
+                    // SAFETY: open list and live `bufs` resources.
+                    unsafe { emit_buffer_barriers(list7, &raw) };
+                }
+            } else {
+                // Fallback when `list7` is unavailable: emit a legacy global UAV barrier.
+                self.record_wait(narrow::Scope {
+                    drawn: true,
+                    after: narrow::COMPUTE | narrow::GRAPHICS | narrow::FETCH,
+                });
+            }
+        }
+        if !texs.is_empty() {
+            if texs.len() <= 16 {
+                let mut uavs = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; 16];
+                for (slot, tex) in uavs.iter_mut().zip(texs) {
+                    slot.write(super::uav_barrier_for(tex));
+                }
+                // SAFETY: `0..texs.len()` initialized above with borrowed pointers.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        uavs.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        texs.len(),
+                    )
+                };
+                // SAFETY: open list and live `texs` resources.
+                unsafe { super::emit_barriers(&self.list, self.list7.as_ref(), slice) };
+            } else {
+                let uavs: Vec<D3D12_RESOURCE_BARRIER> =
+                    texs.iter().map(super::uav_barrier_for).collect();
+                // SAFETY: open list and live `texs` resources.
+                unsafe { super::emit_barriers(&self.list, self.list7.as_ref(), &uavs) };
+            }
+        }
+    }
+
+    /// Flushes all pending held and targeted barriers immediately before `Close()` so
+    /// cross-list consumers on subsequent command lists always observe flushed writes.
+    pub(crate) fn before_close(&self) {
+        if self.has_pending_targeted.load(Relaxed) {
+            let (bufs, texs) = {
+                let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+                let drained = haz.drain_all_targeted();
+                self.has_pending_targeted.store(false, Relaxed);
+                drained
+            };
+            self.emit_targeted_drained(&bufs, &texs);
+        }
+        self.before_dispatch();
     }
 
     #[inline]
@@ -220,6 +371,7 @@ impl Rec {
             let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
             let a = haz.full_wait(&self.narrow, fetch);
             self.active_opaque.store(haz.is_active_opaque(), Relaxed);
+            self.has_pending_targeted.store(false, Relaxed);
             a
         } else {
             self.disarm_hazard_if_off();
@@ -290,12 +442,16 @@ impl Rec {
             return;
         }
         self.hazard_armed.store(true, Relaxed);
-        let step = {
+        let (step, bufs, texs) = {
             let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
-            let step = haz.before_dispatch(&self.narrow, wide, fetch);
+            let out = haz.before_dispatch_targeted(&self.narrow, wide, fetch);
             self.active_opaque.store(haz.is_active_opaque(), Relaxed);
-            step
+            self.has_pending_targeted.store(haz.has_pending_targeted(), Relaxed);
+            out
         };
+        if !bufs.is_empty() || !texs.is_empty() {
+            self.emit_targeted_drained(&bufs, &texs);
+        }
         match step {
             hazard::DispatchStep::Emit { scope, owed_only } => {
                 narrow::count(narrow::Count::AtDispatch);
@@ -333,12 +489,21 @@ impl Rec {
             return;
         }
         self.hazard_armed.store(true, Relaxed);
-        let step = {
+        let (step, bufs, texs) = {
             let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let (bufs, texs) = if haz.has_pending_targeted() {
+                haz.drain_all_targeted()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let step = haz.before_draw(&self.narrow, fetch, writes_uav);
             self.active_opaque.store(haz.is_active_opaque(), Relaxed);
-            step
+            self.has_pending_targeted.store(false, Relaxed);
+            (step, bufs, texs)
         };
+        if !bufs.is_empty() || !texs.is_empty() {
+            self.emit_targeted_drained(&bufs, &texs);
+        }
         if let Some((scope, owed_only)) = step {
             narrow::count(narrow::Count::AtDraw);
             if owed_only {
@@ -398,7 +563,8 @@ impl Rec {
     }
 
     fn wait_due(&self) {
-        if !narrow::State(self.narrow.load(Relaxed)).pending() {
+        let has_targeted = self.has_pending_targeted.load(Relaxed);
+        if !narrow::State(self.narrow.load(Relaxed)).pending() && !has_targeted {
             return;
         }
         if !hazard::defer_dispatch_barriers_active() {
@@ -407,12 +573,21 @@ impl Rec {
             return;
         }
         self.hazard_armed.store(true, Relaxed);
-        let step = {
+        let (step, bufs, texs) = {
             let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let (bufs, texs) = if haz.has_pending_targeted() {
+                haz.drain_all_targeted()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let step = haz.before_other(&self.narrow);
             self.active_opaque.store(haz.is_active_opaque(), Relaxed);
-            step
+            self.has_pending_targeted.store(false, Relaxed);
+            (step, bufs, texs)
         };
+        if !bufs.is_empty() || !texs.is_empty() {
+            self.emit_targeted_drained(&bufs, &texs);
+        }
         if let Some((scope, owed_only)) = step {
             narrow::count(narrow::Count::AtOther);
             if owed_only {
@@ -434,12 +609,21 @@ impl Rec {
             return;
         }
         self.hazard_armed.store(true, Relaxed);
-        let step = {
+        let (step, bufs, texs) = {
             let mut haz = self.hazard.lock().unwrap_or_else(|e| e.into_inner());
+            let (bufs, texs) = if haz.has_pending_targeted() {
+                haz.drain_all_targeted()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let step = haz.before_other(&self.narrow);
             self.active_opaque.store(haz.is_active_opaque(), Relaxed);
-            step
+            self.has_pending_targeted.store(false, Relaxed);
+            (step, bufs, texs)
         };
+        if !bufs.is_empty() || !texs.is_empty() {
+            self.emit_targeted_drained(&bufs, &texs);
+        }
         if let Some((scope, owed_only)) = step {
             narrow::count(narrow::Count::AtOther);
             if owed_only {

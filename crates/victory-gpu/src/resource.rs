@@ -1688,6 +1688,139 @@ pub(crate) enum UavHazardTex {
     },
 }
 
+#[cfg(windows)]
+pub(crate) enum UavHazardRes {
+    SkipReadOnly,
+    NeedGlobal,
+    Resources([Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 4], usize),
+}
+
+/// Resolves a title texture handle to all UAV-capable host `ID3D12Resource`s
+/// (`primary`/colour-twin, optional twin plane, optional placed-target aliases) for
+/// deferred targeted texture UAV barrier emission (`VICTORY_P8_TEX_TARGETED`).
+#[cfg(windows)]
+pub(crate) fn uav_hazard_texture_resources(
+    list: Option<&crate::host::HostList>,
+    this: This,
+) -> UavHazardRes {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ID3D12Resource,
+    };
+    use windows::core::Interface;
+    if this.is_null() {
+        return UavHazardRes::NeedGlobal;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return UavHazardRes::NeedGlobal;
+    }
+    let mut out: [Option<ID3D12Resource>; 4] = [const { None }; 4];
+    let mut len = 0usize;
+    let mut push = |res: &ID3D12Resource| {
+        let raw = res.as_raw();
+        if out[..len]
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|x| x.as_raw() == raw))
+        {
+            return;
+        }
+        if len < out.len() {
+            out[len] = Some(res.clone());
+            len += 1;
+        }
+    };
+    let uav_flag = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+    let push_placed_alias = |addr: u64,
+                             out: &mut [Option<ID3D12Resource>; 4],
+                             len: &mut usize|
+     -> bool {
+        if addr == 0 {
+            return false;
+        }
+        let held = {
+            let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+            let Some(&other) = targets.get(&addr) else {
+                return false;
+            };
+            let other = other as This;
+            if resource(other).host.refused.load(Relaxed) || !crate::object::add_ref_alive(other) {
+                return false;
+            }
+            Held(other)
+        };
+        let Some((copy, twin)) = hosted(held.0, true) else {
+            return false;
+        };
+        let mut added = false;
+        let mut add = |res: &ID3D12Resource| {
+            let raw = res.as_raw();
+            if out[..*len]
+                .iter()
+                .any(|slot| slot.as_ref().is_some_and(|x| x.as_raw() == raw))
+            {
+                added = true;
+                return;
+            }
+            if *len < out.len() {
+                out[*len] = Some(res.clone());
+                *len += 1;
+                added = true;
+            }
+        };
+        if let Some(t) = twin {
+            add(&t.colour.texture);
+            if let Some(p) = &t.plane
+                && (p.flags() & uav_flag) != 0
+            {
+                add(&p.texture);
+            }
+        } else if (copy.flags() & uav_flag) != 0 {
+            add(&copy.texture);
+        }
+        added
+    };
+    if fills(&r.desc) {
+        if push_placed_alias(r.data() as u64, &mut out, &mut len) {
+            return UavHazardRes::Resources(out, len);
+        }
+        return UavHazardRes::SkipReadOnly;
+    }
+    if r.host.refused.load(Relaxed) {
+        return UavHazardRes::NeedGlobal;
+    }
+    let Some((copy, twin)) = hosted(this, true) else {
+        return UavHazardRes::NeedGlobal;
+    };
+    if let Some(t) = twin {
+        push(&t.colour.texture);
+        if let Some(p) = &t.plane
+            && (p.flags() & uav_flag) != 0
+        {
+            push(&p.texture);
+        }
+    } else if (copy.flags() & uav_flag) != 0 {
+        if copy.castable_e5 {
+            if !(crate::host::hazard::defer_dispatch_barriers_active() && crate::host::narrow::kept())
+            {
+                return UavHazardRes::NeedGlobal;
+            }
+            if let Some(list) = list {
+                crate::list::ensure_state(list, this, 0x8);
+            }
+            crate::host::hazard::count(crate::host::hazard::Count::CastE5Targeted);
+        }
+        push(&copy.texture);
+    }
+    if (r.desc.flags & 0x4) == 0 {
+        let _ = push_placed_alias(r.data() as u64, &mut out, &mut len);
+    }
+    if len == 0 {
+        return UavHazardRes::NeedGlobal;
+    }
+    UavHazardRes::Resources(out, len)
+}
+
 /// Resolves a title texture handle in a barrier to raw `ID3D12Resource` pointer(s)
 /// for lock-free `HazardState` latching (`VICTORY_DEFER_TEXTURE_UAV_BARRIERS`).
 #[cfg(windows)]

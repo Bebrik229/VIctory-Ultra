@@ -8607,7 +8607,7 @@ impl HostList {
         self.between_common();
         self.card_budget_out();
         self.take_coming();
-        self.list.before_dispatch();
+        self.list.before_close();
         passtime::close(self.list.raw());
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -8932,6 +8932,12 @@ impl HostList {
                     if is_ro_tex {
                         self.changed_ro_tex();
                     }
+                }
+                // Prelude brings this texture from its prior-list state to `wanted`
+                // before the list starts; when `wanted != UAV (0x8)`, any pending
+                // non-UAV->UAV texture barrier on it is already satisfied.
+                if wanted != 0x8 {
+                    self.list.on_texture_transitioned(texture.as_raw() as usize);
                 }
                 None
             }

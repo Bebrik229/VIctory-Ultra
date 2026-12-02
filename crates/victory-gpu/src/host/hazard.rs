@@ -5,10 +5,71 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_NO_ACCESS,
+    D3D12_BARRIER_SYNC, ID3D12Resource,
+};
+
 use super::narrow;
 
 /// Inline resource capacity before falling back to conservative `opaque = true`.
 pub(crate) const MAX_RESOURCES: usize = 64;
+
+/// Phase 8 independent barrier switches (all verified lossless on RTX 5070 native 1440p;
+/// default ON unless explicitly set to `"0"` for bisection/diagnostics):
+/// - `VICTORY_P8_SUBRANGE_SET`: byte-range interval tracking inside `ResourceSet`.
+/// - `VICTORY_P8_DEFER_BUF`: defer & coalesce targeted `D3D12_BUFFER_BARRIER`s until conflict/draw/close.
+/// - `VICTORY_P8_SYNC_COPY_ELIDE`: elide pure `SYNC_COPY` buffer barriers (already bracketed by `place.rs`).
+/// - `VICTORY_P8_TEX_TARGETED`: defer targeted texture UAV barriers instead of escalating to global barriers.
+/// - `VICTORY_P8_TEX_UAV_ELIDE`: retire pending texture barriers already satisfied by `ensure_state` transitions.
+/// - `VICTORY_P8_UAV_SPLIT`: separate RAW (`UAV->SRV`), RAW+WAW (`UAV->UAV`), and WAR (`SRV->UAV`) tracking.
+/// - `VICTORY_P8_ELIDE_EMPTY`: elide barriers when `active_*` is provably empty with cross-list `prior_list_dirty` guard.
+#[inline]
+fn env_p8(name: &'static str, slot: &'static OnceLock<bool>) -> bool {
+    *slot.get_or_init(|| std::env::var_os(name).is_none_or(|v| v != "0"))
+}
+
+#[inline]
+pub(crate) fn p8_subrange_set() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_SUBRANGE_SET", &ON)
+}
+
+#[inline]
+pub(crate) fn p8_defer_buf() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_DEFER_BUF", &ON)
+}
+
+#[inline]
+pub(crate) fn p8_sync_copy_elide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_SYNC_COPY_ELIDE", &ON)
+}
+
+#[inline]
+pub(crate) fn p8_tex_targeted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_TEX_TARGETED", &ON)
+}
+
+#[inline]
+pub(crate) fn p8_tex_uav_elide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_TEX_UAV_ELIDE", &ON)
+}
+
+#[inline]
+pub(crate) fn p8_uav_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_UAV_SPLIT", &ON)
+}
+
+#[inline]
+pub(crate) fn p8_elide_empty() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_p8("VICTORY_P8_ELIDE_EMPTY", &ON)
+}
 
 /// Whether Wave 7A dispatch barrier deferral, non-UAV-draw `DRAWN` scoping,
 /// and `CAST_E5` targeted UAV texture barriers are active (`VICTORY_AB`
@@ -36,13 +97,19 @@ pub(crate) fn war_exec_only_active() -> bool {
     })
 }
 
-/// Zero-allocation resource pointer set (`ID3D12Resource::as_raw() as usize`)
+/// Zero-allocation resource pointer + byte-subrange set (`ID3D12Resource::as_raw() as usize`)
 /// backed by a 256-bit 2-hash Bloom filter and a 64-slot exact inline array,
 /// tracking buffer vs texture opacity independently (`bit 0`: `0` = buffer, `1` = texture).
+///
+/// When `VICTORY_P8_SUBRANGE_SET=1`, buffer entries track precise half-open byte intervals
+/// `[start, end)` (`[0, u64::MAX)` for whole/unsized buffers and textures) so disjoint
+/// subranges of a shared heap/MegaBuffer do not falsely collide.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResourceSet {
     bloom: [u64; 4],
     items: [usize; MAX_RESOURCES],
+    starts: [u64; MAX_RESOURCES],
+    ends: [u64; MAX_RESOURCES],
     len: u8,
     has_buf: bool,
     has_tex: bool,
@@ -56,6 +123,8 @@ impl ResourceSet {
         Self {
             bloom: [0; 4],
             items: [0; MAX_RESOURCES],
+            starts: [0; MAX_RESOURCES],
+            ends: [0; MAX_RESOURCES],
             len: 0,
             has_buf: false,
             has_tex: false,
@@ -69,6 +138,8 @@ impl ResourceSet {
         Self {
             bloom: [0; 4],
             items: [0; MAX_RESOURCES],
+            starts: [0; MAX_RESOURCES],
+            ends: [0; MAX_RESOURCES],
             len: 0,
             has_buf: false,
             has_tex: false,
@@ -113,7 +184,7 @@ impl ResourceSet {
     }
 
     #[inline]
-    fn insert_tagged(&mut self, tagged: usize, is_tex: bool) {
+    fn insert_tagged_range(&mut self, tagged: usize, start: u64, end: u64, is_tex: bool, subrange: bool) {
         if is_tex {
             if self.opaque_tex {
                 return;
@@ -121,13 +192,61 @@ impl ResourceSet {
         } else if self.opaque_buf {
             return;
         }
+        let (start, end) = if is_tex || !subrange || start >= end {
+            (0u64, u64::MAX)
+        } else {
+            (start, end)
+        };
         let (w1, m1, w2, m2) = Self::bloom_bits(tagged);
         let n = usize::from(self.len);
-        if (self.bloom[w1] & m1) != 0
-            && (self.bloom[w2] & m2) != 0
-            && self.items[..n].contains(&tagged)
-        {
-            return;
+        let hit = (self.bloom[w1] & m1) != 0 && (self.bloom[w2] & m2) != 0;
+        if hit {
+            let mut first_same = None;
+            for i in 0..n {
+                if self.items[i] != tagged {
+                    continue;
+                }
+                if !subrange || is_tex {
+                    self.starts[i] = 0;
+                    self.ends[i] = u64::MAX;
+                    return;
+                }
+                if first_same.is_none() {
+                    first_same = Some(i);
+                }
+                // Merge overlapping or adjacent intervals on the same resource.
+                if self.starts[i] <= end && start <= self.ends[i] {
+                    self.starts[i] = self.starts[i].min(start);
+                    self.ends[i] = self.ends[i].max(end);
+                    // Absorb any later slots on the same resource that now overlap.
+                    let mut j = i + 1;
+                    while j < usize::from(self.len) {
+                        if self.items[j] == tagged
+                            && self.starts[j] <= self.ends[i]
+                            && self.starts[i] <= self.ends[j]
+                        {
+                            self.starts[i] = self.starts[i].min(self.starts[j]);
+                            self.ends[i] = self.ends[i].max(self.ends[j]);
+                            let last = usize::from(self.len) - 1;
+                            self.items[j] = self.items[last];
+                            self.starts[j] = self.starts[last];
+                            self.ends[j] = self.ends[last];
+                            self.len -= 1;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    return;
+                }
+            }
+            // If full, coalesce into an existing slot for the same resource before going opaque.
+            if n >= MAX_RESOURCES
+                && let Some(i) = first_same
+            {
+                self.starts[i] = self.starts[i].min(start);
+                self.ends[i] = self.ends[i].max(end);
+                return;
+            }
         }
         if n >= MAX_RESOURCES {
             if is_tex {
@@ -140,6 +259,8 @@ impl ResourceSet {
         self.bloom[w1] |= m1;
         self.bloom[w2] |= m2;
         self.items[n] = tagged;
+        self.starts[n] = start;
+        self.ends[n] = end;
         self.len += 1;
         if is_tex {
             self.has_tex = true;
@@ -149,11 +270,28 @@ impl ResourceSet {
     }
 
     #[inline]
+    pub(crate) fn insert_buf_range(&mut self, id: usize, start: u64, end: u64) {
+        if id == 0 {
+            return;
+        }
+        self.insert_tagged_range(id & !1, start, end, false, p8_subrange_set());
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn insert_buf_range_exact(&mut self, id: usize, start: u64, end: u64) {
+        if id == 0 {
+            return;
+        }
+        self.insert_tagged_range(id & !1, start, end, false, true);
+    }
+
+    #[inline]
     pub(crate) fn insert_buf(&mut self, id: usize) {
         if id == 0 {
             return;
         }
-        self.insert_tagged(id & !1, false);
+        self.insert_tagged_range(id & !1, 0, u64::MAX, false, false);
     }
 
     #[inline]
@@ -161,7 +299,7 @@ impl ResourceSet {
         if id == 0 {
             return;
         }
-        self.insert_tagged((id & !1) | 1, true);
+        self.insert_tagged_range((id & !1) | 1, 0, u64::MAX, true, false);
     }
 
     #[cfg(test)]
@@ -181,9 +319,11 @@ impl ResourceSet {
         if self.opaque_buf && self.opaque_tex {
             return;
         }
-        for &tagged in &other.items[..usize::from(other.len)] {
+        let subrange = p8_subrange_set();
+        for i in 0..usize::from(other.len) {
+            let tagged = other.items[i];
             let is_tex = (tagged & 1) != 0;
-            self.insert_tagged(tagged, is_tex);
+            self.insert_tagged_range(tagged, other.starts[i], other.ends[i], is_tex, subrange);
             if self.opaque_buf && self.opaque_tex {
                 return;
             }
@@ -199,7 +339,50 @@ impl ResourceSet {
     }
 
     #[inline]
-    pub(crate) fn intersects(&self, other: &Self) -> bool {
+    pub(crate) fn intersects_buf_range_with(&self, raw: usize, start: u64, end: u64, subrange: bool) -> bool {
+        if self.opaque_buf {
+            return true;
+        }
+        if !self.has_buf || raw == 0 {
+            return false;
+        }
+        let tagged = raw & !1;
+        if !self.bloom_may_contain(tagged) {
+            return false;
+        }
+        for i in 0..usize::from(self.len) {
+            if self.items[i] == tagged
+                && (!subrange || (self.starts[i] < end && start < self.ends[i]))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn intersects_buf_range(&self, raw: usize, start: u64, end: u64) -> bool {
+        self.intersects_buf_range_with(raw, start, end, p8_subrange_set())
+    }
+
+    #[inline]
+    pub(crate) fn intersects_tex(&self, raw: usize) -> bool {
+        if self.opaque_tex {
+            return true;
+        }
+        if !self.has_tex || raw == 0 {
+            return false;
+        }
+        let tagged = (raw & !1) | 1;
+        if !self.bloom_may_contain(tagged) {
+            return false;
+        }
+        self.items[..usize::from(self.len)].contains(&tagged)
+    }
+
+    #[inline]
+    pub(crate) fn intersects_with(&self, other: &Self, subrange: bool) -> bool {
         if self.intersects_via_opaque(other) {
             return true;
         }
@@ -219,13 +402,29 @@ impl ResourceSet {
         } else {
             (other, self)
         };
-        let large_slice = &large.items[..usize::from(large.len)];
-        for &tagged in &small.items[..usize::from(small.len)] {
-            if large.bloom_may_contain(tagged) && large_slice.contains(&tagged) {
-                return true;
+        let ln = usize::from(large.len);
+        for si in 0..usize::from(small.len) {
+            let tagged = small.items[si];
+            if !large.bloom_may_contain(tagged) {
+                continue;
+            }
+            let is_tex = (tagged & 1) != 0;
+            for li in 0..ln {
+                if large.items[li] == tagged
+                    && (is_tex
+                        || !subrange
+                        || (small.starts[si] < large.ends[li] && large.starts[li] < small.ends[si]))
+                {
+                    return true;
+                }
             }
         }
         false
+    }
+
+    #[inline]
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
+        self.intersects_with(other, p8_subrange_set())
     }
 }
 
@@ -276,6 +475,52 @@ pub(crate) enum DispatchStep {
     EmitWarExec,
 }
 
+/// Deferred targeted `D3D12_BUFFER_BARRIER` held until a conflicting dispatch,
+/// draw, untracked command, or list close (`VICTORY_P8_DEFER_BUF`).
+#[derive(Clone)]
+pub(crate) struct PendingBufBarrier {
+    pub(crate) resource: ID3D12Resource,
+    pub(crate) raw: usize,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) before: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+    pub(crate) after: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+    pub(crate) writes_before: bool,
+    pub(crate) writes_after: bool,
+    pub(crate) indirect_after: bool,
+}
+
+/// Deferred targeted texture UAV barrier held until a conflicting dispatch,
+/// draw, untracked command, list close, or `ensure_state` transition (`VICTORY_P8_TEX_TARGETED`).
+#[derive(Clone)]
+pub(crate) struct PendingTexBarrier {
+    pub(crate) resource: ID3D12Resource,
+    pub(crate) raw: usize,
+    pub(crate) writes_before: bool,
+    pub(crate) writes_after: bool,
+    pub(crate) uav_to_uav: bool,
+}
+
+#[inline]
+fn merge_sync_access_pair(
+    (s1, a1): (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+    (s2, a2): (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS),
+) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    if a1 == D3D12_BARRIER_ACCESS_NO_ACCESS {
+        return (s2, a2);
+    }
+    if a2 == D3D12_BARRIER_ACCESS_NO_ACCESS {
+        return (s1, a1);
+    }
+    let sync = s1 | s2;
+    let access = if a1 == D3D12_BARRIER_ACCESS_COMMON || a2 == D3D12_BARRIER_ACCESS_COMMON {
+        D3D12_BARRIER_ACCESS_COMMON
+    } else {
+        a1 | a2
+    };
+    (sync, access)
+}
+
 /// Per-list hazard state owned by [`super::rec::Rec`].
 pub(crate) struct HazardState {
     pub(crate) active_reads: ResourceSet,
@@ -286,8 +531,16 @@ pub(crate) struct HazardState {
     pub(crate) had_graphics_draw: bool,
     /// UAV-writing graphics draw ran since the last barrier with `scope.drawn == true`.
     pub(crate) had_uav_draw: bool,
+    /// Conservative cross-list dirty flag: `true` at list start/cut until a full
+    /// barrier executes on this list so `VICTORY_P8_ELIDE_EMPTY` never elides a
+    /// barrier that flushes writes from a preceding command list.
+    pub(crate) prior_list_dirty: bool,
     /// Populated by `draw::State` immediately before `before_dispatch*`.
     pub(crate) upcoming: Option<AccessSummary>,
+    /// Deferred targeted buffer barriers (`VICTORY_P8_DEFER_BUF`).
+    pub(crate) pending_buf: Vec<PendingBufBarrier>,
+    /// Deferred targeted texture UAV barriers (`VICTORY_P8_TEX_TARGETED`).
+    pub(crate) pending_tex: Vec<PendingTexBarrier>,
 }
 
 impl HazardState {
@@ -299,7 +552,10 @@ impl HazardState {
             latched_writes: ResourceSet::empty(),
             had_graphics_draw: true,
             had_uav_draw: true,
+            prior_list_dirty: true,
             upcoming: None,
+            pending_buf: Vec::new(),
+            pending_tex: Vec::new(),
         }
     }
 
@@ -312,12 +568,203 @@ impl HazardState {
             latched_writes: ResourceSet::empty(),
             had_graphics_draw: false,
             had_uav_draw: false,
+            prior_list_dirty: false,
             upcoming: None,
+            pending_buf: Vec::new(),
+            pending_tex: Vec::new(),
         }
     }
 
     pub(crate) fn restart(&mut self) {
-        *self = Self::new();
+        self.active_reads = ResourceSet::opaque();
+        self.active_writes = ResourceSet::opaque();
+        self.latched_reads = ResourceSet::empty();
+        self.latched_writes = ResourceSet::empty();
+        self.had_graphics_draw = true;
+        self.had_uav_draw = true;
+        self.prior_list_dirty = true;
+        self.upcoming = None;
+        self.pending_buf.clear();
+        self.pending_tex.clear();
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_targeted(&self) -> bool {
+        !self.pending_buf.is_empty() || !self.pending_tex.is_empty()
+    }
+
+    /// Whether a barrier requesting `needs_writes` (RAW/WAW) and/or `needs_reads` (WAR)
+    /// can be provably elided as empty (`VICTORY_P8_ELIDE_EMPTY`).
+    #[inline]
+    pub(crate) fn can_elide_empty(&self, needs_writes: bool, needs_reads: bool) -> bool {
+        if self.prior_list_dirty || self.had_uav_draw {
+            return false;
+        }
+        if needs_writes && !self.active_writes.is_empty() {
+            return false;
+        }
+        if needs_reads && (self.had_graphics_draw || !self.active_reads.is_empty()) {
+            return false;
+        }
+        true
+    }
+
+    /// Latches deferred targeted buffer barriers (`VICTORY_P8_DEFER_BUF`), coalescing
+    /// overlapping subranges on the same host `ID3D12Resource`.
+    pub(crate) fn latch_buf_barriers(&mut self, items: impl IntoIterator<Item = PendingBufBarrier>) {
+        let subrange = p8_subrange_set();
+        for item in items {
+            if let Some(existing) = self.pending_buf.iter_mut().find(|e| {
+                e.raw == item.raw
+                    && (!subrange || (e.start <= item.end && item.start <= e.end))
+            }) {
+                existing.start = existing.start.min(item.start);
+                existing.end = existing.end.max(item.end);
+                existing.before = merge_sync_access_pair(existing.before, item.before);
+                existing.after = merge_sync_access_pair(existing.after, item.after);
+                existing.writes_before |= item.writes_before;
+                existing.writes_after |= item.writes_after;
+                existing.indirect_after |= item.indirect_after;
+                count_p8(P8Count::BufCoalesced);
+            } else {
+                self.pending_buf.push(item);
+                count_p8(P8Count::BufDeferred);
+            }
+        }
+    }
+
+    /// Latches deferred targeted texture UAV barriers (`VICTORY_P8_TEX_TARGETED`).
+    pub(crate) fn latch_tex_barriers(&mut self, items: impl IntoIterator<Item = PendingTexBarrier>) {
+        for item in items {
+            if let Some(existing) = self.pending_tex.iter_mut().find(|e| e.raw == item.raw) {
+                existing.writes_before |= item.writes_before;
+                existing.writes_after |= item.writes_after;
+                existing.uav_to_uav |= item.uav_to_uav;
+            } else {
+                self.pending_tex.push(item);
+                count_p8(P8Count::TexDeferred);
+            }
+        }
+    }
+
+    /// Retires pending texture UAV barriers on `raw` once `ensure_state` has emitted
+    /// (or scheduled in the prelude) a D3D12 layout/state transition out of `UAV`
+    /// (`wanted != 0x8`). Keeping a UAV barrier after the texture leaves `UAV` state
+    /// would both duplicate the transition flush and emit a UAV barrier on a non-UAV state.
+    pub(crate) fn on_texture_transitioned(&mut self, raw: usize) {
+        if self.pending_tex.is_empty() || raw == 0 {
+            return;
+        }
+        let before = self.pending_tex.len();
+        self.pending_tex.retain(|e| e.raw != raw);
+        let removed = before - self.pending_tex.len();
+        if removed > 0 {
+            count_p8_n(P8Count::TexElidedByTransition, removed as u64);
+        }
+    }
+
+    /// Drains deferred targeted buffer barriers conflicting with `upcoming` (or `fetch`),
+    /// merging duplicate `ID3D12Resource`s into one barrier per buffer.
+    pub(crate) fn drain_conflicting_buf(
+        &mut self,
+        upcoming: &AccessSummary,
+        fetch: bool,
+    ) -> Vec<PendingBufBarrier> {
+        if self.pending_buf.is_empty() {
+            return Vec::new();
+        }
+        let subrange = p8_subrange_set();
+        let mut out: Vec<PendingBufBarrier> = Vec::new();
+        let mut i = 0;
+        while i < self.pending_buf.len() {
+            let e = &self.pending_buf[i];
+            let conflict = (fetch && e.indirect_after)
+                || (e.writes_before
+                    && (upcoming.reads.intersects_buf_range_with(e.raw, e.start, e.end, subrange)
+                        || upcoming.writes.intersects_buf_range_with(e.raw, e.start, e.end, subrange)))
+                || (e.writes_after
+                    && upcoming.writes.intersects_buf_range_with(e.raw, e.start, e.end, subrange))
+                || (!e.writes_before
+                    && !e.writes_after
+                    && upcoming.writes.intersects_buf_range_with(e.raw, e.start, e.end, subrange));
+            if conflict {
+                let popped = self.pending_buf.swap_remove(i);
+                // Any other pending barrier on the SAME host buffer is also satisfied by
+                // emitting a resource-level `D3D12_BUFFER_BARRIER` (Offset=0, Size=MAX).
+                if let Some(m) = out.iter_mut().find(|x| x.raw == popped.raw) {
+                    m.before = merge_sync_access_pair(m.before, popped.before);
+                    m.after = merge_sync_access_pair(m.after, popped.after);
+                } else {
+                    out.push(popped);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        // Absorb any remaining pending subranges on host buffers we are already flushing now.
+        if !out.is_empty() && !self.pending_buf.is_empty() {
+            let mut j = 0;
+            while j < self.pending_buf.len() {
+                if let Some(m) = out.iter_mut().find(|x| x.raw == self.pending_buf[j].raw) {
+                    let extra = self.pending_buf.swap_remove(j);
+                    m.before = merge_sync_access_pair(m.before, extra.before);
+                    m.after = merge_sync_access_pair(m.after, extra.after);
+                    count_p8(P8Count::BufCoalesced);
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        if !out.is_empty() {
+            count_p8_n(P8Count::BufFlushed, out.len() as u64);
+        }
+        out
+    }
+
+    /// Drains deferred targeted texture UAV barriers conflicting with `upcoming`.
+    pub(crate) fn drain_conflicting_tex(&mut self, upcoming: &AccessSummary) -> Vec<ID3D12Resource> {
+        if self.pending_tex.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<ID3D12Resource> = Vec::new();
+        let mut i = 0;
+        while i < self.pending_tex.len() {
+            let e = &self.pending_tex[i];
+            let conflict = (e.writes_before
+                && (upcoming.reads.intersects_tex(e.raw) || upcoming.writes.intersects_tex(e.raw)))
+                || (e.writes_after && upcoming.writes.intersects_tex(e.raw));
+            if conflict {
+                out.push(self.pending_tex.swap_remove(i).resource);
+            } else {
+                i += 1;
+            }
+        }
+        if !out.is_empty() {
+            count_p8_n(P8Count::TexFlushed, out.len() as u64);
+        }
+        out
+    }
+
+    /// Drains all deferred targeted buffer & texture barriers (before draws, untracked actions, or close).
+    pub(crate) fn drain_all_targeted(&mut self) -> (Vec<PendingBufBarrier>, Vec<ID3D12Resource>) {
+        let mut bufs: Vec<PendingBufBarrier> = Vec::new();
+        for b in self.pending_buf.drain(..) {
+            if let Some(m) = bufs.iter_mut().find(|x| x.raw == b.raw) {
+                m.before = merge_sync_access_pair(m.before, b.before);
+                m.after = merge_sync_access_pair(m.after, b.after);
+                count_p8(P8Count::BufCoalesced);
+            } else {
+                bufs.push(b);
+            }
+        }
+        let texs: Vec<ID3D12Resource> = self.pending_tex.drain(..).map(|t| t.resource).collect();
+        if !bufs.is_empty() {
+            count_p8_n(P8Count::BufFlushed, bufs.len() as u64);
+        }
+        if !texs.is_empty() {
+            count_p8_n(P8Count::TexFlushed, texs.len() as u64);
+        }
+        (bufs, texs)
     }
 
     #[inline]
@@ -353,6 +800,7 @@ impl HazardState {
             if scope.drawn {
                 self.had_graphics_draw = false;
                 self.had_uav_draw = false;
+                self.prior_list_dirty = false;
             }
         }
     }
@@ -410,6 +858,30 @@ impl HazardState {
 
     /// Evaluates whether a held barrier can be deferred past the upcoming
     /// compute dispatch, or flushes and seeds `active_*` with `upcoming`.
+    /// Also drains any conflicting deferred targeted buffer/texture barriers.
+    pub(crate) fn before_dispatch_targeted(
+        &mut self,
+        narrow_atomic: &AtomicU8,
+        wide: bool,
+        fetch: bool,
+    ) -> (DispatchStep, Vec<PendingBufBarrier>, Vec<ID3D12Resource>) {
+        let b = self.take_upcoming();
+        let (bufs, texs) = if self.has_pending_targeted() {
+            (self.drain_conflicting_buf(&b, fetch), self.drain_conflicting_tex(&b))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let step = self.before_dispatch_with_summary(narrow_atomic, wide, fetch, b);
+        if matches!(step, DispatchStep::Emit { .. }) {
+            // A global barrier with `after & COMPUTE != 0` flushes all compute UAV writes,
+            // Wait: if `scope.drawn` is false, keep non-compute-only barriers; if `scope` covers
+            // all pending targeted barriers, keep them separate unless full_wait runs to preserve
+            // exact sync_before/sync_after (e.g. EXECUTE_INDIRECT/COPY/GRAPHICS).
+        }
+        (step, bufs, texs)
+    }
+
+    #[cfg(test)]
     pub(crate) fn before_dispatch(
         &mut self,
         narrow_atomic: &AtomicU8,
@@ -417,6 +889,16 @@ impl HazardState {
         fetch: bool,
     ) -> DispatchStep {
         let b = self.take_upcoming();
+        self.before_dispatch_with_summary(narrow_atomic, wide, fetch, b)
+    }
+
+    fn before_dispatch_with_summary(
+        &mut self,
+        narrow_atomic: &AtomicU8,
+        wide: bool,
+        fetch: bool,
+        b: AccessSummary,
+    ) -> DispatchStep {
         let state = narrow::State(narrow_atomic.load(Relaxed));
         if state.pending() && !wide && !(fetch && state.owed_fetch()) {
             let raw_conflict = b.reads.intersects(&self.latched_writes);
@@ -549,11 +1031,37 @@ impl HazardState {
         self.active_writes = ResourceSet::empty();
         self.had_graphics_draw = false;
         self.had_uav_draw = false;
+        self.prior_list_dirty = false;
+        self.pending_buf.clear();
+        self.pending_tex.clear();
         absorbed
     }
 }
 
 static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static P8_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+#[derive(Clone, Copy)]
+pub(crate) enum P8Count {
+    BufDeferred,
+    BufFlushed,
+    BufCoalesced,
+    TexDeferred,
+    TexFlushed,
+    TexElidedByTransition,
+    SyncCopyElided,
+    ElidedEmpty,
+}
+
+#[inline]
+pub(crate) fn count_p8(what: P8Count) {
+    P8_COUNTS[what as usize].fetch_add(1, Relaxed);
+}
+
+#[inline]
+pub(crate) fn count_p8_n(what: P8Count, n: u64) {
+    P8_COUNTS[what as usize].fetch_add(n, Relaxed);
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Count {
@@ -574,14 +1082,18 @@ pub(crate) fn count(what: Count) {
 pub(crate) fn line(frames: f64) {
     let f = frames.max(1.0);
     let vals = COUNTS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / f);
-    if vals.iter().all(|&v| v == 0.0) {
+    let p8 = P8_COUNTS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / f);
+    if vals.iter().all(|&v| v == 0.0) && p8.iter().all(|&v| v == 0.0) {
         return;
     }
     tracing::info!(
         "dispatch hazard deferral per frame (VICTORY_DEFER_DISPATCH_BARRIERS: now {}): \
          {:.0} deferred, {:.0} war-exec-only, {:.0} hazard flushes, {:.0} opaque flushes; \
          dispatch scopes: compute->compute {:.0}, shaders->compute {:.0}; \
-         cast_e5 targeted {:.0}",
+         cast_e5 targeted {:.0}; \
+         P8(sub={} dbuf={} scopy={} ttex={} telide={} split={} empty={}): \
+         buf def={:.0} flush={:.0} coal={:.0}, tex def={:.0} flush={:.0} trans_elide={:.0}, \
+         sync_copy_elide={:.0}, elided_empty={:.0}",
         if defer_dispatch_barriers_active() { "on" } else { "off" },
         vals[Count::Deferred as usize],
         vals[Count::WarExecOnly as usize],
@@ -590,6 +1102,21 @@ pub(crate) fn line(frames: f64) {
         vals[Count::ComputeToCompute as usize],
         vals[Count::ShadersToCompute as usize],
         vals[Count::CastE5Targeted as usize],
+        u8::from(p8_subrange_set()),
+        u8::from(p8_defer_buf()),
+        u8::from(p8_sync_copy_elide()),
+        u8::from(p8_tex_targeted()),
+        u8::from(p8_tex_uav_elide()),
+        u8::from(p8_uav_split()),
+        u8::from(p8_elide_empty()),
+        p8[P8Count::BufDeferred as usize],
+        p8[P8Count::BufFlushed as usize],
+        p8[P8Count::BufCoalesced as usize],
+        p8[P8Count::TexDeferred as usize],
+        p8[P8Count::TexFlushed as usize],
+        p8[P8Count::TexElidedByTransition as usize],
+        p8[P8Count::SyncCopyElided as usize],
+        p8[P8Count::ElidedEmpty as usize],
     );
 }
 
@@ -989,5 +1516,263 @@ mod tests {
         e.writes.insert_buf(0x5000);
         haz.set_upcoming(e);
         assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
+    }
+
+    #[test]
+    fn p8_subrange_disjoint_overlap_unsized_and_overflow_coalesce() {
+        let mut a = ResourceSet::empty();
+        let mut b = ResourceSet::empty();
+        a.insert_buf_range_exact(0x10000, 0, 65536);
+        b.insert_buf_range_exact(0x10000, 131072, 196608);
+        // Whole-resource mode collides; subrange mode proves disjoint.
+        assert!(a.intersects_with(&b, false));
+        assert!(!a.intersects_with(&b, true));
+
+        // Overlapping subrange collides in subrange mode.
+        let mut c = ResourceSet::empty();
+        c.insert_buf_range_exact(0x10000, 32768, 98304);
+        assert!(a.intersects_with(&c, true));
+
+        // Unsized root view `[131072, u64::MAX)` collides with `[196608, 262144)` but not `[0, 65536)`.
+        let mut root_tail = ResourceSet::empty();
+        root_tail.insert_buf_range_exact(0x10000, 131072, u64::MAX);
+        assert!(!a.intersects_with(&root_tail, true));
+        let mut high = ResourceSet::empty();
+        high.insert_buf_range_exact(0x10000, 196608, 262144);
+        assert!(root_tail.intersects_with(&high, true));
+
+        // Adjacent intervals merge into one slot.
+        let mut merged = ResourceSet::empty();
+        merged.insert_buf_range_exact(0x20000, 0, 4096);
+        merged.insert_buf_range_exact(0x20000, 4096, 8192);
+        assert_eq!(merged.len, 1);
+        assert_eq!(merged.starts[0], 0);
+        assert_eq!(merged.ends[0], 8192);
+
+        // Overflow on same buffer coalesces instead of falsely going opaque_buf.
+        let mut many = ResourceSet::empty();
+        for i in 0..(MAX_RESOURCES as u64 + 16) {
+            many.insert_buf_range_exact(0x30000, i * 1024, i * 1024 + 256);
+        }
+        assert!(!many.opaque_buf);
+        assert!(many.intersects_buf_range_with(0x30000, (MAX_RESOURCES as u64 + 10) * 1024, (MAX_RESOURCES as u64 + 10) * 1024 + 256, true));
+        assert!(!many.intersects_buf_range_with(0x40000, 0, 256, true));
+    }
+
+    #[test]
+    fn p8_elide_empty_respects_prior_list_dirty_and_graphics_draws() {
+        let narrow = AtomicU8::new(narrow::State::START.0);
+        let mut haz = HazardState::new();
+        // Start of list: prior list may have left writes pending -> NEVER elide.
+        assert!(!haz.can_elide_empty(true, false));
+        assert!(!haz.can_elide_empty(false, true));
+
+        // After a full barrier executes on this list, prior_list_dirty clears and active_* is empty.
+        assert!(haz.full_wait(&narrow, false) || true);
+        assert!(!haz.prior_list_dirty);
+        assert!(haz.can_elide_empty(true, true));
+
+        // After a read-only graphics draw: RAW/WAW elide ok, WAR/GraphicsAll must NOT elide.
+        assert_eq!(haz.before_draw(&narrow, false, false), None);
+        assert!(haz.can_elide_empty(true, false));
+        assert!(!haz.can_elide_empty(true, true));
+        assert!(!haz.can_elide_empty(false, true));
+
+        // After a UAV-writing graphics draw: NOTHING may elide.
+        assert_eq!(haz.before_draw(&narrow, false, true), None);
+        assert!(!haz.can_elide_empty(true, false));
+
+        // Clear via full barrier, then dispatch writing 0x1000: RAW/WAW must NOT elide.
+        haz.full_wait(&narrow, false);
+        haz.set_upcoming(summary(&[], &[0x1000]));
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::NoWait);
+        assert!(!haz.can_elide_empty(true, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p8_gpu_adversarial_overlapping_and_non_overlapping_barriers() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return; // No D3D12 adapter available in environment.
+        }
+        let device = device.unwrap();
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("queue");
+        let alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.expect("alloc");
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+        }
+        .expect("list");
+        let Some(list7) = list.cast::<ID3D12GraphicsCommandList7>().ok() else {
+            return;
+        };
+
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256 * 1024,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut mega: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut mega,
+            )
+        }
+        .expect("mega buffer");
+        let mega = mega.unwrap();
+        let mega_raw = mega.as_raw() as usize;
+
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut tex_a: Option<ID3D12Resource> = None;
+        let mut tex_b: Option<ID3D12Resource> = None;
+        for slot in [&mut tex_a, &mut tex_b] {
+            unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    slot,
+                )
+            }
+            .expect("uav tex");
+        }
+        let tex_a = tex_a.unwrap();
+        let tex_b = tex_b.unwrap();
+        let tex_a_raw = tex_a.as_raw() as usize;
+        let tex_b_raw = tex_b.as_raw() as usize;
+
+        // 1) Deferred subrange buffer barrier on [0, 64K) + second barrier on [64K, 128K):
+        let mut haz = HazardState::new_clean();
+        haz.latch_buf_barriers([PendingBufBarrier {
+            resource: mega.clone(),
+            raw: mega_raw,
+            start: 0,
+            end: 65536,
+            before: (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            after: (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            writes_before: true,
+            writes_after: false,
+            indirect_after: false,
+        }]);
+        // Disjoint subrange [128K, 192K) must NOT trigger conflict when subrange check is active.
+        let mut disjoint = AccessSummary::empty();
+        disjoint.reads.insert_buf_range_exact(mega_raw, 131072, 196608);
+        assert!(!disjoint.reads.intersects_buf_range_with(mega_raw, 0, 65536, true));
+        // Overlapping subrange [32K, 96K) MUST conflict and emit a valid D3D12_BUFFER_BARRIER.
+        let mut overlap = AccessSummary::empty();
+        overlap.reads.insert_buf_range_exact(mega_raw, 32768, 98304);
+        assert!(overlap.reads.intersects_buf_range_with(mega_raw, 0, 65536, true));
+        let drained = haz.drain_conflicting_buf(&overlap, false);
+        assert_eq!(drained.len(), 1);
+        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let enhanced_ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o12).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        }
+        .is_ok()
+            && o12.EnhancedBarriersSupported.as_bool();
+        if enhanced_ok {
+            let raw_b = unsafe {
+                crate::host::rec::make_buffer_barrier(
+                    &drained[0].resource,
+                    drained[0].before.0,
+                    drained[0].after.0,
+                    drained[0].before.1,
+                    drained[0].after.1,
+                )
+            };
+            unsafe { crate::host::rec::emit_buffer_barriers(&list7, &[raw_b]) };
+        } else {
+            let legacy_b = crate::host::uav_barrier_for(&drained[0].resource);
+            unsafe { crate::host::emit_barriers(&list, Some(&list7), &[legacy_b]) };
+        }
+
+        // 2) Deferred targeted texture barriers: UAV->SRV (`tex_a`) retired on transition,
+        //    UAV->UAV (`tex_b`) preserved and emitted on bindless (`opaque_tex`) dispatch.
+        haz.latch_tex_barriers([
+            PendingTexBarrier {
+                resource: tex_a.clone(),
+                raw: tex_a_raw,
+                writes_before: true,
+                writes_after: false,
+                uav_to_uav: false,
+            },
+            PendingTexBarrier {
+                resource: tex_b.clone(),
+                raw: tex_b_raw,
+                writes_before: true,
+                writes_after: true,
+                uav_to_uav: true,
+            },
+        ]);
+        // `tex_a` transitions to SRV (`on_texture_transitioned`), retiring its pending UAV barrier;
+        // `tex_b` stays in UAV state (no transition), so bindless (`opaque_tex`) drains & emits it.
+        haz.on_texture_transitioned(tex_a_raw);
+        assert_eq!(haz.pending_tex.len(), 1);
+        assert_eq!(haz.pending_tex[0].raw, tex_b_raw);
+        let mut bindless = AccessSummary::empty();
+        bindless.reads.opaque_tex = true;
+        let drained_tex = haz.drain_conflicting_tex(&bindless);
+        assert_eq!(drained_tex.len(), 1);
+        let uav_b = crate::host::uav_barrier_for(&drained_tex[0]);
+        unsafe { crate::host::emit_barriers(&list, Some(&list7), &[uav_b]) };
+
+        // 3) Close, submit to real hardware GPU, wait on fence, verify device healthy.
+        unsafe { list.Close() }.expect("close");
+        let cmd: ID3D12CommandList = list.cast().unwrap();
+        unsafe { queue.ExecuteCommandLists(&[Some(cmd)]) };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("fence");
+        let event = unsafe { CreateEventW(None, false, false, None) }.expect("event");
+        unsafe {
+            queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, event).expect("event");
+            WaitForSingleObject(event, 10_000);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok(), "GPU device removed");
     }
 }

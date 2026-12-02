@@ -2784,15 +2784,35 @@ impl State {
                 if !summary.reads.opaque_buf
                     && let Some(shadow) = crate::shadow::find(*address, u64::from(*size).max(1))
                 {
-                    summary.reads.insert_buf(shadow.buffer.as_raw() as usize);
+                    let raw = shadow.buffer.as_raw() as usize;
+                    let off = address.saturating_sub(shadow.span().0);
+                    let end = off.saturating_add(u64::from(*size).max(1));
+                    summary.reads.insert_buf_range(raw, off, end);
                 }
-            } else if let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(view) {
+            } else if let Some((shadow, addr, len)) = crate::descriptor::host::buffer_copy(view) {
                 let raw = shadow.buffer.as_raw() as usize;
+                let off = addr.saturating_sub(shadow.span().0);
+                let end = off.saturating_add(len.max(1));
                 if !summary.reads.opaque_buf {
-                    summary.reads.insert_buf(raw);
+                    summary.reads.insert_buf_range(raw, off, end);
                 }
                 if written_buf_uav {
-                    summary.writes.insert_buf(raw);
+                    summary.writes.insert_buf_range(raw, off, end);
+                }
+                if let View::Unordered(_, counter, _) = view
+                    && *counter != 0
+                    && let Some((cptr, csize)) = crate::resource::buffer_bytes(*counter as This)
+                    && let Some(cs) = crate::shadow::find(cptr as u64, csize.max(4))
+                {
+                    let craw = cs.buffer.as_raw() as usize;
+                    let coff = (cptr as u64).saturating_sub(cs.span().0);
+                    let cend = coff.saturating_add(csize.max(4));
+                    if !summary.reads.opaque_buf {
+                        summary.reads.insert_buf_range(craw, coff, cend);
+                    }
+                    if written_buf_uav {
+                        summary.writes.insert_buf_range(craw, coff, cend);
+                    }
                 }
             } else if let View::Unordered(resource, _, _) = view {
                 if let Some((raw, plane)) =
@@ -2901,7 +2921,11 @@ impl State {
                         if let Some(&Root::View(address)) = roots.get(usize::from(slot))
                             && let Some(shadow) = crate::shadow::find(address, 1)
                         {
-                            summary.reads.insert_buf(shadow.buffer.as_raw() as usize);
+                            // Unsized root CBV/SRV: spans from `address - shadow.span().0` to end of shadow.
+                            let off = address.saturating_sub(shadow.span().0);
+                            summary
+                                .reads
+                                .insert_buf_range(shadow.buffer.as_raw() as usize, off, u64::MAX);
                             if summary.is_opaque() {
                                 return summary;
                             }
@@ -2920,12 +2944,14 @@ impl State {
                 if let Some(&Root::View(address)) = roots.get(usize::from(slot))
                     && let Some(shadow) = crate::shadow::find(address, 1)
                 {
+                    // Unsized root UAV: spans from `address - shadow.span().0` to end of shadow.
                     let raw = shadow.buffer.as_raw() as usize;
+                    let off = address.saturating_sub(shadow.span().0);
                     if !summary.reads.opaque_buf {
-                        summary.reads.insert_buf(raw);
+                        summary.reads.insert_buf_range(raw, off, u64::MAX);
                     }
                     if slot_writes {
-                        summary.writes.insert_buf(raw);
+                        summary.writes.insert_buf_range(raw, off, u64::MAX);
                     }
                     if summary.is_opaque() {
                         return summary;
@@ -3078,21 +3104,25 @@ impl State {
         if list.take_state_lost() {
             self.replay(list);
         }
-        if compute {
-            if crate::host::hazard::defer_dispatch_barriers_active()
-                && crate::host::narrow::kept()
-                && list.list.needs_upcoming(fetch)
-            {
-                let summary = self.collect_compute_upcoming(p, indirect_bufs);
-                list.list.set_upcoming(summary);
-            }
-            if fetch {
-                list.list.before_dispatch_indirect();
+        let defer_sync_after_bind = crate::host::hazard::p8_tex_uav_elide()
+            && crate::host::hazard::p8_tex_targeted();
+        if !defer_sync_after_bind {
+            if compute {
+                if crate::host::hazard::defer_dispatch_barriers_active()
+                    && crate::host::narrow::kept()
+                    && list.list.needs_upcoming(fetch)
+                {
+                    let summary = self.collect_compute_upcoming(p, indirect_bufs);
+                    list.list.set_upcoming(summary);
+                }
+                if fetch {
+                    list.list.before_dispatch_indirect();
+                } else {
+                    list.list.before_dispatch();
+                }
             } else {
-                list.list.before_dispatch();
+                list.list.before_draw(false, pipeline_writes_uav(p));
             }
-        } else {
-            list.list.before_draw(false, pipeline_writes_uav(p));
         }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -3102,7 +3132,7 @@ impl State {
         // (Fox T, `VICTORY_BIND_SAME`) The same bind as the last one, with
         // nothing changed in the list since: nothing to record.
         let key = if bind_same() != 0 { self.bind_key(list, p, compute) } else { None };
-        if let Some(k) = key {
+        let done = if let Some(k) = key {
             same_count(0);
             if let Some((last, tested)) = self.last_bind
                 && last == k
@@ -3112,36 +3142,66 @@ impl State {
                     TESTED_DEPTH.set(tested);
                     STORES.set(true);
                     list.twins_written();
-                    return true;
+                    true
+                } else {
+                    let (copies, dynamic) = (
+                        list.deferred_steps(),
+                        (self.dynamic.len(), self.slab.map(|s| (s.3, s.5))),
+                    );
+                    ROOT_DIFFS.set(0);
+                    let done = self.bind_rest(list, p, compute);
+                    if list.epoch() != k.epoch {
+                        same_count(2);
+                    }
+                    if list.deferred_steps() != copies {
+                        same_count(3);
+                    }
+                    if (self.dynamic.len(), self.slab.map(|s| (s.3, s.5))) != dynamic {
+                        same_count(4);
+                    }
+                    if ROOT_DIFFS.get() != 0 {
+                        same_count(5);
+                    }
+                    self.remember_bind(list, p, compute, done);
+                    done
                 }
-                let (copies, dynamic) = (
-                    list.deferred_steps(),
-                    (self.dynamic.len(), self.slab.map(|s| (s.3, s.5))),
-                );
-                ROOT_DIFFS.set(0);
+            } else {
                 let done = self.bind_rest(list, p, compute);
-                if list.epoch() != k.epoch {
-                    same_count(2);
-                }
-                if list.deferred_steps() != copies {
-                    same_count(3);
-                }
-                if (self.dynamic.len(), self.slab.map(|s| (s.3, s.5))) != dynamic {
-                    same_count(4);
-                }
-                if ROOT_DIFFS.get() != 0 {
-                    same_count(5);
-                }
                 self.remember_bind(list, p, compute, done);
-                return done;
+                done
             }
-        } else if bind_same() != 0 {
-            same_count(0);
-            same_count(6);
-        }
-        let done = self.bind_rest(list, p, compute);
-        if bind_same() != 0 {
-            self.remember_bind(list, p, compute, done);
+        } else {
+            if bind_same() != 0 {
+                same_count(0);
+                same_count(6);
+            }
+            let done = self.bind_rest(list, p, compute);
+            if bind_same() != 0 {
+                self.remember_bind(list, p, compute, done);
+            }
+            done
+        };
+        if defer_sync_after_bind && done {
+            // `bind_rest` just ran `ensure_state` transitions, retiring any pending
+            // `UAV -> SRV/RTV/COPY` barriers already satisfied by a D3D12 transition.
+            // Now emit any remaining conflicting targeted/global barriers right before
+            // the action command executes.
+            if compute {
+                if crate::host::hazard::defer_dispatch_barriers_active()
+                    && crate::host::narrow::kept()
+                    && list.list.needs_upcoming(fetch)
+                {
+                    let summary = self.collect_compute_upcoming(p, indirect_bufs);
+                    list.list.set_upcoming(summary);
+                }
+                if fetch {
+                    list.list.before_dispatch_indirect();
+                } else {
+                    list.list.before_dispatch();
+                }
+            } else {
+                list.list.before_draw(false, pipeline_writes_uav(p));
+            }
         }
         done
     }

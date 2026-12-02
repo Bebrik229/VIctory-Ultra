@@ -8160,6 +8160,91 @@ pub(crate) fn overlapping_host_buffers(
     Some(len)
 }
 
+/// Distinct `Shadow.buffer` handles overlapping `[start, end)` together with each
+/// shadow's local byte interval `[local_start, local_end)` for subrange barrier tracking
+/// (`VICTORY_P8_SUBRANGE_SET` / `VICTORY_P8_DEFER_BUF`).
+pub(crate) fn overlapping_host_buffers_with_ranges(
+    start: u64,
+    end: u64,
+    out: &mut [Option<(ID3D12Resource, u64, u64)>],
+) -> Option<usize> {
+    use windows::core::Interface;
+    for slot in out.iter_mut() {
+        *slot = None;
+    }
+    if start >= end {
+        return Some(0);
+    }
+    let mut len = 0usize;
+    let mut push = |shadow: &Shadow| -> bool {
+        let s_end = shadow.start.saturating_add(shadow.len);
+        let lo = start.max(shadow.start);
+        let hi = end.min(s_end);
+        if lo >= hi {
+            return true;
+        }
+        let local_start = lo - shadow.start;
+        let local_end = hi - shadow.start;
+        let raw = shadow.buffer.as_raw();
+        if let Some(Some((_, a, b))) = out[..len]
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(r, _, _)| r.as_raw() == raw))
+        {
+            *a = (*a).min(local_start);
+            *b = (*b).max(local_end);
+            return true;
+        }
+        if len >= out.len() {
+            return false;
+        }
+        out[len] = Some((shadow.buffer.clone(), local_start, local_end));
+        len += 1;
+        true
+    };
+    {
+        let map = buffers_read();
+        let floor = start.saturating_sub(MAX_BUFFER_LEN.load(Ordering::Relaxed));
+        for (_, entry) in map.range((floor, 0)..(end, 0)) {
+            if entry.end > start
+                && let Some(shadow) = &entry.shadow
+                && !push(shadow)
+            {
+                for slot in out[..len].iter_mut() {
+                    *slot = None;
+                }
+                return None;
+            }
+        }
+    }
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if !loose.is_empty() {
+            let floor = start.saturating_sub(WINDOW);
+            for (&(w_start, w_len), shadow) in loose.range((floor, 0)..(end, 0)) {
+                if !shadow.read_only && w_start.saturating_add(w_len) > start && !push(shadow) {
+                    for slot in out[..len].iter_mut() {
+                        *slot = None;
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+    if OWN_MADE.load(Ordering::Relaxed) != 0
+        && let Some(exact) = &EXACT.lock().unwrap_or_else(|e| e.into_inner()).1
+    {
+        for (&(e_start, e_len), (shadow, _, _)) in exact {
+            if e_start < end && e_start.saturating_add(e_len) > start && !push(shadow) {
+                for slot in out[..len].iter_mut() {
+                    *slot = None;
+                }
+                return None;
+            }
+        }
+    }
+    Some(len)
+}
+
 /// Distinct `Shadow.buffer` raw pointers (`as_raw() as usize`) overlapping `[start, end)`
 /// without COM `AddRef`/`Release` traffic (for `HazardState` named-buffer latching).
 pub(crate) fn overlapping_host_buffer_raws(

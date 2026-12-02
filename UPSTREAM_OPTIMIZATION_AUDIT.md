@@ -652,6 +652,28 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - **Memory Headroom:** `shared_used_mb` **`4,670 -> 3,918 MB` (`-752 MB`)**, `vram_used_mb` **`9,545 -> 9,058 MB` (`-487 MB`)**.
   - **Clear Bottleneck Transition:** With GPU now **96–98% saturated** (`idle_behind = 0.81 ms`), advancing from ~29–30 FPS toward 40–60 FPS native 1440p requires **Phase 8** (eliminating 354 global barriers/f + redundant buffer barriers) and **Phase 9** (adaptive VRAM residency eliminating ~7 GB/s PCIe RX from `LOOSE` windows).
 
+---
+
+## 22. Phase 8 (2026-12-02) — Explicit Dependency-Driven Barrier Architecture (P5c Recovery & White-Screen Resolution)
+
+### Root Cause of Previous P5c White-Screen Regression & Architectural Fix
+- **Root causes eliminated:**
+  1. **Cross-list `ElidedEmpty` hazard:** `HazardState::prior_list_dirty` stays `true` on every list start/cut until an intra-list barrier flushes prior-list writes; `can_elide_empty` also checks `had_uav_draw`, `had_graphics_draw`, and `active_reads`/`active_writes`, and `HostList::close()` calls `before_close()` to flush all pending targeted barriers before `Close()`.
+  2. **Bindless/aliased texture `UAV -> SRV` barrier loss:** Rather than blindly eliding texture `UAV -> SRV` barriers (which breaks bindless `ResourceDescriptorHeap` readers that never call `ensure_state`) or escalating all texture barriers into global barriers, `VICTORY_P8_TEX_TARGETED` defers resolved UAV-capable host textures (`primary`, `plane`, `alias_primary`, `alias_plane` via `resource::uav_hazard_texture_resources`) into `HazardState::pending_tex`. Moving `before_dispatch`/`before_draw` after `bind_rest` (`draw.rs`) lets `ensure_state` / `HostList::transition` retire ONLY textures that actually transitioned out of `UAV` (`on_texture_transitioned`), while keeping targeted UAV barriers for bindless and `UAV -> UAV` accesses.
+  3. **Subrange & unsized view soundness:** `ResourceSet` tracks exact `[start, end)` byte intervals (`VICTORY_P8_SUBRANGE_SET`, coalescing overlapping intervals on overflow before going opaque), `draw.rs::collect_compute_upcoming` feeds exact `[offset, offset+len)` for `View::Constant` / `buffer_copy` / UAV `counter` buffers and conservative `[offset, u64::MAX)` for unsized `Root::View` bindings, and `shadow::overlapping_host_buffers_with_ranges` maps title ranges into each overlapping `Shadow`'s local byte interval while emitting resource-level `D3D12_BUFFER_BARRIER`s (`Offset=0, Size=u64::MAX`) on conflict.
+
+### Independently Controlled Switches (All Verified Lossless, Default ON unless `"0"`)
+- `VICTORY_P8_SUBRANGE_SET`, `VICTORY_P8_DEFER_BUF`, `VICTORY_P8_SYNC_COPY_ELIDE`, `VICTORY_P8_TEX_TARGETED`, `VICTORY_P8_TEX_UAV_ELIDE`, `VICTORY_P8_UAV_SPLIT`, `VICTORY_P8_ELIDE_EMPTY` (`host/hazard.rs`, `host/rec.rs`, `list.rs`, `draw.rs`, `shadow.rs`, `resource.rs`, `host.rs`).
+
+### Verification & Empirical RTX 5070 GPU Barrier Cost (`cache-p9a`, `q=0`, `exit=0`, `rustc_max=0`, ALL PNGs visually verified 100% lossless)
+- **Unit & Hardware GPU Adversarial Tests:** **28/28 passed, 0 failed** (`host::hazard` including `p8_subrange_disjoint_overlap_unsized_and_overflow_coalesce`, `p8_elide_empty_respects_prior_list_dirty_and_graphics_draws`, and real RTX 5070 D3D12 hardware test `p8_gpu_adversarial_overlapping_and_non_overlapping_barriers`, plus `host::narrow`, `list::tests`, `list::thin`, `shadow::parts`).
+- **Live Native 1440p Measurements (`p8-all-diag` PNG `1,777,203 B` & `p8-v2-diag` PNG `1,781,024 B`, both 100% lossless, zero white screen):**
+  - **Global barriers:** **`354 -> 99–102/frame` (`-71.8%`)**; `PENDING` global barriers **`284 -> 16/frame` (`-94.4%`)** (remaining `83–85/f` are list-start `OWED_ONLY` scopes).
+  - **Redundant texture UAV barriers retired by `ensure_state` transitions (`trans_elide`):** **`197–200/frame` (`574 -> 374`, `-35%`)**.
+  - **Buffer barriers reduced:** **`81–84/frame` coalesced** + **`55–59/frame` pure `SYNC_COPY` elided**.
+  - **Measured GPU Barrier Cost (honest result):** Cutting `~590` redundant/global barriers per frame yielded `~0.0–0.75 ms` net on RTX 5070 (`p8-all-diag`: `29.39 fps`, `p50 33.18 ms`, `submit.joined 18.74–19.92 ms`; `p8-v2-diag`: `28.70 fps`, `p50 34.09 ms` with heavy parking-lot traffic) — proving the earlier `4.1 ms` `VICTORY_BARRIER_TEST=groups` diagnostic figure was NOT recoverable barrier overhead (that test broke rendering dependencies) and confirming **PCIe/sysmem bandwidth (`~3.9 GB` `LOOSE` windows in shared RAM -> Phase 9)** is the dominant remaining GPU bottleneck on RTX 5070.
+
+
 
 
 
