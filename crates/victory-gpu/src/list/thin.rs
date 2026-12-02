@@ -138,13 +138,19 @@ impl Front {
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
-        let schedule = {
+        let (schedule, urgent) = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
-            !std::mem::replace(&mut inner.scheduled, true)
+            let urgent = recording.priority.load(Acquire);
+            if !inner.active && !inner.queued {
+                inner.queued = true;
+                (true, urgent)
+            } else {
+                (false, urgent)
+            }
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            held(&READY).push(recording.clone(), urgent);
             WORK.notify_one();
         }
     }
@@ -159,10 +165,50 @@ impl Front {
     }
 }
 
+/// Two-tier translation queue: recordings already submitted to `queue::behind`
+/// (or waited on synchronously) run strictly ahead of unsubmitted speculative
+/// chunks so `victory-submit` never stalls behind future lists.
+struct ReadyQueue {
+    urgent: VecDeque<Arc<Recording>>,
+    normal: VecDeque<Arc<Recording>>,
+}
+
+impl ReadyQueue {
+    const fn new() -> Self {
+        ReadyQueue {
+            urgent: VecDeque::new(),
+            normal: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, rec: Arc<Recording>, urgent: bool) {
+        if urgent {
+            self.urgent.push_back(rec);
+        } else {
+            self.normal.push_back(rec);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Arc<Recording>> {
+        self.urgent.pop_front().or_else(|| self.normal.pop_front())
+    }
+
+    /// Moves `rec` from `normal` to `urgent` if currently queued there.
+    fn promote(&mut self, rec: &Arc<Recording>) -> bool {
+        if let Some(pos) = self.normal.iter().position(|r| Arc::ptr_eq(r, rec)) {
+            if let Some(moved) = self.normal.remove(pos) {
+                self.urgent.push_back(moved);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
-/// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings with words to translate (submitted recordings prioritized first).
+static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -171,6 +217,15 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Cooperative `victory-submit` help stats since last frame line: `[chunks, us]`.
+static HELP_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether `victory-submit` cooperatively translates unclaimed recordings in
+/// its head blocking submission instead of sleeping (`VICTORY_THIN_HELP=0`: off).
+fn help_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_HELP").is_none_or(|v| v != "0"))
+}
 #[cfg(feature = "diagnostics")]
 static THIN_OP_NS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 #[cfg(feature = "diagnostics")]
@@ -244,6 +299,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Submitted to `queue::behind` or waited on by `for_external`: prioritize in `READY`.
+    priority: AtomicBool,
 }
 
 #[derive(Default)]
@@ -251,8 +308,10 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
-    /// It is among [`READY`] or being translated.
-    scheduled: bool,
+    /// An `Arc<Recording>` is currently queued inside [`READY`].
+    queued: bool,
+    /// A worker or cooperative helper is actively translating chunks right now.
+    active: bool,
     /// The title needs the open back list for a synchronous host API call.
     waiting_for_back: bool,
     /// The list of ours (0: none yet).
@@ -269,6 +328,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            priority: AtomicBool::new(false),
         }
     }
 
@@ -289,13 +349,13 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Translates all pending chunks while caller holds `inner.active == true`.
+    fn drain_active(&self, helper: bool) {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
+                    inner.active = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
@@ -312,8 +372,13 @@ impl Recording {
             };
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let us = began.elapsed().as_micros() as u64;
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add(us, Relaxed);
+            if helper {
+                HELP_STATS[0].fetch_add(1, Relaxed);
+                HELP_STATS[1].fetch_add(us, Relaxed);
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -327,6 +392,38 @@ impl Recording {
                 crate::queue::line_moved();
             }
         }
+    }
+
+    /// Worker entry point after popping this recording from [`READY`].
+    fn run(&self) {
+        {
+            let mut inner = held(&self.inner);
+            inner.queued = false;
+            if inner.active || inner.chunks.is_empty() {
+                return;
+            }
+            inner.active = true;
+        }
+        self.drain_active(false);
+    }
+
+    /// Cooperatively steals and translates this recording when `victory-submit`
+    /// is blocked on it and no worker has claimed it yet. Returns `true` if work
+    /// was performed; never blocks waiting on another active worker.
+    pub(crate) fn try_help(&self) -> bool {
+        if !help_enabled() || self.done() {
+            return false;
+        }
+        {
+            let mut inner = held(&self.inner);
+            if inner.active || inner.chunks.is_empty() {
+                return false;
+            }
+            inner.active = true;
+        }
+        self.drain_active(true);
+        crate::host::flush_retired();
+        true
     }
 }
 
@@ -355,16 +452,15 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A list of ours, closed (`host: None` until its `RESET` acquires an
+/// already-open list from [`super::fresh_list`]).
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_back(kind)).cast_const().cast()
 }
 
 fn default_thin_threads() -> usize {
@@ -389,7 +485,7 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match ready.pop() {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -410,7 +506,8 @@ fn start() {
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
-/// out).
+/// out). Promotes submitted recordings to the urgent queue ahead of unsubmitted
+/// speculative chunks.
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     lists
         .iter()
@@ -418,8 +515,17 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+            if let Some(rec) = &front.recording {
+                rec.priority.store(true, Release);
+            }
             front.close();
             front.submitted = true;
+            if let Some(rec) = &front.recording
+                && !rec.done()
+                && held(&READY).promote(rec)
+            {
+                WORK.notify_one();
+            }
             front.recording.clone()
         })
         .collect()
@@ -431,12 +537,16 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let help_chunks = HELP_STATS[0].swap(0, Relaxed) as f64 / frames;
+    let help_ms = HELP_STATS[1].swap(0, Relaxed) as f64 / 1000.0 / frames;
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces (submit-helped {:.1} in {:.2} ms); left in the middle {:.2}",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
+        help_chunks,
+        help_ms,
         s[3]
     );
     #[cfg(feature = "diagnostics")]
@@ -492,14 +602,20 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
+    if let Some(rec) = &front.recording {
+        rec.priority.store(true, Release);
+    }
     front.hand_over();
     let recording = front.recording.as_ref()?;
+    if held(&READY).promote(recording) {
+        WORK.notify_one();
+    }
     let mut inner = held(&recording.inner);
-    if inner.scheduled {
+    if inner.active || !inner.chunks.is_empty() {
         inner.waiting_for_back = true;
         inner = recording
             .moved
-            .wait_while(inner, |i| i.scheduled)
+            .wait_while(inner, |i| i.active || !i.chunks.is_empty())
             .unwrap_or_else(|e| e.into_inner());
         inner.waiting_for_back = false;
     }
@@ -1297,6 +1413,48 @@ mod tests {
             assert_eq!(c, 9);
             assert_eq!(unpack_barrier_groups_targeted(m_tag), Some((2, 3)));
             assert_eq!(wait_kind_from_bits(m_tag >> 24), kind);
+        }
+    }
+
+    #[test]
+    fn ready_queue_prioritizes_urgent_and_promotes_submitted_recordings() {
+        let mut q = ReadyQueue::new();
+        let r1 = Arc::new(Recording::new(0));
+        let r2 = Arc::new(Recording::new(0));
+        let r3 = Arc::new(Recording::new(0));
+
+        q.push(r1.clone(), false);
+        q.push(r2.clone(), false);
+        q.push(r3.clone(), true);
+
+        // Urgent recording pops ahead of normal ones.
+        assert!(Arc::ptr_eq(&q.pop().unwrap(), &r3));
+        // Promoting `r2` from `normal` moves it ahead of `r1`.
+        assert!(q.promote(&r2));
+        assert!(!q.promote(&r2));
+        assert!(Arc::ptr_eq(&q.pop().unwrap(), &r2));
+        assert!(Arc::ptr_eq(&q.pop().unwrap(), &r1));
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn recording_try_help_skips_active_or_empty_and_preserves_mutual_exclusion() {
+        let r = Arc::new(Recording::new(0));
+        // Empty recording: `try_help` returns false without touching `active`.
+        assert!(!r.try_help());
+        assert!(!held(&r.inner).active);
+
+        // Recording marked active by a worker: `try_help` refuses to run concurrently.
+        {
+            let mut inner = held(&r.inner);
+            inner.chunks.push_back(vec![CLOSE]);
+            inner.active = true;
+        }
+        assert!(!r.try_help());
+        {
+            let mut inner = held(&r.inner);
+            inner.active = false;
+            inner.chunks.clear();
         }
     }
 }

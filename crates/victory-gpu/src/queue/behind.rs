@@ -79,6 +79,12 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Cooperatively advances background work blocking `ask` (called outside
+    /// `Lane`'s mutex when `victory-submit` would otherwise sleep waiting for a
+    /// folded entry). Returns `true` if progress was made.
+    fn help_ask(_: &Self::Ask) -> bool {
+        false
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -313,6 +319,27 @@ impl<W: Work> Lane<W> {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    let blocking_ask = state
+                        .items
+                        .iter()
+                        .find(|e| e.what.folded() && e.what.ask().is_some_and(|ask| !W::met(&ask)))
+                        .and_then(|e| e.what.ask());
+                    if let Some(ask) = blocking_ask {
+                        // Cooperatively help translate an unclaimed recording in the
+                        // head blocking submission instead of sleeping idly on LP 14.
+                        drop(state);
+                        let helped = W::help_ask(&ask);
+                        state = self.lock();
+                        if helped {
+                            if state.asked != state.served {
+                                break;
+                            }
+                            continue;
+                        }
+                        if state.asked != state.served || state.items.is_empty() {
+                            continue;
+                        }
+                    }
                     let began = Instant::now();
                     let untranslated =
                         |e: &Entry<W>| e.what.folded() && e.what.ask().is_some_and(|ask| !W::met(&ask));
@@ -341,6 +368,7 @@ impl<W: Work> Lane<W> {
                 (state.asked, state.next)
             };
             self.look(limit);
+            crate::host::flush_retired();
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -353,11 +381,17 @@ impl<W: Work> Lane<W> {
         while self.step(limit) {}
     }
 
-    /// The parts of `entry`, which stands for them, in place `at`.
-    fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
-        let parts = entry.what.unfold();
-        state.runs -= runs;
+    /// Inserts already-unfolded `parts` (produced outside `self.lock()`) at `at`.
+    fn insert_unfolded(
+        state: &mut State<W>,
+        at: usize,
+        number: u64,
+        queue: usize,
+        was_run: usize,
+        mark: u64,
+        parts: Vec<W>,
+    ) {
+        state.runs -= was_run;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what, mark });
@@ -428,13 +462,15 @@ impl<W: Work> Lane<W> {
             self.lock().raise(entry.queue, later);
         }
         if entry.what.folded() {
-            // Its parts take its place: behind everything before it, before
-            // everything after it (they share its number; the first of them
-            // is found first).
+            // Unfold outside `self.lock()` while `state.running` keeps `entry.queue`
+            // serialized for `push_behind`; parts take its place behind everything
+            // before it and before everything after it.
+            let (number, queue, was_run, mark) = (entry.number, entry.queue, runs, entry.mark);
+            let parts = entry.what.unfold();
             let mut state = self.lock();
             state.running.clear();
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
+            let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
+            Self::insert_unfolded(&mut state, at, number, queue, was_run, mark, parts);
             drop(state);
             self.moved.notify_all();
             return true;
@@ -476,16 +512,25 @@ impl<W: Work> Lane<W> {
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
                 let q = next.queue;
+                if free {
+                    // Unfold outside `self.lock()` while `state.running` holds `q`.
+                    let (number, was_run, mark) = (next.number, usize::from(next.what.runs()), next.mark);
+                    let parts = next.what.unfold();
+                    let mut state = self.lock();
+                    if added_running {
+                        state.running.retain(|&r| r != q);
+                    }
+                    let insert_at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
+                    Self::insert_unfolded(&mut state, insert_at, number, q, was_run, mark, parts);
+                    blocked_queues.clear();
+                    continue;
+                }
                 let mut state = self.lock();
                 if added_running {
                     state.running.retain(|&r| r != q);
                 }
-                if free {
-                    Self::unfold(&mut state, at, next);
-                    blocked_queues.clear();
-                    continue;
-                }
-                state.items.insert(at, next);
+                let insert_at = state.items.iter().position(|e| e.number > next.number).unwrap_or(state.items.len());
+                state.items.insert(insert_at, next);
                 if cross_queue {
                     blocked_queues.insert(q);
                     continue;
@@ -626,6 +671,13 @@ impl Work for Job {
                 super::maps_aside::settled();
             }
             _ => {}
+        }
+    }
+
+    fn help_ask(ask: &Ask) -> bool {
+        match ask {
+            Ask::Lists(recordings) => recordings.iter().any(|r| r.try_help()),
+            _ => false,
         }
     }
 
@@ -933,6 +985,7 @@ fn started() -> bool {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("victory-submit");
             OURS.set(true);
+            crate::host::retire_in_batches();
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
                 // Nothing would ever be sent again, and the title's thread

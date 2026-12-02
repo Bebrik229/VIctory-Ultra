@@ -6624,12 +6624,22 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
+            static ALL_SLOTS: [u32; 256] = {
+                let mut a = [0u32; 256];
+                let mut i = 0;
+                while i < 256 {
+                    a[i] = i as u32;
+                    i += 1;
+                }
+                a
+            };
             let all: Vec<u32>;
             let ks: &[u32] = match named_need(group, n) {
                 Some(need) if table_named_only() == 1 => {
                     named_count(0, u64::from(n) - need.len() as u64);
                     need
                 }
+                _ if (n as usize) <= ALL_SLOTS.len() => &ALL_SLOTS[..n as usize],
                 _ => {
                     all = (0..n).collect();
                     &all
@@ -6735,11 +6745,15 @@ impl State {
             // its used-resource list names (descriptor arrays).
             for &k in ks {
                 let index = first + k;
+                let handle = table + u64::from(k) * 32;
+                let words = crate::descriptor::record_at(handle);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
+                // Skip `ListViews` lookup for `View::Constant` records which are
+                // never cached there (avoids a guaranteed map miss + double decode).
                 if list_views
                     && let Some(lv) = lv_opt.as_deref_mut()
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && let Some(words) = words.filter(|&w| !crate::descriptor::is_constant_record(w))
                     && let Some((wkey, mut listed, view)) = host.make_listed_with(
                         lv,
                         words,
@@ -6868,12 +6882,7 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                let handle = table + u64::from(k) * 32;
-                let words = crate::descriptor::record_at(handle);
-                let resolved_view = match words {
-                    Some(w_rec) => crate::descriptor::view_words(w_rec),
-                    None => crate::descriptor::view(handle),
-                };
+                let resolved_view = words.and_then(crate::descriptor::view_words);
                 match resolved_view {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the

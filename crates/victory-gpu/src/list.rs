@@ -571,17 +571,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it. Leaving `list.host = None` defers
+        // `fresh_list()` acquisition to `reset()` on the recording worker so
+        // `victory-submit` never performs a dummy `fresh.close()` + double `reset()`.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        fresh.set_title_kind(list.kind as u8);
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.host.take() else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -647,18 +642,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it. Leaving `list.host = None` defers
+        // `fresh_list()` acquisition to `reset()` on the recording worker so
+        // `victory-submit` never performs a dummy `fresh.close()` + double `reset()`.
         let (host, uploads, state) = unsafe {
-            fresh.set_title_kind((*list).kind as u8);
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.take() else {
                 continue;
             };
             let uploads =
@@ -759,8 +749,20 @@ fn new_list(
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    boxed_inner(kind, pipeline, thin, !thin)
+}
+
+/// A backing list for [`thin`]: starts with `host: None` so its first `RESET`
+/// acquires an already-open list from [`fresh_list`] without a dummy `Close()`
+/// + redundant `Reset()` pair.
+#[cfg(windows)]
+fn boxed_back(kind: u32) -> Box<List> {
+    boxed_inner(kind, std::ptr::null(), false, false)
+}
+
+fn boxed_inner(kind: u32, pipeline: This, thin: bool, make_host: bool) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = (thin, make_host);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -781,7 +783,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| make_host).and_then(|h| match h.new_list() {
             Ok(list) => {
                 list.set_title_kind(kind as u8);
                 Some(list)
@@ -864,18 +866,28 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // (a submission takes the parts it runs).
     #[cfg(windows)]
     {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
         list.pending_writes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(host) = list.host.as_ref() {
+            host.reset();
+        } else if let Some(fresh) = fresh_list() {
+            // `fresh_list()` already returns a clean, open `HostList` (either newly
+            // created or reset once during `recycle`/`recycle_landed`).
+            fresh.set_title_kind(list.kind as u8);
+            list.host = Some(fresh);
+        }
+        if list.host.is_some() {
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).reset(pipeline);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::recorded(started);
+        }
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;

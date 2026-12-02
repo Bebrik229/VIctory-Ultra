@@ -1896,6 +1896,14 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether `words` (already checked as `VIEW_TAG`) encodes a `View::Constant`.
+/// Lets `draw::State::build_slots` skip `ListViews` map lookup and duplicate
+/// `view_at` resolution for constant buffer views.
+#[inline]
+pub(crate) fn is_constant_record(words: [u32; 3]) -> bool {
+    (words[2] >> KIND_SHIFT) == CONSTANT
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
