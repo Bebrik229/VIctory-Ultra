@@ -272,12 +272,19 @@ impl Rec {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .before_dispatch(&self.narrow, wide, fetch);
-        if let hazard::DispatchStep::Emit { scope, owed_only } = step {
-            narrow::count(narrow::Count::AtDispatch);
-            if owed_only {
-                narrow::count(narrow::Count::OwedOnly);
+        match step {
+            hazard::DispatchStep::Emit { scope, owed_only } => {
+                narrow::count(narrow::Count::AtDispatch);
+                if owed_only {
+                    narrow::count(narrow::Count::OwedOnly);
+                }
+                self.record_wait(scope);
             }
-            self.record_wait(scope);
+            hazard::DispatchStep::EmitWarExec => {
+                narrow::count(narrow::Count::AtDispatch);
+                self.record_war_exec_wait();
+            }
+            hazard::DispatchStep::Deferred | hazard::DispatchStep::NoWait => {}
         }
     }
 
@@ -314,6 +321,26 @@ impl Rec {
             }
             self.record_wait(scope);
         }
+    }
+
+    fn record_war_exec_wait(&self) {
+        if let Some(list7) = &self.list7 {
+            let barrier = [narrow::global_war_exec()];
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: barrier.as_ptr(),
+                },
+            };
+            // SAFETY: open command list; `barrier` lives across the call.
+            unsafe { list7.Barrier(&[group]) };
+            return;
+        }
+        self.record_wait(narrow::Scope {
+            drawn: false,
+            after: narrow::COMPUTE,
+        });
     }
 
     fn record_wait(&self, scope: narrow::Scope) {

@@ -24,6 +24,18 @@ pub(crate) fn defer_dispatch_barriers_active() -> bool {
     })
 }
 
+/// Whether pure compute->compute Write-After-Read hazards emit an execution-only
+/// `NO_ACCESS -> NO_ACCESS` global barrier (default on unless
+/// `VICTORY_WAR_EXEC_BARRIER=0`), preserving any un-flushed `latched_writes`
+/// for later RAW/WAW barriers without paying an L1/L2 UAV cache flush on WAR.
+#[inline]
+pub(crate) fn war_exec_only_active() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_WAR_EXEC_BARRIER").is_none_or(|v| v != "0")
+    })
+}
+
 /// Zero-allocation resource pointer set (`ID3D12Resource::as_raw() as usize`)
 /// backed by a 256-bit 2-hash Bloom filter and a 64-slot exact inline array,
 /// tracking buffer vs texture opacity independently (`bit 0`: `0` = buffer, `1` = texture).
@@ -259,6 +271,9 @@ pub(crate) enum DispatchStep {
         scope: narrow::Scope,
         owed_only: bool,
     },
+    /// Execution-only compute->compute barrier (`NO_ACCESS -> NO_ACCESS`) for
+    /// a pure Write-After-Read hazard with zero RAW/WAW conflict.
+    EmitWarExec,
 }
 
 /// Per-list hazard state owned by [`super::rec::Rec`].
@@ -408,6 +423,29 @@ impl HazardState {
                 count(Count::Deferred);
                 return DispatchStep::Deferred;
             }
+            if !raw_conflict
+                && !waw_conflict
+                && war_conflict
+                && !fetch
+                && !state.pending_drawn()
+                && war_exec_only_active()
+            {
+                // Execution-only barrier drains prior compute reads without flushing caches.
+                // Clear `latched_reads` (and `active_reads`, also drained); preserve
+                // `latched_writes` and `PENDING` if any prior write still needs a cache flush.
+                self.latched_reads = ResourceSet::empty();
+                self.active_reads = ResourceSet::empty();
+                if self.latched_writes.is_empty() {
+                    let (next, _) = state.before(narrow::Use::Dispatch { wide: false, fetch: false });
+                    if next != state {
+                        narrow_atomic.store(next.0, Relaxed);
+                    }
+                }
+                self.active_reads.merge(&b.reads);
+                self.active_writes.merge(&b.writes);
+                count(Count::WarExecOnly);
+                return DispatchStep::EmitWarExec;
+            }
             let via_opaque = b.reads.intersects_via_opaque(&self.latched_writes)
                 || b.writes.intersects_via_opaque(&self.latched_writes)
                 || b.writes.intersects_via_opaque(&self.latched_reads);
@@ -510,7 +548,7 @@ impl HazardState {
     }
 }
 
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Count {
@@ -520,6 +558,7 @@ pub(crate) enum Count {
     ComputeToCompute,
     ShadersToCompute,
     CastE5Targeted,
+    WarExecOnly,
 }
 
 #[inline]
@@ -535,11 +574,12 @@ pub(crate) fn line(frames: f64) {
     }
     tracing::info!(
         "dispatch hazard deferral per frame (VICTORY_DEFER_DISPATCH_BARRIERS: now {}): \
-         {:.0} deferred, {:.0} hazard flushes, {:.0} opaque flushes; \
+         {:.0} deferred, {:.0} war-exec-only, {:.0} hazard flushes, {:.0} opaque flushes; \
          dispatch scopes: compute->compute {:.0}, shaders->compute {:.0}; \
          cast_e5 targeted {:.0}",
         if defer_dispatch_barriers_active() { "on" } else { "off" },
         vals[Count::Deferred as usize],
+        vals[Count::WarExecOnly as usize],
         vals[Count::FlushHazard as usize],
         vals[Count::FlushOpaque as usize],
         vals[Count::ComputeToCompute as usize],
@@ -644,8 +684,37 @@ mod tests {
 
         haz.title_wait(&narrow, WaitKind::ComputeOnly);
 
-        // Dispatch B writes Buf1 -> WAR -> FLUSHED.
+        // Dispatch B writes Buf1 -> pure compute->compute WAR -> execution-only barrier (no cache flush).
         haz.set_upcoming(summary(&[], &[0x1000]));
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::EmitWarExec);
+        assert!(!narrow::State(narrow.load(Relaxed)).pending());
+
+        // RAR (Read-After-Read) on Buf2 must DEFER cleanly.
+        haz.set_upcoming(read_only_summary(&[0x2000], &[]));
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::NoWait);
+        haz.title_wait(&narrow, WaitKind::ComputeOnly);
+        haz.set_upcoming(read_only_summary(&[0x2000], &[]));
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
+    }
+
+    #[test]
+    fn war_exec_only_preserves_unflushed_latched_writes_for_later_raw() {
+        let narrow = AtomicU8::new(0);
+        let mut haz = HazardState::new_clean();
+
+        // Dispatch A reads Buf1 and writes Buf2.
+        haz.set_upcoming(read_only_summary(&[0x1000], &[0x2000]));
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::NoWait);
+        haz.title_wait(&narrow, WaitKind::ComputeOnly);
+
+        // Dispatch B writes Buf1 only -> pure WAR on Buf1, disjoint from Buf2 write.
+        // Must emit execution-only WAR barrier AND keep `PENDING` + `latched_writes={Buf2}`!
+        haz.set_upcoming(read_only_summary(&[], &[0x1000]));
+        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::EmitWarExec);
+        assert!(narrow::State(narrow.load(Relaxed)).pending());
+
+        // Dispatch C reads Buf2 -> RAW conflict with A's un-flushed write -> MUST emit full cache-flushing barrier!
+        haz.set_upcoming(read_only_summary(&[0x2000], &[]));
         assert_eq!(
             haz.before_dispatch(&narrow, false, false),
             DispatchStep::Emit {
@@ -656,13 +725,7 @@ mod tests {
                 owed_only: false,
             }
         );
-
-        // RAR (Read-After-Read) on Buf2 must DEFER cleanly.
-        haz.set_upcoming(read_only_summary(&[0x2000], &[]));
-        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::NoWait);
-        haz.title_wait(&narrow, WaitKind::ComputeOnly);
-        haz.set_upcoming(read_only_summary(&[0x2000], &[]));
-        assert_eq!(haz.before_dispatch(&narrow, false, false), DispatchStep::Deferred);
+        assert!(!narrow::State(narrow.load(Relaxed)).pending());
     }
 
     #[test]

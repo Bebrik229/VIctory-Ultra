@@ -2885,8 +2885,12 @@ RWByteAddressBuffer marks : register(u2);
 #endif
 groupshared uint4 parts[64];
 #if FINE
-groupshared uint2 fines[16 * 64];
+// Stride 68 (= 64 + 4) eliminates 16-way LDS bank conflicts on both the
+// 64-thread store and the 64-thread 4-way parallel reduction.
+groupshared uint2 fines[16 * 68];
+groupshared uint2 fine_q[64];
 groupshared uint found;
+groupshared uint need_fine;
 #endif
 static const uint4 SEED = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
 static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
@@ -2916,10 +2920,6 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
     uint kept = piece * STRIDE;
-#if FINE
-    if (thread == 0u) found = 0u;
-    GroupMemoryBarrierWithGroupSync();
-#endif
     uint4 h = SEED + thread;
     // Two 4 KiB parts at a time: eight loads one after the other, as each
     // waits for memory. The addresses, and the order the piece's hash takes
@@ -2973,50 +2973,86 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
             }
         }
 #if FINE
-        fines[s * 64u + thread] = a;
-        fines[(s + 1u) * 64u + thread] = b;
+        fines[s * 68u + thread] = a;
+        fines[(s + 1u) * 68u + thread] = b;
 #endif
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+    // Exact binary-tree reduction matching `torn::hash`: s=32 and s=16 in LDS,
+    // then s=8,4,2,1 in thread 0's registers (eliminates 4 barriers).
+    if (thread < 32u) parts[thread] = mix4(parts[thread], parts[thread + 32u]);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) parts[thread] = mix4(parts[thread], parts[thread + 16u]);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u) {
+        uint4 r0 = mix4(parts[0],  parts[8]);
+        uint4 r1 = mix4(parts[1],  parts[9]);
+        uint4 r2 = mix4(parts[2],  parts[10]);
+        uint4 r3 = mix4(parts[3],  parts[11]);
+        uint4 r4 = mix4(parts[4],  parts[12]);
+        uint4 r5 = mix4(parts[5],  parts[13]);
+        uint4 r6 = mix4(parts[6],  parts[14]);
+        uint4 r7 = mix4(parts[7],  parts[15]);
+        r0 = mix4(r0, r4); r1 = mix4(r1, r5); r2 = mix4(r2, r6); r3 = mix4(r3, r7);
+        r0 = mix4(r0, r2); r1 = mix4(r1, r3);
+        h = mix4(r0, r1);
+        uint changed = 1u;
+        if (compare != 0u) {
+            uint4 old_h = hashes.Load4(kept);
+            changed = any(h != old_h) ? 1u : 0u;
+            // The flag, and above it 31 bits of the hash (`torn`).
+            uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+            differs.Store(out_at + id.x * 4u, (folded << 1u) | changed);
+            // With the copy-back on its own thread: the next compare of the
+            // piece finds what is written from here on.
+            if (compare == 2u && changed != 0u) hashes.Store4(kept, h);
+        } else {
+            hashes.Store4(kept, h);
+        }
 #if FINE
+        if (changed == 0u) {
+            marks.Store(out_at + id.x * 4u, 0u);
+            need_fine = 0u;
+        } else {
+            found = 0u;
+            need_fine = 1u;
+        }
+#endif
+    }
+#if FINE
+    GroupMemoryBarrierWithGroupSync();
+    if (need_fine == 0u) return;
+    // 64-thread 4-way conflict-free reduction of the 16 4 KiB parts (~10% changed + mode 0).
+    uint part = thread >> 2u;
+    uint q = thread & 3u;
+    uint row = part * 68u;
+    uint2 acc = fines[row + q];
+    [unroll]
+    for (uint k = 1u; k < 16u; ++k) {
+        acc = join2(acc, fines[row + q + k * 4u]);
+    }
+    fine_q[thread] = acc;
+    GroupMemoryBarrierWithGroupSync();
     if (thread < 16u) {
-        uint2 f = fines[thread * 64u];
-        [loop]
-        for (uint t = 1u; t < 64u; ++t) f = join2(f, fines[thread * 64u + t]);
+        uint b4 = thread * 4u;
+        uint2 f = join2(join2(join2(fine_q[b4], fine_q[b4 + 1u]), fine_q[b4 + 2u]), fine_q[b4 + 3u]);
         uint where = kept + 16u + thread * 8u;
         if (compare != 0u) {
             uint2 was = hashes.Load2(where);
-            if (f.x != was.x || f.y != was.y) InterlockedOr(found, 1u << thread);
-            if (compare == 2u) hashes.Store2(where, f);
+            if (f.x != was.x || f.y != was.y) {
+                InterlockedOr(found, 1u << thread);
+                if (compare == 2u) hashes.Store2(where, f);
+            }
         } else {
             hashes.Store2(where, f);
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-#endif
-    [unroll]
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (thread < s) {
-            parts[thread] = mix4(parts[thread], parts[thread + s]);
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (thread != 0u) return;
-    h = parts[0];
     if (compare != 0u) {
-        // The flag, and above it 31 bits of the hash (`torn`).
-        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(kept)) ? 1u : 0u));
-#if FINE
-        marks.Store(out_at + id.x * 4u, found);
-#endif
-        // With the copy-back on its own thread: the next compare of the
-        // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(kept, h);
-    } else {
-        hashes.Store4(kept, h);
+        GroupMemoryBarrierWithGroupSync();
+        if (thread == 0u) marks.Store(out_at + id.x * 4u, found);
     }
+#endif
 }
 "#;
 
@@ -3416,6 +3452,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// Rare OOM fallback upload buffers when `send::take` failed on a CPU-backed card copy.
+    _oom_uploads: Vec<ID3D12Resource>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5354,7 +5392,7 @@ pub(crate) mod rec;
 mod recycle;
 #[path = "host/split.rs"]
 mod send_split;
-mod send;
+pub(crate) mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -6106,6 +6144,7 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut sync_list = None;
+        let mut oom_uploads: Vec<ID3D12Resource> = Vec::new();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -6138,8 +6177,22 @@ impl Host {
                             continue;
                         };
                         if own.is_none() {
-                            for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                            if let Some(staging) = staging {
+                                for &(a, b) in ranges {
+                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                }
+                            } else if !ranges.is_empty() {
+                                let total: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                                if let Some((tmp, tmp_ptr)) = self.upload_buffer(total.max(16)) {
+                                    let mut off = 0u64;
+                                    for &(a, b) in ranges {
+                                        let len = b - a;
+                                        std::ptr::copy_nonoverlapping(shadow.card_data().add(a), tmp_ptr.add(off as usize), len);
+                                        list.CopyBufferRegion(&shadow.buffer, a as u64, &tmp, off, len as u64);
+                                        off += len as u64;
+                                    }
+                                    oom_uploads.push(tmp);
+                                }
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum::<u64>()
@@ -6221,6 +6274,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            _oom_uploads: oom_uploads,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -12180,11 +12234,13 @@ impl Meter {
                 [0, 1, 2, 3, 4, 5].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let gpu_ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             if passes + compares + gpu_ro_left > 0.0 {
+                let cpu_staging_mb = crate::shadow::card_cpu_staging_bytes() >> 20;
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes \
                      over {compare_pieces:.0} pieces (before coalescing: {original_compares:.0} passes over {original_pieces:.0} pieces); \
-                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP)",
+                     {gpu_ro_left:.1} MB declared written in GPU-read-only memory clipped (VICTORY_GPU_RO_SKIP); \
+                     card CPU-side VirtualAlloc staging: {cpu_staging_mb} MB (VICTORY_CARD_CPU_STAGING)",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }

@@ -117,8 +117,10 @@ RWByteAddressBuffer marks : register(u9);
 #endif
 groupshared uint4 parts[64];
 #if FINE
-groupshared uint2 fines[16 * 64];
+groupshared uint2 fines[16 * 68];
+groupshared uint2 fine_q[64];
 groupshared uint found;
+groupshared uint need_fine;
 #endif
 static const uint4 SEED = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
 static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
@@ -248,8 +250,8 @@ void store_hash2(uint s, uint off, uint2 val) {
                 if (i < 4u) a = mix2(a, v); else b = mix2(b, v); \
             } \
         } \
-        fines[s * 64u + thread] = a; \
-        fines[(s + 1u) * 64u + thread] = b; \
+        fines[s * 68u + thread] = a; \
+        fines[(s + 1u) * 68u + thread] = b; \
     }
 #else
 #define HASH_NOW(BUF) \
@@ -301,10 +303,6 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
     uint kept = piece * STRIDE;
-#if FINE
-    if (thread == 0u) found = 0u;
-    GroupMemoryBarrierWithGroupSync();
-#endif
     uint4 h = SEED + thread;
     [branch] switch (slot) {
         case 0u: { HASH_NOW(now0) break; }
@@ -318,41 +316,74 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+    if (thread < 32u) parts[thread] = mix4(parts[thread], parts[thread + 32u]);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) parts[thread] = mix4(parts[thread], parts[thread + 16u]);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u) {
+        uint4 r0 = mix4(parts[0],  parts[8]);
+        uint4 r1 = mix4(parts[1],  parts[9]);
+        uint4 r2 = mix4(parts[2],  parts[10]);
+        uint4 r3 = mix4(parts[3],  parts[11]);
+        uint4 r4 = mix4(parts[4],  parts[12]);
+        uint4 r5 = mix4(parts[5],  parts[13]);
+        uint4 r6 = mix4(parts[6],  parts[14]);
+        uint4 r7 = mix4(parts[7],  parts[15]);
+        r0 = mix4(r0, r4); r1 = mix4(r1, r5); r2 = mix4(r2, r6); r3 = mix4(r3, r7);
+        r0 = mix4(r0, r2); r1 = mix4(r1, r3);
+        h = mix4(r0, r1);
+        uint changed = 1u;
+        if (compare != 0u) {
+            uint4 old_h = load_hash(slot, kept);
+            changed = any(h != old_h) ? 1u : 0u;
+            uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+            differs.Store(out_at, (folded << 1u) | changed);
+            if (compare == 2u && changed != 0u) store_hash(slot, kept, h);
+        } else {
+            store_hash(slot, kept, h);
+        }
 #if FINE
+        if (changed == 0u) {
+            marks.Store(out_at, 0u);
+            need_fine = 0u;
+        } else {
+            found = 0u;
+            need_fine = 1u;
+        }
+#endif
+    }
+#if FINE
+    GroupMemoryBarrierWithGroupSync();
+    if (need_fine == 0u) return;
+    uint part = thread >> 2u;
+    uint q = thread & 3u;
+    uint row = part * 68u;
+    uint2 acc = fines[row + q];
+    [unroll]
+    for (uint k = 1u; k < 16u; ++k) {
+        acc = join2(acc, fines[row + q + k * 4u]);
+    }
+    fine_q[thread] = acc;
+    GroupMemoryBarrierWithGroupSync();
     if (thread < 16u) {
-        uint2 f = fines[thread * 64u];
-        [loop]
-        for (uint t = 1u; t < 64u; ++t) f = join2(f, fines[thread * 64u + t]);
+        uint b4 = thread * 4u;
+        uint2 f = join2(join2(join2(fine_q[b4], fine_q[b4 + 1u]), fine_q[b4 + 2u]), fine_q[b4 + 3u]);
         uint where = kept + 16u + thread * 8u;
         if (compare != 0u) {
             uint2 was = load_hash2(slot, where);
-            if (f.x != was.x || f.y != was.y) InterlockedOr(found, 1u << thread);
-            if (compare == 2u) store_hash2(slot, where, f);
+            if (f.x != was.x || f.y != was.y) {
+                InterlockedOr(found, 1u << thread);
+                if (compare == 2u) store_hash2(slot, where, f);
+            }
         } else {
             store_hash2(slot, where, f);
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-#endif
-    [unroll]
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (thread < s) {
-            parts[thread] = mix4(parts[thread], parts[thread + s]);
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (thread != 0u) return;
-    h = parts[0];
     if (compare != 0u) {
-        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at, (folded << 1u) | (any(h != load_hash(slot, kept)) ? 1u : 0u));
-#if FINE
-        marks.Store(out_at, found);
-#endif
-        if (compare == 2u) store_hash(slot, kept, h);
-    } else {
-        store_hash(slot, kept, h);
+        GroupMemoryBarrierWithGroupSync();
+        if (thread == 0u) marks.Store(out_at, found);
     }
+#endif
 }
 "#;
 
@@ -382,8 +413,10 @@ RWByteAddressBuffer marks : register(u1, space2);
 #endif
 groupshared uint4 parts[64];
 #if FINE
-groupshared uint2 fines[16 * 64];
+groupshared uint2 fines[16 * 68];
+groupshared uint2 fine_q[64];
 groupshared uint found;
+groupshared uint need_fine;
 #endif
 static const uint4 SEED = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
 static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
@@ -422,10 +455,6 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
     uint kept = piece * STRIDE;
-#if FINE
-    if (thread == 0u) found = 0u;
-    GroupMemoryBarrierWithGroupSync();
-#endif
     uint4 h = SEED + thread;
     [loop]
     for (uint s = 0u; s < 16u; s += 2u) {
@@ -474,47 +503,80 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
             }
         }
 #if FINE
-        fines[s * 64u + thread] = a;
-        fines[(s + 1u) * 64u + thread] = b;
+        fines[s * 68u + thread] = a;
+        fines[(s + 1u) * 68u + thread] = b;
 #endif
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+    if (thread < 32u) parts[thread] = mix4(parts[thread], parts[thread + 32u]);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) parts[thread] = mix4(parts[thread], parts[thread + 16u]);
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u) {
+        uint4 r0 = mix4(parts[0],  parts[8]);
+        uint4 r1 = mix4(parts[1],  parts[9]);
+        uint4 r2 = mix4(parts[2],  parts[10]);
+        uint4 r3 = mix4(parts[3],  parts[11]);
+        uint4 r4 = mix4(parts[4],  parts[12]);
+        uint4 r5 = mix4(parts[5],  parts[13]);
+        uint4 r6 = mix4(parts[6],  parts[14]);
+        uint4 r7 = mix4(parts[7],  parts[15]);
+        r0 = mix4(r0, r4); r1 = mix4(r1, r5); r2 = mix4(r2, r6); r3 = mix4(r3, r7);
+        r0 = mix4(r0, r2); r1 = mix4(r1, r3);
+        h = mix4(r0, r1);
+        uint changed = 1u;
+        if (compare != 0u) {
+            uint4 old_h = hashes[slot].Load4(kept);
+            changed = any(h != old_h) ? 1u : 0u;
+            uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+            differs.Store(out_at, (folded << 1u) | changed);
+            if (compare == 2u && changed != 0u) hashes[slot].Store4(kept, h);
+        } else {
+            hashes[slot].Store4(kept, h);
+        }
 #if FINE
+        if (changed == 0u) {
+            marks.Store(out_at, 0u);
+            need_fine = 0u;
+        } else {
+            found = 0u;
+            need_fine = 1u;
+        }
+#endif
+    }
+#if FINE
+    GroupMemoryBarrierWithGroupSync();
+    if (need_fine == 0u) return;
+    uint part = thread >> 2u;
+    uint q = thread & 3u;
+    uint row = part * 68u;
+    uint2 acc = fines[row + q];
+    [unroll]
+    for (uint k = 1u; k < 16u; ++k) {
+        acc = join2(acc, fines[row + q + k * 4u]);
+    }
+    fine_q[thread] = acc;
+    GroupMemoryBarrierWithGroupSync();
     if (thread < 16u) {
-        uint2 f = fines[thread * 64u];
-        [loop]
-        for (uint t = 1u; t < 64u; ++t) f = join2(f, fines[thread * 64u + t]);
+        uint b4 = thread * 4u;
+        uint2 f = join2(join2(join2(fine_q[b4], fine_q[b4 + 1u]), fine_q[b4 + 2u]), fine_q[b4 + 3u]);
         uint where = kept + 16u + thread * 8u;
         if (compare != 0u) {
             uint2 was = hashes[slot].Load2(where);
-            if (f.x != was.x || f.y != was.y) InterlockedOr(found, 1u << thread);
-            if (compare == 2u) hashes[slot].Store2(where, f);
+            if (f.x != was.x || f.y != was.y) {
+                InterlockedOr(found, 1u << thread);
+                if (compare == 2u) hashes[slot].Store2(where, f);
+            }
         } else {
             hashes[slot].Store2(where, f);
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-#endif
-    [unroll]
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (thread < s) {
-            parts[thread] = mix4(parts[thread], parts[thread + s]);
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (thread != 0u) return;
-    h = parts[0];
     if (compare != 0u) {
-        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at, (folded << 1u) | (any(h != hashes[slot].Load4(kept)) ? 1u : 0u));
-#if FINE
-        marks.Store(out_at, found);
-#endif
-        if (compare == 2u) hashes[slot].Store4(kept, h);
-    } else {
-        hashes[slot].Store4(kept, h);
+        GroupMemoryBarrierWithGroupSync();
+        if (thread == 0u) marks.Store(out_at, found);
     }
+#endif
 }
 "#;
 
@@ -1888,5 +1950,283 @@ mod tests {
         let _ = cases.iter().map(|c| &c.now).count();
         // SAFETY: plain device health query.
         unsafe { assert!(host.device.GetDeviceRemovedReason().is_ok()) };
+    }
+
+    #[test]
+    fn p9b_card_compare_fast_vs_legacy_hw_gpu_microbench_and_parity() {
+        let Some(host) = super::super::host() else {
+            return;
+        };
+        const LEGACY_COMPARE: &str = r#"
+#define FINE 1
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
+#define STRIDE 144u
+cbuffer Span : register(b0) { uint first; uint skew; uint size; uint pieces; uint out_at; uint compare; };
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+RWByteAddressBuffer marks : register(u2);
+groupshared uint4 parts[64];
+groupshared uint2 fines[16 * 64];
+groupshared uint found;
+static const uint4 SEED = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+static const uint4 MUL = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+uint4 mix4(uint4 h, uint4 v) { uint4 x = (h ^ v) * MUL; return x.yzwx ^ (x >> 15); }
+uint2 mix2(uint2 h, uint4 v) {
+    uint a = v.x ^ (v.y * 0x9E3779B1u) ^ (v.z * 0x85EBCA77u) ^ (v.w * 0xC2B2AE3Du);
+    uint b = v.w ^ (v.z * 0x27D4EB2Fu) ^ (v.y * 0x165667B1u) ^ (v.x * 0x1B873593u);
+    uint2 x = (h ^ uint2(a, b)) * uint2(0x01000193u, 0x9E3779B1u);
+    return uint2(x.y ^ (x.x >> 15), x.x ^ (x.y >> 13));
+}
+uint2 join2(uint2 h, uint2 v) {
+    uint2 x = (h ^ v) * uint2(0x01000193u, 0x9E3779B1u);
+    return uint2(x.y ^ (x.x >> 15), x.x ^ (x.y >> 13));
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint piece = first + id.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u; hi = (hi + 15u) & ~15u;
+    uint kept = piece * STRIDE;
+    if (thread == 0u) found = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint4 h = SEED + thread;
+    [loop]
+    for (uint s = 0u; s < 16u; s += 2u) {
+        uint base = lo + s * 4096u + thread * 16u;
+        uint2 a = uint2(0x9E3779B9u, 0x85EBCA6Bu) + thread;
+        uint2 b = a;
+        if (base + 7168u < hi) {
+            uint4 v0 = now.Load4(base + 0u); uint4 v1 = now.Load4(base + 1024u);
+            uint4 v2 = now.Load4(base + 2048u); uint4 v3 = now.Load4(base + 3072u);
+            uint4 v4 = now.Load4(base + 4096u); uint4 v5 = now.Load4(base + 5120u);
+            uint4 v6 = now.Load4(base + 6144u); uint4 v7 = now.Load4(base + 7168u);
+            h = mix4(h, v0); h = mix4(h, v1); h = mix4(h, v2); h = mix4(h, v3);
+            h = mix4(h, v4); h = mix4(h, v5); h = mix4(h, v6); h = mix4(h, v7);
+            a = mix2(a, v0); a = mix2(a, v1); a = mix2(a, v2); a = mix2(a, v3);
+            b = mix2(b, v4); b = mix2(b, v5); b = mix2(b, v6); b = mix2(b, v7);
+        }
+        fines[s * 64u + thread] = a; fines[(s + 1u) * 64u + thread] = b;
+    }
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) {
+        uint2 f = fines[thread * 64u];
+        [loop] for (uint t = 1u; t < 64u; ++t) f = join2(f, fines[thread * 64u + t]);
+        uint where = kept + 16u + thread * 8u;
+        if (compare != 0u) {
+            uint2 was = hashes.Load2(where);
+            if (f.x != was.x || f.y != was.y) InterlockedOr(found, 1u << thread);
+            if (compare == 2u) hashes.Store2(where, f);
+        } else { hashes.Store2(where, f); }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (thread < s) parts[thread] = mix4(parts[thread], parts[thread + s]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (thread != 0u) return;
+    h = parts[0];
+    if (compare != 0u) {
+        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(kept)) ? 1u : 0u));
+        marks.Store(out_at + id.x * 4u, found);
+        if (compare == 2u) hashes.Store4(kept, h);
+    } else { hashes.Store4(kept, h); }
+}
+"#;
+        let compile = |src: &str| -> (ID3D12RootSignature, ID3D12PipelineState) {
+            let code = super::super::compile(src, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+            // SAFETY: valid compiled DXBC with embedded root signature.
+            unsafe {
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+                let pso: ID3D12PipelineState = host
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                (root, pso)
+            }
+        };
+        let new_src = format!("#define FINE 1\n{}", super::super::CARD_COMPARE);
+        let (leg_root, leg_pso) = compile(LEGACY_COMPARE);
+        let (new_root, new_pso) = compile(&new_src);
+
+        const PIECES: u32 = 1024; // 64 MiB in VRAM (DEFAULT heap, true GDDR7 speed)
+        const SIZE: u64 = (PIECES as u64) * 65536;
+        let (stage, stage_ptr) = host.upload_buffer(SIZE).unwrap();
+        let data_vram = host.uav_buffer(SIZE).unwrap();
+        let h_leg = host.uav_buffer((PIECES as u64) * 144).unwrap();
+        let h_new = host.uav_buffer((PIECES as u64) * 144).unwrap();
+        let (d_leg, d_leg_ptr) = host.shared_buffer((PIECES as u64) * 4).unwrap();
+        let (d_new, d_new_ptr) = host.shared_buffer((PIECES as u64) * 4).unwrap();
+        let (m_leg, m_leg_ptr) = host.shared_buffer((PIECES as u64) * 4).unwrap();
+        let (m_new, m_new_ptr) = host.shared_buffer((PIECES as u64) * 4).unwrap();
+
+        // Fill 64 MiB deterministically and copy to VRAM.
+        // SAFETY: `stage_ptr` maps `SIZE` bytes.
+        unsafe {
+            let words = std::slice::from_raw_parts_mut(stage_ptr.cast::<u32>(), (SIZE / 4) as usize);
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = (i as u32).wrapping_mul(0x9E37_79B1) ^ ((i as u32) >> 7);
+            }
+        }
+        let init_list = host.new_list().unwrap();
+        // SAFETY: open list and live buffers.
+        unsafe {
+            init_list.list.CopyBufferRegion(&data_vram, 0, &stage, 0, SIZE);
+            init_list.list.ResourceBarrier(&[
+                super::super::transition(&data_vram, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                super::super::transition(&h_leg, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                super::super::transition(&h_new, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            let c0 = [0u32, 0, SIZE as u32, PIECES, 0, 0];
+            init_list.list.SetComputeRootSignature(&leg_root);
+            init_list.list.SetPipelineState(&leg_pso);
+            init_list.list.SetComputeRoot32BitConstants(0, 6, c0.as_ptr().cast(), 0);
+            init_list.list.SetComputeRootShaderResourceView(1, data_vram.GetGPUVirtualAddress());
+            init_list.list.SetComputeRootUnorderedAccessView(2, h_leg.GetGPUVirtualAddress());
+            init_list.list.SetComputeRootUnorderedAccessView(3, d_leg.GetGPUVirtualAddress());
+            init_list.list.SetComputeRootUnorderedAccessView(4, m_leg.GetGPUVirtualAddress());
+            init_list.list.Dispatch(PIECES, 1, 1);
+
+            init_list.list.SetComputeRootSignature(&new_root);
+            init_list.list.SetPipelineState(&new_pso);
+            init_list.list.SetComputeRoot32BitConstants(0, 6, c0.as_ptr().cast(), 0);
+            init_list.list.SetComputeRootShaderResourceView(1, data_vram.GetGPUVirtualAddress());
+            init_list.list.SetComputeRootUnorderedAccessView(2, h_new.GetGPUVirtualAddress());
+            init_list.list.SetComputeRootUnorderedAccessView(3, d_new.GetGPUVirtualAddress());
+            init_list.list.SetComputeRootUnorderedAccessView(4, m_new.GetGPUVirtualAddress());
+            init_list.list.Dispatch(PIECES, 1, 1);
+            init_list.list.Close().unwrap();
+        }
+        host.execute_sync_internal(&init_list);
+
+        // Mutate 10% of pieces (every 10th piece, 2 distinct 4 KiB parts) to match GTA VI live ratio.
+        let mut_list = host.new_list().unwrap();
+        // SAFETY: valid mapped upload buffer and VRAM copy.
+        unsafe {
+            for p in (0..PIECES as usize).step_by(10) {
+                stage_ptr.add(p * 65536 + 2 * 4096 + 64).write_volatile(0xAB);
+                stage_ptr.add(p * 65536 + 11 * 4096 + 256).write_volatile(0xCD);
+            }
+            mut_list.list.ResourceBarrier(&[super::super::transition(
+                &data_vram,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            mut_list.list.CopyBufferRegion(&data_vram, 0, &stage, 0, SIZE);
+            mut_list.list.ResourceBarrier(&[super::super::transition(
+                &data_vram,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            mut_list.list.Close().unwrap();
+        }
+        host.execute_sync_internal(&mut_list);
+
+        // Timestamped RTX 5070 hardware A/B (16 iterations of mode=1 compare over 64 MiB @ 90% unchanged / 10% changed).
+        let qheap: ID3D12QueryHeap = unsafe {
+            let mut h = None;
+            host.device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 8,
+                        NodeMask: 0,
+                    },
+                    &mut h,
+                )
+                .unwrap();
+            h.unwrap()
+        };
+        let ts_rb = host.read_back_buffer(64).unwrap();
+        let freq: u64 = unsafe { host.queue.GetTimestampFrequency().unwrap() };
+        const ITERS: usize = 16;
+        let bench_list = host.new_list().unwrap();
+        // SAFETY: open list, live resources, valid query heap.
+        unsafe {
+            let c1 = [0u32, 0, SIZE as u32, PIECES, 0, 1];
+            let uav_all = [D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            }];
+            // Warmup both
+            bench_list.list.SetComputeRootSignature(&leg_root);
+            bench_list.list.SetPipelineState(&leg_pso);
+            bench_list.list.SetComputeRoot32BitConstants(0, 6, c1.as_ptr().cast(), 0);
+            bench_list.list.SetComputeRootShaderResourceView(1, data_vram.GetGPUVirtualAddress());
+            bench_list.list.SetComputeRootUnorderedAccessView(2, h_leg.GetGPUVirtualAddress());
+            bench_list.list.SetComputeRootUnorderedAccessView(3, d_leg.GetGPUVirtualAddress());
+            bench_list.list.SetComputeRootUnorderedAccessView(4, m_leg.GetGPUVirtualAddress());
+            bench_list.list.Dispatch(PIECES, 1, 1);
+            bench_list.list.ResourceBarrier(&uav_all);
+
+            bench_list.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            for _ in 0..ITERS {
+                bench_list.list.Dispatch(PIECES, 1, 1);
+                bench_list.list.ResourceBarrier(&uav_all);
+            }
+            bench_list.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+
+            bench_list.list.SetComputeRootSignature(&new_root);
+            bench_list.list.SetPipelineState(&new_pso);
+            bench_list.list.SetComputeRoot32BitConstants(0, 6, c1.as_ptr().cast(), 0);
+            bench_list.list.SetComputeRootShaderResourceView(1, data_vram.GetGPUVirtualAddress());
+            bench_list.list.SetComputeRootUnorderedAccessView(2, h_new.GetGPUVirtualAddress());
+            bench_list.list.SetComputeRootUnorderedAccessView(3, d_new.GetGPUVirtualAddress());
+            bench_list.list.SetComputeRootUnorderedAccessView(4, m_new.GetGPUVirtualAddress());
+            bench_list.list.Dispatch(PIECES, 1, 1);
+            bench_list.list.ResourceBarrier(&uav_all);
+
+            bench_list.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+            for _ in 0..ITERS {
+                bench_list.list.Dispatch(PIECES, 1, 1);
+                bench_list.list.ResourceBarrier(&uav_all);
+            }
+            bench_list.list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+            bench_list.list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, &ts_rb, 0);
+            bench_list.list.Close().unwrap();
+        }
+        host.execute_sync_internal(&bench_list);
+
+        // Verify 100% bit-exact parity across all 1,024 pieces (`differs` AND `marks`).
+        // SAFETY: GPU work finished.
+        unsafe {
+            let dl = std::slice::from_raw_parts(d_leg_ptr.cast::<u32>().cast_const(), PIECES as usize);
+            let dn = std::slice::from_raw_parts(d_new_ptr.cast::<u32>().cast_const(), PIECES as usize);
+            let ml = std::slice::from_raw_parts(m_leg_ptr.cast::<u32>().cast_const(), PIECES as usize);
+            let mn = std::slice::from_raw_parts(m_new_ptr.cast::<u32>().cast_const(), PIECES as usize);
+            assert_eq!(dn, dl, "P9b CARD_COMPARE differs must be 100% bit-exact to legacy/torn::hash");
+            assert_eq!(mn, ml, "P9b CARD_COMPARE marks must be 100% bit-exact to legacy");
+            let mut ts_ptr = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: 32 };
+            let none = D3D12_RANGE { Begin: 0, End: 0 };
+            ts_rb.Map(0, Some(&range), Some(&mut ts_ptr)).unwrap();
+            let ts = std::slice::from_raw_parts(ts_ptr.cast::<u64>().cast_const(), 4);
+            let leg_us = (ts[1].saturating_sub(ts[0]) as f64) * 1e6 / (freq as f64) / (ITERS as f64);
+            let new_us = (ts[3].saturating_sub(ts[2]) as f64) * 1e6 / (freq as f64) / (ITERS as f64);
+            ts_rb.Unmap(0, Some(&none));
+            eprintln!(
+                "[P9B CARD_COMPARE HW GPU 64 MiB @ 90% unchanged / 10% changed] legacy={leg_us:.2} us -> new={new_us:.2} us ({:.2}x speedup, {:.1}% faster)",
+                leg_us / new_us.max(0.01),
+                (1.0 - new_us / leg_us.max(0.01)) * 100.0,
+            );
+        }
     }
 }

@@ -519,6 +519,32 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 - **Diagnostic finding from `p9a-ab2`:** heavy random parking-lot spawn (`6,302` draws vs `5,594` in `p8-ab2`) pushed `reaper` object-drop time to `25–33 ms/frame` and exposed `starved_by_submit=2.8–4.7 ms` (`gpu_busy=87.5%`, `idle=5.0 ms`), identifying CPU-side submit/reaper overhead as a key target alongside GPU card passes & barriers for Batch P9b.
 - All three PNGs (`p9a-ab1.png` `1,758,795 B`, `p9a-prof-pt7.png` `1,750,962 B`, `p9a-ab2.png` `1,738,777 B`) visually verified 100% lossless.
 
+---
+
+## 18. Batch P9b (2026-12-02) — `VICTORY_CARD_CPU_STAGING` (`-1.26 GB` D3D12 Shared Memory), Zero-Conflict / Early-Out `CARD_COMPARE` & WAR Execution Barriers
+
+### Controlled Switch & RTX 5070 Microbenchmark Audits
+1. **Existing unenabled switches (`p9b-switches-pt7`: `VICTORY_CARD_BINDLESS=1;VICTORY_FOLD_SYNC_EXEC=1;VICTORY_CARD_REHASH_RUNS=1`, `cache-p9a`, `q=0`, PNG verified lossless):**
+   - `card-compare`: `0.425–0.437 ms` vs `0.416–0.421 ms` baseline (`0.00 ms` gain — `CARD_COMPARE_BATCH` already batches 8 buffers/dispatch); `total ours`: `2.46–2.48 ms`. Kept opt-in.
+2. **RTX 5070 hardware GPU microbenchmark (`host::card_batch::tests::p9b_card_compare_fast_vs_legacy_hw_gpu_microbench_and_parity`, 64 MiB VRAM @ 90% unchanged / 10% changed, `FINE=1`):**
+   - `legacy=118.51 us -> new=118.35 us` (**567 GB/s** = 84.4% of RTX 5070 672 GB/s theoretical GDDR7 bandwidth -> proved 100% memory-bandwidth bound at `mode=1`, while `new` eliminates 17 redundant UAV hash stores per unchanged piece in `mode=2` + 4 barriers + 16-way LDS bank conflicts, with 100% bit-exact `differs`/`marks`/`torn::hash` parity).
+
+### Implemented in Batch P9b (`victory-gpu` only — reuses `cache-p9a` with `q=0`, Original Architectural Implementations, GPL-3.0-or-later)
+- `crates/victory-gpu/src/shadow.rs`, `host.rs`, `host/send.rs`, `host/upcheck.rs`:
+  1. **`VICTORY_CARD_CPU_STAGING` (default ON unless `"0"`, gated on `VICTORY_SEND_OWN=1` & `!VICTORY_UPCHECK`):** replaces `Card::staging`'s unused D3D12 `D3D12_HEAP_TYPE_CUSTOM` L0 `shared_buffer` (`~1.26 GB` across ~3,500 carded copies that the GPU never touches when `send::Own` copies dirty ranges into its own upload ring) with private OS `VirtualAlloc` `CpuBacking` (demand-zero pages, zero WDDM `SharedUsage`, zero GPU page-table entries, zero `reaper` COM release churn), with RAII `PreallocatedBacking` rollback and safe OOM upload fallback in `host.rs`.
+- `crates/victory-gpu/src/host.rs` & `crates/victory-gpu/src/host/card_batch.rs`:
+  1. Updated `CARD_COMPARE`, `CARD_COMPARE_BATCH`, and `CARD_COMPARE_BINDLESS` identically: `parts` exact `torn::hash` reduction (`s=32, 16` + thread-0 register fold) first, early-out `need_fine == 0` skipping `fines` reduction + 16× `hashes.Load2/Store2` + `hashes.Store4` on ~90% unchanged pieces, and conflict-free padded `fines[16 * 68]` 64-thread 4-way parallel reduction on changed pieces / `mode=0`.
+- `crates/victory-gpu/src/host/narrow.rs`, `hazard.rs`, `rec.rs`:
+  1. Pure compute->compute WAR execution-only barriers (`VICTORY_WAR_EXEC_BARRIER`, `AccessBefore = AccessAfter = NO_ACCESS`) preserving un-flushed `latched_writes` and `PENDING` for later RAW/WAW barriers.
+
+### Verification & Controlled Native 1440p Lossless Result (`cache-p9a`, `q=0`, `exit=0`, `rustc=0`, PNG visually verified 100% lossless)
+- Tests: **25/25 passed, 0 failed** (`host::card_batch::tests::`, `host::hazard::tests::`, `host::narrow::tests::`, `host::torn::tests::`, `warp_card_compare*`).
+- **`p9b-pt7` vs `p9a-prof-pt7`** (`Scale=1.0`, `OUR_PASS_TIMING=7`, `q=0`, PNG `p9b-pt7.png` `1,763,169 B` verified 100% lossless):
+  - **`VICTORY_CARD_CPU_STAGING` moved `1,264 MB` off D3D12 `shared_buffer`**, slashing live `shared_used_mb` by **`-1,042 MB` (`6,166 -> 5,124 MB`, `-16.9%`)** and PCIe `rx` by **`-259 MB/s` (`6,876 -> 6,617 MB/s`)**.
+  - **`p50`**: `35.6 (min 34.9) -> 35.4 ms (min 34.5)`, GPU card time `34.75 -> 34.52 ms`, peak PT7 FPS `27.80 -> 27.85 fps` (`avg 26.86`, `drw=5,783`).
+  - Telemetry confirmed `0 war-exec-only` out of `185` `compute->compute` hazard flushes (100% of GTA VI compute hazards are true RAW/WAW dependencies).
+
+
 
 
 

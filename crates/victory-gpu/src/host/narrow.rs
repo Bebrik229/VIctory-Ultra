@@ -93,6 +93,10 @@ impl State {
         self.has(PENDING)
     }
 
+    pub(crate) fn pending_drawn(self) -> bool {
+        self.has(PENDING_DRAWN)
+    }
+
     pub(crate) fn owed_fetch(self) -> bool {
         self.has(OWED_FETCH)
     }
@@ -317,6 +321,18 @@ pub(crate) fn global(scope: Scope) -> D3D12_GLOBAL_BARRIER {
         SyncAfter: sync_after,
         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         AccessAfter: access_after,
+    }
+}
+
+/// Execution-only compute->compute global barrier for pure Write-After-Read
+/// hazards: drains prior compute shader reads without flushing or invalidating
+/// GPU L1/L2 caches (`AccessBefore = AccessAfter = NO_ACCESS`).
+pub(crate) fn global_war_exec() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_NO_ACCESS,
     }
 }
 
