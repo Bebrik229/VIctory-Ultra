@@ -5178,8 +5178,6 @@ fn rebalance_card_windows_adaptive() {
     const EVERY_MS: u64 = 500;
     const COLD_IDLE_MS: u64 = 4_000;
     const COLD_IDLE_FRAMES: u64 = 60;
-    const STALE_UNPIN_IDLE_MS: u64 = 10_000;
-    const STALE_UNPIN_FRAMES: u64 = 180;
     const DWELL_MS: u64 = 10_000;
     const MIN_AGE_MS: u64 = 500;
     const HOT_IDLE_MS: u64 = 1_000;
@@ -5244,11 +5242,6 @@ fn rebalance_card_windows_adaptive() {
             let unref = crate::host::references(&s.buffer) == 1;
             if dwell_ok && unref && crate::host::long_ago(used, COLD_IDLE_MS, COLD_IDLE_FRAMES) {
                 cold.push((k, used, false));
-            } else if dwell_ok
-                && !unref
-                && crate::host::long_ago(used, STALE_UNPIN_IDLE_MS, STALE_UNPIN_FRAMES)
-            {
-                cold.push((k, used, true));
             } else if under_pressure && (dwell_ok || under_hard_pressure) {
                 pressure.push((k, used, !unref));
             }

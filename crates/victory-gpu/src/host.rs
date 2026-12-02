@@ -7827,7 +7827,18 @@ impl Host {
         let card_sync = card.as_ref().and_then(|c| c.sync.clone());
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
+        let mut placed_writes: Vec<multi_queue::BufferAccess> = Vec::new();
         for (shadow, at, bytes) in batch.placed.drain(..) {
+            if shadow.carded() && !bytes.is_empty() {
+                let span = shadow.card_run(at, at.saturating_add(bytes.len()));
+                if span.pieces > 0 {
+                    placed_writes.push(multi_queue::BufferAccess::write(
+                        std::sync::Arc::as_ptr(&shadow) as usize,
+                        u64::from(span.first),
+                        u64::from(span.first + span.pieces),
+                    ));
+                }
+            }
             shadow.placed_copy(at, &bytes);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -7858,6 +7869,7 @@ impl Host {
                 firsts,
                 parts,
                 take,
+                placed_writes,
                 flown,
                 heaps: heaps_synced,
                 heaps_on,
@@ -7907,7 +7919,7 @@ impl Host {
             let mut pending_async = None;
             let mut compute_fence = 0u64;
             if let Some(c) = card.as_mut() {
-                multi_queue::wait_direct_for_card_writes(self, &c.ranges);
+                multi_queue::wait_direct_for_card_writes(self, &c.ranges, &placed_writes);
                 if let Some(ac) = c.check_async.as_mut() {
                     compute_fence = multi_queue::allocate_compute_fence(self);
                     ac.token = multi_queue::EngineToken::compute(compute_fence);
@@ -7917,6 +7929,8 @@ impl Host {
                         std::mem::take(&mut ac.spans),
                     ));
                 }
+            } else if !placed_writes.is_empty() {
+                multi_queue::wait_direct_for_card_writes(self, &[], &placed_writes);
             }
             if let Some(ts) = crate::descriptor::flush_card_tables(&self.device, &self.fence, *submitted) {
                 lists.insert(0, Some(ts));
@@ -13306,6 +13320,7 @@ impl Host {
             return Some((buf, data, false));
         }
         if let Some((buf, data)) = crate::nvapi::create_window_buffer(&self.device, size) {
+            let _ = mapped(&self.device);
             MADE[4].fetch_add(1, Ordering::Relaxed);
             MADE[5].fetch_add(size, Ordering::Relaxed);
             return Some((buf, data, true));
@@ -13321,6 +13336,7 @@ impl Host {
             if !written
                 && let Some(made) = crate::nvapi::create_upload_buffer(&self.device, size)
             {
+                let _ = mapped(&self.device);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 return Some(made);

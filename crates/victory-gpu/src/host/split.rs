@@ -29,6 +29,7 @@ pub(super) struct Handoff {
     pub(super) firsts: Vec<usize>,
     pub(super) parts: Vec<usize>,
     pub(super) take: Option<CardTake>,
+    pub(super) placed_writes: Vec<multi_queue::BufferAccess>,
     pub(super) flown: bool,
     pub(super) heaps: crate::descriptor::SyncedHeaps,
     pub(super) heaps_on: bool,
@@ -188,7 +189,7 @@ impl Host {
         let mut pending_async_check = None;
         let mut compute_fence = 0u64;
         if let Some(card) = card.as_mut() {
-            multi_queue::wait_direct_for_card_writes(self, &card.ranges);
+            multi_queue::wait_direct_for_card_writes(self, &card.ranges, &h.placed_writes);
             if let Some(ac) = card.check_async.as_mut() {
                 compute_fence = multi_queue::allocate_compute_fence(self);
                 ac.token = multi_queue::EngineToken::compute(compute_fence);
@@ -198,6 +199,8 @@ impl Host {
                     std::mem::take(&mut ac.spans),
                 ));
             }
+        } else if !h.placed_writes.is_empty() {
+            multi_queue::wait_direct_for_card_writes(self, &[], &h.placed_writes);
         }
         if let Some(card) = card {
             let mut line = line();

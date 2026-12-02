@@ -942,6 +942,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             if kind == CpuBuffer::Upload
                 && let Some(heap) = crate::nvapi::create_upload_heap(device, BLOCK)
             {
+                let _ = crate::host::mapped(device);
                 return Some(heap);
             }
             let properties = match kind {

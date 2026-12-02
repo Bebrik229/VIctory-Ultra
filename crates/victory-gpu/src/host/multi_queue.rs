@@ -968,9 +968,14 @@ pub(super) fn wait_direct_for_card_sync(
 
 /// Ensures `Direct` waits for any still-in-flight `AsyncCompute` `CARD_COMPARE`
 /// overlapping the exact 64 KiB piece spans of `ranges` (declared + picked GPU
-/// writes) before the submission's shader lists execute on `Direct`.
-pub(super) fn wait_direct_for_card_writes(host: &Host, ranges: &[CardRange]) {
-    if ranges.is_empty() {
+/// writes) or `extra_writes` (`Step::Placed` copies into carded buffers) before
+/// the submission's shader lists execute on `Direct`.
+pub(super) fn wait_direct_for_card_writes(
+    host: &Host,
+    ranges: &[CardRange],
+    extra_writes: &[BufferAccess],
+) {
+    if ranges.is_empty() && extra_writes.is_empty() {
         return;
     }
     let Some(mq) = get_if_init() else {
@@ -984,17 +989,17 @@ pub(super) fn wait_direct_for_card_writes(host: &Host, ranges: &[CardRange]) {
         mq.direct_wait_compute(&host.queue, active_c);
         return;
     }
-    let ops: Vec<BufferAccess> = ranges
-        .iter()
-        .filter(|r| r.compared && r.span.pieces > 0)
-        .map(|r| {
-            BufferAccess::write(
+    let mut ops: Vec<BufferAccess> = Vec::with_capacity(ranges.len() + extra_writes.len());
+    for r in ranges {
+        if r.span.pieces > 0 {
+            ops.push(BufferAccess::write(
                 std::sync::Arc::as_ptr(&r.shadow) as usize,
                 u64::from(r.span.first),
                 u64::from(r.span.first + r.span.pieces),
-            )
-        })
-        .collect();
+            ));
+        }
+    }
+    ops.extend_from_slice(extra_writes);
     if ops.is_empty() {
         return;
     }
