@@ -524,8 +524,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
             | (u8::from(opt_waterfall_shape_on()) << 3)
             | (u8::from(one_d_wave_base_on()) << 4)
             | (u8::from(opt_interp_live_on()) << 5)
-            | (u8::from(opt_p11i_on()) << 6),
+            | (u8::from(opt_p11i_on()) << 6)
+            | (u8::from(opt_guard_liveness_on()) << 7),
     );
+    out.push(u8::from(opt_lds_batch_on()));
     out.extend_from_slice(&exchange_sites().to_le_bytes());
     if let Some(lay) = slot_remap_dyn_layout() {
         out.push(1);
@@ -760,6 +762,32 @@ pub fn opt_p11i_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P11I").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_OPT_GUARD_LIVENESS` (default on unless `0`): elides guarded-VGPR `select(g, new, old)`
+/// instructions where BDD path/overwrite liveness proves no lane outside `EXEC` (`!g`) can read
+/// the preserved old VGPR value before overwrite or exit (adapted from `trustno1-coder/darner`
+/// `keep_old.rs`, GPL-3.0-or-later).
+pub fn opt_guard_liveness_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_GUARD_LIVENESS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_GUARD_LIVENESS").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_LDS_BATCH` (default on unless `0`): coalesces consecutive Wave64->Wave32
+/// `split_lds` `GroupMemoryBarrierWithGroupSync` barriers into a single entry meeting when
+/// BDD guard analysis proves only lanes of one 32-lane half of each console wave execute the
+/// LDS run (adapted from `trustno1-coder/darner` `lds_batch.rs`, GPL-3.0-or-later).
+pub fn opt_lds_batch_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_LDS_BATCH.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_LDS_BATCH").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -786,6 +814,8 @@ thread_local! {
     pub(crate) static TEST_1D_WAVE_BASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_INTERP_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_OPT_P11I: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_GUARD_LIVENESS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_LDS_BATCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant

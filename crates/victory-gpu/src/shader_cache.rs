@@ -231,6 +231,16 @@ fn build() -> [u8; 32] {
         } else {
             b"VICTORY_OPT_P11I=0\0"
         });
+        bytes.extend_from_slice(if victory_shader::emit::opt_guard_liveness_on() {
+            b"VICTORY_OPT_GUARD_LIVENESS=1\0"
+        } else {
+            b"VICTORY_OPT_GUARD_LIVENESS=0\0"
+        });
+        bytes.extend_from_slice(if victory_shader::emit::opt_lds_batch_on() {
+            b"VICTORY_OPT_LDS_BATCH=1\0"
+        } else {
+            b"VICTORY_OPT_LDS_BATCH=0\0"
+        });
         bytes.extend_from_slice(b"VICTORY_EXCHANGE_SITES=");
         bytes.extend_from_slice(&victory_shader::emit::exchange_sites().to_le_bytes());
         bytes.push(0);

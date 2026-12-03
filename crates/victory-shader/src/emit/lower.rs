@@ -109,6 +109,17 @@ mod lower_opt;
 #[path = "mesh_opt.rs"]
 mod mesh_opt;
 
+#[path = "lower/minmax.rs"]
+mod minmax;
+
+#[path = "lower/keep_old.rs"]
+mod keep_old;
+
+#[path = "lower/lds_batch.rs"]
+mod lds_batch;
+#[cfg(test)]
+pub(super) use lds_batch::lower_with_test_check;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -553,6 +564,12 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// With `split_lds`: `(block, inst)` LDS accesses proven to execute only in one 32-lane
+    /// half of each console wave (`0` or `1`), and the active single-half run in the current block.
+    lds_one_half: HashMap<(usize, usize), u8>,
+    lds_half_run: Option<u8>,
+    /// Guarded VGPR writes whose preserved `!g` lane value no lane can read before overwrite.
+    free_writes: HashSet<Value>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -2158,6 +2175,12 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            lds_one_half: match x.native.io {
+                StageIo::Cs(cs) if split_lds => lds_batch::one_half(p, x.st, cs.threads),
+                _ => HashMap::new(),
+            },
+            lds_half_run: None,
+            free_writes: keep_old::free_writes(p, x.st),
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -3011,6 +3034,7 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             self.lds_last = None;
+            self.lds_half_run = None;
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 if self.twin.is_some() {
@@ -4612,28 +4636,6 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
-    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
-    /// the compare and select DXIL specifies gives either zero.
-    fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
-        let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::rdna::MAX_MIN != 0 {
-            return r;
-        }
-        let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
-        let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
-        let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
-    }
-
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,
@@ -4736,54 +4738,6 @@ impl<'a> Lower<'a> {
         let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
         let keep = self.s.m.bin(c, Bin::Or, full, is0);
         self.s.m.select(c, keep, r, t)
-    }
-
-    /// Whether an f32 value is NaN, tested in integer arithmetic so host
-    /// drivers (such as NVIDIA) do not fold `fcmp uno` away under fast-math.
-    fn is_nan_f32(&mut self, f: V) -> V {
-        let c = self.cur;
-        let bits = self.as_int(f);
-        let mask = self.s.m.i32(0x7FFF_FFFF);
-        let abs = self.s.m.bin(c, Bin::And, bits, mask);
-        let inf = self.s.m.i32(0x7F80_0000);
-        self.s.m.cmp(c, pred::IUGT, abs, inf)
-    }
-
-    /// The median of three. With a NaN among them the hardware gives the
-    /// minimum of the three instead (the host's minimum skips NaNs, so that
-    /// is the smallest number among them).
-    fn med3(&mut self, a: V, b: V, third: V) -> V {
-        let c = self.cur;
-        // Between two constants in order: the lower one for a NaN either way.
-        if host_rdna() & super::rdna::MED3 != 0 {
-            let k = [a, b, third].map(|x| self.s.m.float_k(x));
-            let ordered = match k {
-                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
-                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
-                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
-                _ => None,
-            };
-            if let Some((v, p, q, x, y)) = ordered
-                && !x.is_nan()
-                && !y.is_nan()
-                && x != y
-            {
-                let (low, high) = if x < y { (p, q) } else { (q, p) };
-                let t = self.binary(35, v, low);
-                return self.binary(36, t, high);
-            }
-        }
-        let lo = self.binary(36, a, b);
-        let hi = self.binary(35, a, b);
-        let t = self.binary(36, hi, third);
-        let median = self.binary(35, lo, t);
-        let least = self.binary(36, lo, third);
-        let nan_a = self.is_nan_f32(a);
-        let nan_b = self.is_nan_f32(b);
-        let nan_3 = self.is_nan_f32(third);
-        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
-        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
-        self.s.m.select(c, nan, least, median)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -5670,7 +5624,7 @@ impl<'a> Lower<'a> {
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
         let Some(new) = inst.write(reg) else { return };
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
+            (Some(g), Reg::V(_)) if !self.free_writes.contains(&new) => {
                 let old = match inst.read(reg).map(|o| self.i32_of(o)) {
                     Some(Ok(o)) => o,
                     // The validator refuses reads of undef.
@@ -5748,7 +5702,11 @@ impl<'a> Lower<'a> {
             self.nan_origin_count(x, guard, k, inst.machine.offset);
         }
         self.write(inst, Reg::V(reg), x, guard);
-        if guard.is_none()
+        let unguarded = guard.is_none()
+            || inst
+                .write(Reg::V(reg))
+                .is_some_and(|new| self.free_writes.contains(&new));
+        if unguarded
             && Self::sdwa_dst(inst).is_none()
             && let Some(new) = inst.write(Reg::V(reg))
         {
@@ -6798,11 +6756,22 @@ impl<'a> Lower<'a> {
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
-            // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let half = self.lds_one_half.get(&(b, i)).copied();
+            let write = !name.starts_with("ds_read");
+            if half.is_some() && half == self.lds_half_run {
+                if write || self.lds_last != Some(false) {
+                    let (mode, void) = (self.s.m.i32(8), self.s.t.void);
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                }
+            } else {
+                // the two host waves of a console wave meet before each LDS access (or once
+                // before a run of accesses only one half of the wave makes)
+                let mode = self.s.m.i32(meeting_mode());
+                let void = self.s.t.void;
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.lds_half_run = half;
+            }
+            self.lds_last = Some(write);
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
@@ -6819,6 +6788,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.lds_half_run = None;
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).

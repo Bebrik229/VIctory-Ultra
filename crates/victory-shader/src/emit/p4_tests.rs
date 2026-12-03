@@ -13,10 +13,10 @@ use super::bitcode::census::{take_calls, with_census};
 use super::container::SigElement;
 use super::{
     HostShader, MESH_PAYLOAD, SLOT_CODE_TABLE, TEST_LEGACY_SHORT, TEST_MS_EXCHANGE,
-    TEST_OPT_CBV_DYNAMIC_ROWS, TEST_OPT_DEAD_LDS_BARRIERS, TEST_OPT_MESH_COUNTS,
-    TEST_OPT_MESH_EXCHANGE, TEST_OPT_MESH_HOIST, TEST_OPT_MESH_UNIFORM, TEST_OPT_NARROW64_BITS,
-    TEST_OPT_NORM_FIRST_BIT, TEST_OPT_P6B, TEST_OPT_P7C, TEST_OPT_P11C,
-    lower, validator,
+    TEST_OPT_CBV_DYNAMIC_ROWS, TEST_OPT_DEAD_LDS_BARRIERS, TEST_OPT_GUARD_LIVENESS,
+    TEST_OPT_LDS_BATCH, TEST_OPT_MESH_COUNTS, TEST_OPT_MESH_EXCHANGE, TEST_OPT_MESH_HOIST,
+    TEST_OPT_MESH_UNIFORM, TEST_OPT_NARROW64_BITS, TEST_OPT_NORM_FIRST_BIT, TEST_OPT_P6B,
+    TEST_OPT_P7C, TEST_OPT_P11C, lower, validator,
 };
 use crate::fold::{Asm, Src, int, sgpr, vgpr};
 use crate::native::{
@@ -1158,4 +1158,165 @@ fn u12_lds_atomic_sub_and_negated_add_emit_single_block_wave_read_lane_first() {
             "negated_add={negated_add}: expected WaveReadLaneFirst(-1) multiply"
         );
     }
+}
+
+#[test]
+fn p12b_guard_liveness_elides_dead_old_select_and_keeps_live_select() {
+    let _wave = ScopedCell::set(&lower::TEST_HOST_WAVE, Some(32));
+    let (layout, used) = default_uav_layout();
+
+    // Case A: `v2` is written under an EXEC guard (`v0 == 0`), stored under the SAME guard,
+    // and then overwritten whole after restoring EXEC before storing again -> old `v2` in
+    // `!g` lanes is dead, so `VICTORY_OPT_GUARD_LIVENESS` drops its guard `select`.
+    let build_prog = |overwrite_after_restore: bool| {
+        let mut a = Asm::default();
+        a.sop1("s_mov_b32", 5, int(0));
+        a.words.extend(smem_load_x4(8, 4, 0));
+        a.vop3("v_add_nc_u32", 2, 0, &[vgpr(0), int(7)]); // initial v2
+        a.words.push(0x7D84_0080); // v_cmp_eq_u32 vcc, 0, v0 (32-lane: s_and_saveexec_b32 below)
+        a.words.push(0xBE8C_3C6A); // s_and_saveexec_b32 s12, vcc_lo
+        a.vop3("v_add_nc_u32", 2, 0, &[vgpr(0), int(42)]); // guarded write to v2
+        a.words.extend(mubuf_store_dword(2, 0, 8, false, 0)); // guarded store reading v2
+        a.words.push(0xBEFE_030C); // s_mov_b32 exec_lo, s12 (restore full EXEC)
+        if overwrite_after_restore {
+            a.vop3("v_add_nc_u32", 2, 0, &[vgpr(0), int(99)]); // full overwrite kills old `!g` lanes
+        }
+        a.words.extend(mubuf_store_dword(2, 0, 8, false, 4));
+        a.sopp("s_endpgm", 0);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: layout.clone(),
+            used: used.clone(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: a.words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    };
+
+    let dead_prog = build_prog(true);
+    let (_, _, total_off) = {
+        let _gl = ScopedCell::set(&TEST_OPT_GUARD_LIVENESS, Some(false));
+        lower_with_census(&dead_prog, Vec::new(), 0).expect("lower off")
+    };
+    let (_, _, total_on) = {
+        let _gl = ScopedCell::set(&TEST_OPT_GUARD_LIVENESS, Some(true));
+        lower_with_census(&dead_prog, Vec::new(), 0).expect("lower on")
+    };
+    assert!(
+        total_on < total_off,
+        "dead-old guarded VGPR write must emit fewer DXIL instructions ({total_on} vs {total_off})"
+    );
+
+    // Case B: `v2` is NOT overwritten after restoring EXEC, so `!g` lanes DO read the preserved
+    // initial `v2` (`v0 + 7`) at the second store -> `select` MUST be preserved!
+    let live_prog = build_prog(false);
+    let (low_off, _, live_total_off) = {
+        let _gl = ScopedCell::set(&TEST_OPT_GUARD_LIVENESS, Some(false));
+        lower_with_census(&live_prog, Vec::new(), 0).expect("live off")
+    };
+    let (low_on, _, live_total_on) = {
+        let _gl = ScopedCell::set(&TEST_OPT_GUARD_LIVENESS, Some(true));
+        lower_with_census(&live_prog, Vec::new(), 0).expect("live on")
+    };
+    assert_eq!(
+        live_total_on, live_total_off,
+        "live-old guarded VGPR write must preserve its guard select"
+    );
+    assert_eq!(low_on.dxil.len(), low_off.dxil.len());
+}
+
+#[test]
+fn p12b_lds_batch_coalesces_same_half_barriers_and_separates_opposite_halves() {
+    let _wave = ScopedCell::set(&lower::TEST_HOST_WAVE, Some(32));
+    let _dead = ScopedCell::set(&TEST_OPT_DEAD_LDS_BARRIERS, Some(false));
+    let (layout, used) = default_uav_layout();
+
+    // Wave64 group of 64 threads with LDS on a Wave32 host (`split_lds = true`):
+    // Three consecutive `ds_write_b32` under `v0 == 0` (half 0) followed by one `ds_read_b32`
+    // under full EXEC. With `OPT_LDS_BATCH=0`: 4 `GroupSync` barriers (`3` writes + `1` read).
+    // With `OPT_LDS_BATCH=1`: only 2 `GroupSync` barriers (`1` before the half-0 run + `1` before
+    // the full-wave read) plus 2 lightweight non-sync TGSM fences (`mode = 8`).
+    let build_lds_prog = |flip_middle_half: bool| {
+        let mut a = Asm::default();
+        a.sop1("s_mov_b32", 5, int(0));
+        a.words.extend(smem_load_x4(8, 4, 0));
+        a.vop1("v_mov_b32", 1, int(0));
+        a.vop3("v_add_nc_u32", 2, 0, &[vgpr(0), int(11)]);
+        a.words.push(0x7D84_0080); // v_cmp_eq_u32 vcc, 0, v0 (half 0)
+        a.words.push(0xBE8C_246A); // s_and_saveexec_b64 s[12:13], vcc
+        a.words.extend([0x36 << 26 | 0x0D << 18 | 0, 2 << 8 | 1]); // ds_write_b32 v1, v2 offset:0
+        if flip_middle_half {
+            a.words.push(0xBEFE_040C); // restore exec
+            a.words.push(0x7D84_00A0); // v_cmp_eq_u32 vcc, 32, v0 (inline const 32 = 128 + 32 = 0xA0 -> half 1!)
+            a.words.push(0xBE8C_246A); // s_and_saveexec_b64 s[12:13], vcc
+        }
+        a.words.extend([0x36 << 26 | 0x0D << 18 | 4, 2 << 8 | 1]); // ds_write_b32 v1, v2 offset:4
+        if flip_middle_half {
+            a.words.push(0xBEFE_040C);
+            a.words.push(0x7D84_0080); // back to half 0
+            a.words.push(0xBE8C_246A);
+        }
+        a.words.extend([0x36 << 26 | 0x0D << 18 | 8, 2 << 8 | 1]); // ds_write_b32 v1, v2 offset:8
+        a.words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+        a.words.extend([0x36 << 26 | 0x36 << 18 | 0, 3 << 24 | 1]); // ds_read_b32 v3, v1 offset:0
+        a.words.extend(mubuf_store_dword(3, 0, 8, false, 0));
+        a.sopp("s_endpgm", 0);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: layout.clone(),
+            used: used.clone(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (5 << 1), // 1 LDS granule (512 B)
+                threads: [64, 1, 1],
+            }),
+            code: a.words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    };
+
+    // Check `lds_batch::one_half` directly on both programs!
+    let same_prog = build_lds_prog(false);
+    let p_same = ir::build(&same_prog.code, true, same_prog.vgprs).unwrap();
+    let st_same = structure::structure(&p_same).unwrap();
+    let map_same = {
+        let _lb = ScopedCell::set(&TEST_OPT_LDS_BATCH, Some(true));
+        lower::lower_with_test_check(&same_prog, &p_same, &st_same)
+    };
+    assert_eq!(map_same.values().copied().collect::<std::collections::HashSet<_>>(), [0u8].into());
+    assert_eq!(map_same.len(), 3, "all 3 guarded ds_write_b32 must classify as half 0");
+    // Validate full DXIL emission with `OPT_LDS_BATCH=true` and `false`!
+    {
+        let _lb = ScopedCell::set(&TEST_OPT_LDS_BATCH, Some(true));
+        let (_, calls_on, _) = lower_with_census(&same_prog, Vec::new(), 0).expect("same_prog on");
+        assert!(calls_on.get("dx.op.barrier").copied().unwrap_or(0) >= 2);
+    }
+
+    let mixed_prog = build_lds_prog(true);
+    let p_mix = ir::build(&mixed_prog.code, true, mixed_prog.vgprs).unwrap();
+    let st_mix = structure::structure(&p_mix).unwrap();
+    let map_mix = {
+        let _lb = ScopedCell::set(&TEST_OPT_LDS_BATCH, Some(true));
+        lower::lower_with_test_check(&mixed_prog, &p_mix, &st_mix)
+    };
+    let mut halves: Vec<u8> = map_mix.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_values().collect();
+    assert_eq!(halves, vec![0, 1, 0], "alternating half-0 / half-1 / half-0 must distinguish halves");
+    let (_, calls_mix_on, _) = {
+        let _lb = ScopedCell::set(&TEST_OPT_LDS_BATCH, Some(true));
+        lower_with_census(&mixed_prog, Vec::new(), 0).expect("mixed on")
+    };
+    let (_, calls_mix_off, _) = {
+        let _lb = ScopedCell::set(&TEST_OPT_LDS_BATCH, Some(false));
+        lower_with_census(&mixed_prog, Vec::new(), 0).expect("mixed off")
+    };
+    assert_eq!(
+        calls_mix_on.get("dx.op.barrier"),
+        calls_mix_off.get("dx.op.barrier"),
+        "alternating halves must never coalesce across half boundaries"
+    );
+    halves.clear();
 }

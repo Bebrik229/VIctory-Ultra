@@ -1066,4 +1066,42 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 - **Unit & GPU PSO/FXC Tests:** `20/20` CPU unit tests (`sweeper::tests`, `reserve::tests`, `send::tests`, `residency::tests`, `commit_cut_steps_down`) + `8/8` GPU D3D12 PSO & FXC shader tests (`ambient::tests`: `keep`, `raise`, `raise_fast`, `hold`, `hold_indirect`) PASS on RTX 5070.
 - **Live Gameplay (`PID 44412`):** `submit thread` wait dropped to **`0.01–0.02 ms in 10 signals`**, `victory-resident-ahead` served **`10,583` pre-resident allocations (`3.19 s` moved off `victory-list-*`)**, VRAM held at **`9.4–9.7 / 10.7 GB` (`-800 MB` vs `10.48 GB` spill)**, and post-load native 1440p FPS reached **`34.2–39.0 FPS` (`25.6 ms/f`)** before P11J-v3 additionally eliminated the `victory-reaper` `64 MiB` block churn and daytime sky-probe washout.
 
+---
+
+## 36. Batch P12A + P12B — Shared-Grid Canopy AO, Lock-Free Placed-Block Remap Filter, `BelowNormal` Reaper Drops & Shader Guard-Liveness / Wave64 Half-LDS Batching (`TRANSLATOR_VERSION = 29`)
+
+### Batch P12A — Runtime Architecture (`c42b158d`, `crates/victory-gpu`)
+1. **Shared-Memory `9x9` Bilateral Canopy Grid in `RAISE_FAST` (`ambient.rs`):**
+   - Computing 8-tap `wide_r = 3.0 m` (`<= 192 px`) horizon occlusion per pixel across `3.0` full-screen `2560x1440` `ambient-resolve` passes/frame issued `88.5M` scattered L2-missing `depth.Load`s/frame (`+2 ms` `actGPU` in `p11j-v4-ab`).
+   - Replaced the per-pixel wide loop in `32x32` `RAISE_FAST` with `groupshared float4 gs_canopy[81]` + `groupshared float gs_canopy_nz[81]` (`9x9` 4-pixel grid populated by `gi < 81u` before `GroupMemoryBarrierWithGroupSync()`, cutting scattered wide depth loads by **`16.8x`**) followed by per-pixel depth + `dot(gn, n)^2` bilateral interpolation, preserving 100% of 12-tap per-pixel fine SSAO and sharp wall-floor creases.
+2. **Lock-Free `256 KiB` Placed-Block Presence Bitset (`descriptor/host.rs`):**
+   - Added `PLACED_BLOCK_BITS: [AtomicU64; 32_768]` (`256 KiB` static `.bss`, `256 KiB`/bit across a `512 GiB` non-aliasing modulo window) populated in `HostHeap::note_buffer` alongside `SPANNED` and queried lock-free (`Acquire`) in `remapped()`, `remapped_batch()`, and `page_written()`.
+   - Reduced `REMAPPED` lock traffic by **`16.3x`** (`2,283,247 -> 140,168` ranges, **`1,251,247 -> 0` dropped ranges** in `p12a-ab`).
+3. **`BelowNormal` Unordered Reaper Workers, Warm `UAV_SPARE` Floor & Cooperative Card-Rebalance Slices (`reaper.rs`, `host/uav_pool.rs`, `shadow.rs`):**
+   - Lowered unordered COM-release workers `victory-reaper-1..N` to `THREAD_PRIORITY_BELOW_NORMAL` (keeping worker `0` `HostList::recycle` at normal priority) so `AboveNormal` render/submit/relay threads are never preempted on 8-core CPUs (`back_ms`: **`7.77 -> 5.39 ms`**, `-30.6%`).
+   - Changed `uav_pool::maybe_window_trim()` to retain `UAV_SPARE_WARM_FLOOR` (`16 MiB`) at `88–94%` VRAM (`vram_high`), dropping to `0` only on `vram_critical` (`>= 95%`) or `critical_commit()`.
+   - Added `sweeper::slice` yield points between eviction, promotion, and invalidation phases in `rebalance_card_windows_adaptive()`.
+
+### Batch P12B — Shader Compiler (`TRANSLATOR_VERSION = 29`, `crates/victory-shader`, `crates/victory-gpu/src/shader_cache.rs`)
+1. **Modular `minmax.rs` Extraction (`crates/victory-shader/src/emit/lower/minmax.rs`, `lower.rs`):**
+   - Extracted `max_min`, `is_nan_f32`, and `med3` into child module `minmax.rs`, keeping `emit/lower.rs` at `653,883 B` (`< 655,360 B` cap).
+2. **Dead-Guard VGPR `select` & Bitcast Elision (`VICTORY_OPT_GUARD_LIVENESS`, default ON unless `"0"`, `emit/lower/keep_old.rs`, `lower.rs`):**
+   - Adapted from `trustno1-coder/darner` (`keep_old.rs`, GPL-3.0-or-later) with hardened `image_get_lod` implicit-derivative detection and explicit 32/64-bit destination verification. Uses ROBDD reachability + whole-register overwrite liveness (`free_writes`) to omit guarded `select(g, new, old)` in `Lower::write_placed` and preserve direct `f32` values in `Lower::write_f` whenever no `!g` lane can read the preserved old value.
+3. **Wave64 One-Half `split_lds` Barrier Batching (`VICTORY_OPT_LDS_BATCH`, default ON unless `"0"`, `emit/lower/lds_batch.rs`, `lower.rs`):**
+   - Adapted from `trustno1-coder/darner` (`lds_batch.rs`, GPL-3.0-or-later). Proves via ROBDD guard implication when consecutive `split_lds` accesses in `threads[0] % 64 == 0` Wave64 compute groups execute exclusively in one 32-lane half (`0..31` or `32..63`), replacing repeated full-group `GroupMemoryBarrierWithGroupSync` stalls within same-half runs with lightweight non-stalling TGSM compiler fences (`mode = 8`).
+
+### Verification, Full Cache Pre-Warm & Matched Native 1440p Results (`RTX 5070 12 GB + 7800X3D + 32 GB DDR5`)
+- **Exhaustive Test Suites:**
+  - `victory-shader --lib`: **`406/406` PASS, `0` failed** (incl. RTX 5070 hardware GPU parity suites `valu_tests`, `wave64_tests`, `permlane_tests`, `lds_sub_tests`, `waterfall_tests`, plus new `p12b_guard_liveness_*` and `p12b_lds_batch_*`).
+  - `25/25` hot GTA VI shaders `dxil.dll` **`VALID`**: **`-44,728 B`** compiled DXIL eliminated (`compute_922e1d0e`: `403,244 -> 378,168 B`, **`-25,076 B` / `-6.22%`**; #3 hot CS `compute_be6ce5d8`: `341,924 -> 322,328 B`, **`-19,596 B` / `-5.73%`**).
+  - `victory-gpu --lib`: `ambient::tests` `8/8` GPU/FXC PASS, `remap` `9/9` PASS, `placed_block_filter` `1/1` PASS, `uav_pool::tests` `3/3` PASS, `shader_cache::tests` `3/3` PASS.
+- **Full Pipeline Pre-Warm (`E:\victory-perf\cache-p12`):** **`4,098/4,098` pipelines warmed** (including city-driving pipelines), **`warm-bad.txt = 0 B`**, `not_stored = 0`; NVIDIA compiled PSO library `host-pipelines-sdk619.bin` shrank **`182.61 -> 170.67 MB` (`-11.94 MB`)** and `slow-pipelines.txt` shrank **`-21.2%`**.
+- **Matched Live Native `2560x1440` (`Scale=1.0`, `Settle=60`, `Measure=45`, `q=0`, `rustc_max=0`, `exit=0x00000000`, `p12b-ab.png` `ROI_PSNR 26.69 dB PASS` & `p12b-s60-ab.png` `ROI_PSNR 23.65 dB PASS`):**
+  - `p11j-v4-ab` (`P11J-v4`, `drw=6,064`) -> `p12b-s60-ab` (`P12A+P12B`, `drw=6,034`):
+    - **FPS:** **`32.11 -> 33.24 FPS` (`+1.13 FPS` / `+3.5%`, steady windows `33.8–34.0 FPS`)**.
+    - **Active GPU Time (`actGPU`):** **`29.81 -> 27.55 ms/f` (`-2.26 ms/f` / `-7.6%`)**.
+    - **CPU `prep` / `copy` / `tex` / `back`:** **`16.09 -> 14.83 ms` (`-1.26 ms`)** / **`6.52 -> 5.93 ms`** / **`0.78 -> 0.64 ms`** / **`7.77 -> 5.39 ms` (`-2.38 ms` / `-30.6%`)**.
+    - **Tail Latency:** **`p99 54.17 -> 53.77 ms`** (`49.6–49.9 ms` in steady windows; `-4.51 ms` vs `p11i-ab-B1`'s `58.28 ms`), `q = 0` (`0` runtime shader compiles).
+
+
 
