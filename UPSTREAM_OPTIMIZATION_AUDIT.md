@@ -1048,25 +1048,16 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 4. **Commit-Based Texture Admission & `VICTORY_TEXTURE_COMMIT_FLOOR_MB=4096` (`residency.rs`, `draw.rs`, `resource.rs`):** Added `residency::texture_pressured()` (commit-driven, decoupling `draw.rs` prefetch/catchup and `allow_staging_growth` from `physical <= 3 GiB`), restored `vram_keep_line(..., texture_line(budget))` for mapped textures under 32 GiB RAM, and ported `darner`'s `commit_cut_tick` (`256 MiB/s` max step-down below `4 GiB` commit).
 5. **Background Pre-Resident Reserve (`host/reserve.rs`, `VICTORY_RESIDENT_AHEAD=1`):** Ported `darner`'s 8-window adaptive `Lane` reserve on `BelowNormal` `victory-resident-ahead` (`256 KiB` / `4 MiB` upload scratch, `256 KiB` / `2 MiB` shared scratch, `64 KiB` UAV buffers) so `victory-list-*` avoids synchronous WDDM `MakeResident` / `mapped` paging stalls.
 6. **Table-Pinned Texture Eviction & Dead Render-Target Reclamation (`descriptor.rs`, `descriptor/host.rs`, `resource.rs`, `VICTORY_SLOT_EVICT=1`):** Ported `SLOT_REMAP`-aware `slots_showing`, `evictable_slots`, `evict_slots`, and `reclaim_dead_render_targets` (`skornuta/victory-memory-stack` `57fb136` + `trustno1-coder/darner`, GPL-3.0-or-later). Fixes the 52-minute 12 GiB VRAM saturation (`vram=10484/10668 MB`, `shared=5526 MB`, `tex_wait=10886` black barrels/roofs/driveways, `22–23 fps VRAM-SPILL`) where `SLOT_REMAP` (`title_cap=737,279`) held stale descriptor `ID3D12Resource` references (`references > 1`) forever while protecting 100% of bindless-only world props (`refs == 1 + slots.len()`).
-7. **Dusk Purple-Valley, Reflection Tile Streak & Indoor Fog Scrub (`ambient.rs`, `VICTORY_AMBIENT_CHROMA_SCRUB=1`):** Widened magenta/violet valley detection (`g < 0.78 * min(r, b)` and `b > 2.0 * g && b > r`) across `keep`, `raise`, and `hold`; blended `hold` reflections 80% toward directional estimate `around` to eliminate unbuilt-TLAS pink/purple warehouse floor/crate streaks; tuned launcher `VICTORY_AMBIENT=0.8`, `VICTORY_AMBIENT_AIR=0.8`, `VICTORY_AMBIENT_MARCH=0.6`, `VICTORY_RIPE_BLOCKS=0`, `VICTORY_TEXTURE_STAGE_MS=24`.
+7. **Dusk Purple-Valley, Reflection Tile Streak & Indoor Fog Scrub (`ambient.rs`, `VICTORY_AMBIENT_CHROMA_SCRUB=1`):** Widened magenta/violet valley detection (`g < 0.78 * min(r, b)` and `b > 2.0 * g && b > r`) across `keep`, `raise`, and `hold`; blended `hold` reflections 80% toward directional estimate `around` to eliminate unbuilt-TLAS pink/purple warehouse floor/crate streaks; tuned launcher `VICTORY_AMBIENT=0.8`, `VICTORY_AMBIENT_AIR=0.8`, `VICTORY_AMBIENT_MARCH=0.6`, `VICTORY_TEXTURE_STAGE_MS=24`.
+8. **Daytime Covered-Walkway Canopy Occlusion & Single-Bounce `SHARES` (`ambient.rs`, `VICTORY_AMBIENT_ONCE=1`):**
+   - Applied SSAO (`open`, `0.6 m` radius) + 8-tap wide `3.0 m` upper-hemisphere horizon occlusion (`dot(v, n)`, `sky_open = open * lerp(0.40, 1.0, canopy)`) directly onto existing unoccluded probe sky light `was *= sky_open` (and `top`) before `max(was, found * least)`, restoring contact shadows and roof-overhang shade in daytime (`media_1796262855757_5dca57ba.jpg`) without false-darkening flat open walls or silhouettes.
+   - Ported `trustno1-coder/darner`'s single-bounce `SHARES` (`ONCE_BOUNCE`, `CELL_BYTES = (2 * CELLS + 1 + 25 * CELLS) * 16`) so `keep()` weights `radiance[p]` by the title's own light share `share.x`, stopping `2.5x` multi-frame self-illumination washout on white clothing and walls.
+9. **32 GiB RAM Pool Block Retention & Fast Texture Catchup (`pool.rs`, `Play-P11I-Native-1440p.bat`):**
+   - Changed `pool::room()` from `residency::host_room_low()` (`physical_free < 8 GiB`, permanently `true` on 32 GiB RAM despite `46.3 GiB` free commit) to `critical_commit()` / `texture_pressured()`, retaining up to `2` spare `64 MiB` heap/buffer blocks on `limited_host_ram()` instead of destroying and recreating `64 MiB` WDDM blocks every second (`victory-reaper` `27–107 ms/frame` driver contention).
+   - Restored `VICTORY_RIPE_BLOCKS=2` (`32–64 MiB` texture pooling) and enabled `VICTORY_TEXTURE_CATCHUP=1` + `VICTORY_TEXSPK_PASS_MS=12` to drain initial `tex_wait` fast without black unloaded decals.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+### Verification & Live Native 1440p Observations (`cache-p11i`, `TRANSLATOR_VERSION = 28`, RTX 5070 12 GB + 32 GB DDR5)
+- **Unit & GPU PSO/FXC Tests:** `20/20` CPU unit tests (`sweeper::tests`, `reserve::tests`, `send::tests`, `residency::tests`, `commit_cut_steps_down`) + `8/8` GPU D3D12 PSO & FXC shader tests (`ambient::tests`: `keep`, `raise`, `raise_fast`, `hold`, `hold_indirect`) PASS on RTX 5070.
+- **Live Gameplay (`PID 44412`):** `submit thread` wait dropped to **`0.01–0.02 ms in 10 signals`**, `victory-resident-ahead` served **`10,583` pre-resident allocations (`3.19 s` moved off `victory-list-*`)**, VRAM held at **`9.4–9.7 / 10.7 GB` (`-800 MB` vs `10.48 GB` spill)**, and post-load native 1440p FPS reached **`34.2–39.0 FPS` (`25.6 ms/f`)** before P11J-v3 additionally eliminated the `victory-reaper` `64 MiB` block churn and daytime sky-probe washout.
 
 

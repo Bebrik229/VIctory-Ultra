@@ -414,6 +414,7 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#define SHARES (2 * CELLS + 1)
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -453,7 +454,12 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         if (c.g < 0.78 * min(c.r, c.b)) c = dot(c, LUMA).xxx;
-        sum += c / max(1.0, dot(c, LUMA) / 20.0);
+        c /= max(1.0, dot(c, LUMA) / 20.0);
+#ifdef ONCE_BOUNCE
+        float4 sh = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        if (sh.y > 0.0) c *= saturate(sh.x);
+#endif
+        sum += c;
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
@@ -704,6 +710,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
     float open = 1.0;
+    float sky_open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
@@ -718,6 +725,28 @@ void raise(uint3 at : SV_DispatchThreadID) {
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
+        // Wide multi-scale horizon occlusion (~3.0 m radius, upper-hemisphere biased)
+        // using pure surface-normal horizon (`dot(v, n)`) so roofs/awnings shade floors
+        // and walls underneath without false-darkening flat open walls or silhouettes.
+        const float wide_r = 3.0;
+        float wide_px = min(wide_r * size.y / (2.0 * tan_y * c.z), 192.0);
+        if (wide_px >= 4.0) {
+            float wsum = 0.0;
+            const int NW = 8;
+            for (int j = 0; j < NW; j++) {
+                float a = j * 2.399963 + noise * 6.2831853 + 1.1;
+                float2 dir2 = float2(cos(a), -abs(sin(a)) * 0.75 - 0.15);
+                float2 o = dir2 * (sqrt((j + 0.5) / NW) * wide_px);
+                float3 v = seen(p + int2(round(o)), size) - c;
+                float vv = dot(v, v);
+                float n_over = dot(v, n) - 0.008 * c.z - 0.02;
+                wsum += max(n_over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (wide_r * wide_r));
+            }
+            float canopy = saturate(1.0 - strength * 1.5 * wsum / NW);
+            sky_open = open * lerp(0.40, 1.0, canopy);
+        } else {
+            sky_open = open;
+        }
     }
     float3 found;
     if (constant > 0.0) {
@@ -744,18 +773,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
-    if (found.g < 0.78 * min(found.r, found.b)) found = dot(found, LUMA).xxx;
+    float3 base_est = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    base_est = any((asuint(base_est) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(base_est, 0.0);
+    if (base_est.g < 0.78 * min(base_est.r, base_est.b)) base_est = dot(base_est, LUMA).xxx;
+    found = base_est * open;
     float3 was = unpack(light[p]);
     was = any((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
     if (probe_garbage(was)) was = 0.0;
+    was *= sky_open;
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
-    float top = max(dot(found, LUMA) * bound, 1e-6);
+    float top = max(dot(base_est, LUMA) * bound * sky_open, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found * least);
     light[p] = pack(written);
+#ifdef ONCE_BOUNCE
+    float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
+    uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
+    uint2 sub_k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
+    uint2 sub_q = uint2((float2(cell) + (float2(sub_k) + 0.5) / 5.0) * size / float2(CX, CY));
+    if (sub_q.x == uint(p.x) && sub_q.y == uint(p.y)) {
+        float share = dot(was, LUMA) / max(dot(written, LUMA), 1e-6);
+        cells[SHARES + (cell.y * CX + cell.x) * 25 + sub_k.y * 5 + sub_k.x] = float4(share, 1.0, 0.0, 0.0);
+    }
+#endif
 }
 #endif
 "#;
@@ -778,8 +819,16 @@ fn chroma_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CHROMA_SCRUB").is_none_or(|v| v != "0"))
 }
 
+/// Single-bounce indirect estimate (`VICTORY_AMBIENT_ONCE=0` disables; on by default,
+/// ported from `trustno1-coder/darner`, GPL-3.0-or-later) preventing multi-frame
+/// self-illumination washout on white clothing, walls, and covered walkways.
+fn once_bounce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_none_or(|v| v != "0"))
+}
+
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -814,8 +863,9 @@ fn make(
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut indirect_root: Option<ID3D12RootSignature> = None;
     let scrub_def = if chroma_scrub() { "#define CHROMA_SCRUB 1\n" } else { "" };
+    let once_def = if once_bounce() { "#define ONCE_BOUNCE 1\n" } else { "" };
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("{scrub_def}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("{scrub_def}{once_def}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         let target_root = match part {
             "PLACE" | "GATHER" | "GATHER_WIDE" | "RAISE" => &mut resolve_root,
             s if s.starts_with("RAISE\n") => &mut resolve_root,

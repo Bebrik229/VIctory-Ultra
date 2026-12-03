@@ -53,19 +53,17 @@ fn dispose_evicted<B: 'static>(evicted: Vec<B>) {
 /// headroom is tight ([`crate::residency::host_room_low`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    let pressure = crate::residency::pressured();
-    let host_low = crate::residency::host_room_low();
-    let limit = if host_low {
+    let pressure = crate::residency::texture_pressured();
+    let critical = crate::residency::critical_commit();
+    let limit = if critical {
         0
+    } else if crate::residency::limited_host_ram() {
+        spares(memory, crate::host::keep_freed() && !pressure).min(2)
     } else {
         spares(memory, crate::host::keep_freed() && !pressure)
     };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
-    // A full pool can become idle while another subsystem needs the VRAM.
-    // A busy allocator observes the new limit on its next allocation or tick.
-    // Evicted heaps/buffers leave under the lock and are disposed via the
-    // reaper after unlocking so WDDM heap destruction never stalls callers.
     let evicted_textures = match TEXTURES.try_lock() {
         Ok(mut pool) => pool.reclaim(tick, limit, true),
         Err(_) => Vec::new(),
@@ -73,16 +71,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     dispose_evicted(evicted_textures);
     let evicted_staging = match STAGING.try_lock() {
         Ok(mut pool) => {
-            let staging_limit = if crate::residency::critical_commit() || host_low {
+            let staging_limit = if critical {
                 0
             } else if pressure {
                 1
             } else if crate::residency::limited_host_ram() {
-                // 32 GB of RAM or less: two (DoubleGhosty/cool_fox 2c7a83fd8, #150, GPL-3.0-or-later).
                 2
             } else {
-                // No more than its own count: `limit` is the card's (up to 4 GiB),
-                // and staging blocks are the PC's memory.
                 STAGING_KEPT.min(limit)
             };
             pool.reclaim(tick, staging_limit, true)
@@ -90,10 +85,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         Err(_) => Vec::new(),
     };
     dispose_evicted(evicted_staging);
-    let buffers_limit = if crate::residency::critical_commit() || host_low {
+    let buffers_limit = if critical {
         0
     } else if pressure {
         1
+    } else if crate::residency::limited_host_ram() {
+        2
     } else {
         BUFFERS_KEPT
     };
