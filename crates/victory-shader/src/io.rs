@@ -195,6 +195,19 @@ pub struct Io {
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+    raise_structured(p, native, None)
+}
+
+/// Raises the I/O of `p` with optional control-flow lane guards `st` so
+/// dead implicit VGPR old-destination reads (e.g. a temporary register
+/// written by `v_interp_p1ll_f16` and later overwritten unconditionally or
+/// only read under the overwriting instruction's exact guard) do not force
+/// hardware-interpolated pixel inputs into `Interp::Weighted` / `AttributeAtVertex`.
+pub fn raise_structured(
+    p: &Program,
+    native: &NativeProgram,
+    st: Option<&crate::structure::Structured>,
+) -> Result<Io, ShaderError> {
     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
         (
@@ -475,41 +488,385 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         .iter()
         .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
         .collect();
-    let mut used: std::collections::HashSet<_> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, blk)| {
-            blk.insts
-                .iter()
-                .enumerate()
-                .map(move |(i, inst)| ((b, i), inst))
-        })
-        .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
-        .collect();
-    loop {
-        let before = used.len();
-        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
-            if used.contains(&phi.value) {
-                used.extend(&phi.args);
+    let used: std::collections::HashSet<Value> = if crate::emit::opt_interp_live_on() {
+        live_non_folded_values(p, &folded, &defs, st)
+    } else {
+        let mut used: std::collections::HashSet<_> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, blk)| {
+                blk.insts
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, inst)| ((b, i), inst))
+            })
+            .filter(|(s, _)| !folded.contains(s))
+            .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
+            .collect();
+        loop {
+            let before = used.len();
+            for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+                if used.contains(&phi.value) {
+                    used.extend(&phi.args);
+                }
+            }
+            if used.len() == before {
+                break;
             }
         }
-        if used.len() == before {
-            break;
-        }
-    }
+        used
+    };
     for (site, attribute) in first_halves {
         if !io.interps.iter().any(|(s, _)| *s == site)
             && p.blocks[site.0].insts[site.1]
                 .writes
                 .iter()
-                .any(|w| used.contains(&w.1))
+                .any(|w| {
+                    used.contains(&w.1)
+                        && (!crate::emit::opt_interp_live_on()
+                            || st.is_none_or(|s| first_half_value_reachable(p, &folded, s, site, w.1)))
+                })
         {
             io.interps.push((site, Interp::Weighted { attribute }));
         }
     }
     Ok(io)
+}
+
+/// Forward ROBDD-guided witness check: returns `true` if `start_val` (written
+/// by a folded `v_interp_p1*` at `start_site`) can reach any non-folded real
+/// data read on at least one lane according to `st.bools.meet()`.
+///
+/// Tracks the set of guarded full-32-bit overwrite masks `avoided` along each
+/// acyclic forward path: any lane preserving `start_val` past a full overwrite
+/// with guard `g` must satisfy `!g`. If `!g_1 & !g_2 & ... & reach[b] & g_use`
+/// is unsatisfiable (e.g. complementary `if`/`else` overwrites in the same
+/// block, or a consumer block whose `st.reach` implies `g_1`), no lane can
+/// observe `start_val`. Clears `avoided` upon entering any loop header (any
+/// block with a back-edge predecessor) so loop-redefined atoms never mix
+/// across iterations, and conservatively returns `true` on budget exhaustion.
+fn first_half_value_reachable(
+    p: &Program,
+    folded: &std::collections::HashSet<Site>,
+    st: &crate::structure::Structured,
+    start_site: Site,
+    start_val: Value,
+) -> bool {
+    use crate::structure::Bool;
+    let n_blks = p.blocks.len();
+    // Compute RPO index per block to identify loop headers (back-edge targets).
+    let mut visited_b = vec![false; n_blks];
+    let mut post = Vec::with_capacity(n_blks);
+    if n_blks > 0 {
+        let mut stk = vec![(0usize, 0usize)];
+        visited_b[0] = true;
+        while let Some(top) = stk.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            let succs: [Option<usize>; 2] = match p.blocks[b].exit {
+                Exit::Jump(t) => [Some(t), None],
+                Exit::Branch { taken, not_taken } => [Some(taken), Some(not_taken)],
+                Exit::End | Exit::Indirect => [None, None],
+            };
+            if let Some(&Some(s)) = succs.get(k) {
+                if !visited_b[s] {
+                    visited_b[s] = true;
+                    stk.push((s, 0));
+                }
+            } else if k >= 2 {
+                post.push(b);
+                stk.pop();
+            }
+        }
+    }
+    post.reverse();
+    let mut rpo = vec![usize::MAX; n_blks];
+    for (idx, &b) in post.iter().enumerate() {
+        rpo[b] = idx;
+    }
+    let is_loop_header: Vec<bool> = (0..n_blks)
+        .map(|b| {
+            rpo[b] != usize::MAX
+                && p.blocks[b]
+                    .preds
+                    .iter()
+                    .any(|&q| rpo[q] != usize::MAX && rpo[q] >= rpo[b])
+        })
+        .collect();
+
+    // Build forward def -> uses index lazily for values we touch.
+    let mut inst_uses: std::collections::HashMap<Value, Vec<(Site, Reg)>> =
+        std::collections::HashMap::new();
+    let mut phi_uses: std::collections::HashMap<Value, Vec<(usize, Value)>> =
+        std::collections::HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let site = (b, i);
+            if folded.contains(&site) {
+                continue;
+            }
+            for &(reg, val) in &inst.reads {
+                inst_uses.entry(val).or_default().push((site, reg));
+            }
+        }
+        for phi in &blk.phis {
+            for &arg in &phi.args {
+                let entry = phi_uses.entry(arg).or_default();
+                if !entry.contains(&(b, phi.value)) {
+                    entry.push((b, phi.value));
+                }
+            }
+        }
+    }
+
+    let mut work: std::collections::VecDeque<(Value, Vec<Bool>)> = std::collections::VecDeque::new();
+    let mut seen: std::collections::HashSet<(Value, Vec<Bool>)> = std::collections::HashSet::new();
+    work.push_back((start_val, Vec::new()));
+    seen.insert((start_val, Vec::new()));
+    let mut steps = 0usize;
+    let _ = start_site;
+
+    while let Some((cur, avoided)) = work.pop_front() {
+        steps += 1;
+        if steps > 4096 {
+            return true;
+        }
+        if let Some(uses) = inst_uses.get(&cur) {
+            for &(site, reg) in uses {
+                let inst = &p.blocks[site.0].insts[site.1];
+                let reach = st.reach.get(site.0).copied().unwrap_or(Bool::TRUE);
+                let guard = st
+                    .guards
+                    .get(site.0)
+                    .and_then(|g| g.get(site.1))
+                    .copied()
+                    .flatten();
+                if is_full_vgpr_overwrite(p, inst, reg) {
+                    // Full 32-bit overwrite on all lanes active at `site`.
+                    let Some(gw) = guard else {
+                        // `guard == None`: every lane reaching `site` overwrites `reg`.
+                        continue;
+                    };
+                    let Some(w_out) = inst.write(reg) else {
+                        return true;
+                    };
+                    let mut next_avoided = avoided.clone();
+                    if !next_avoided.contains(&gw) {
+                        if next_avoided.len() >= 8 {
+                            return true;
+                        }
+                        next_avoided.push(gw);
+                        next_avoided.sort_unstable();
+                    }
+                    // Check if any lane at `site` survives without being overwritten.
+                    let mut check: Vec<(Bool, bool)> =
+                        next_avoided.iter().map(|&g| (g, false)).collect();
+                    check.push((reach, true));
+                    if !st.bools.meet(&check) {
+                        continue;
+                    }
+                    if seen.insert((w_out, next_avoided.clone())) {
+                        work.push_back((w_out, next_avoided));
+                    }
+                } else {
+                    // Real data read: check if any lane can satisfy `!avoided & reach & guard`.
+                    let mut check: Vec<(Bool, bool)> =
+                        avoided.iter().map(|&g| (g, false)).collect();
+                    check.push((reach, true));
+                    if let Some(gu) = guard {
+                        check.push((gu, true));
+                    }
+                    if st.bools.meet(&check) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(phis) = phi_uses.get(&cur) {
+            for &(pb, pval) in phis {
+                let next_avoided = if is_loop_header[pb] {
+                    Vec::new()
+                } else {
+                    avoided.clone()
+                };
+                if seen.insert((pval, next_avoided.clone())) {
+                    work.push_back((pval, next_avoided));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `inst` completely overwrites all 32 bits of VGPR `reg` on every
+/// active lane without reading `reg`'s prior value (so the `(reg, old_val)`
+/// entry in `inst.reads` exists solely to preserve inactive EXEC lanes).
+fn is_full_vgpr_overwrite(p: &Program, inst: &Inst, reg: Reg) -> bool {
+    if !matches!(reg, Reg::V(_)) || inst.write(reg).is_none() {
+        return false;
+    }
+    if operand_reads(p, inst).contains(&reg) {
+        return false;
+    }
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(v) => {
+            if v.sdwa.is_some() || v.dpp.is_some() {
+                return false;
+            }
+            if name.starts_with("v_fmac_")
+                || name.starts_with("v_mac_")
+                || name.starts_with("v_dot")
+                || name.starts_with("v_pk_fmac")
+                || matches!(
+                    name,
+                    "v_writelane_b32"
+                        | "v_movreld_b32"
+                        | "v_movrelsd_b32"
+                        | "v_movrelsd_2_b32"
+                        | "v_swap_b32"
+                        | "v_swaprel_b32"
+                        | "v_interp_p2_f32"
+                )
+            {
+                return false;
+            }
+            name == "v_interp_p1ll_f16"
+                || name.ends_with("_f32")
+                || name.ends_with("_u32")
+                || name.ends_with("_i32")
+                || name.ends_with("_b32")
+                || name.ends_with("_f64")
+                || name.ends_with("_u64")
+                || name.ends_with("_i64")
+                || name.ends_with("_b64")
+                || name.starts_with("v_cvt_f32_")
+                || name.starts_with("v_cvt_u32_")
+                || name.starts_with("v_cvt_i32_")
+                || name.starts_with("v_cvt_pk")
+                || name.starts_with("v_pack_b32")
+                || name.starts_with("v_pk_")
+        }
+        Fields::Vintrp { .. } => matches!(name, "v_interp_p1_f32" | "v_interp_mov_f32"),
+        Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } | Fields::Ds { .. } => {
+            !name.contains("_d16") && !name.contains("d16_")
+        }
+        _ => false,
+    }
+}
+
+/// True when `def_site` and `write_site` are in the same basic block with no
+/// intervening EXEC write, so every lane active at `def_site` is overwritten
+/// at `write_site`.
+fn same_block_same_exec(p: &Program, def_site: Option<Site>, write_site: Site) -> bool {
+    let Some((db, di)) = def_site else {
+        return false;
+    };
+    if db != write_site.0 || di >= write_site.1 {
+        return false;
+    }
+    let insts = &p.blocks[db].insts;
+    !(di + 1..=write_site.1).any(|k| {
+        insts[k]
+            .writes
+            .iter()
+            .any(|&(r, _)| matches!(r, Reg::S(126) | Reg::S(127)))
+    })
+}
+
+/// Computes the exact set of SSA values that can be observed as data by any
+/// non-folded instruction, excluding dead implicit VGPR old-destination reads
+/// on full-32-bit overwrites (e.g. a temporary VGPR reused after a folded
+/// `v_interp_p1ll_f16` + `v_interp_p2_f16` pair).
+fn live_non_folded_values(
+    p: &Program,
+    folded: &std::collections::HashSet<Site>,
+    defs: &std::collections::HashMap<Value, Site>,
+    st: Option<&crate::structure::Structured>,
+) -> std::collections::HashSet<Value> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UseGuard {
+        Only(usize, crate::structure::Bool),
+        Mixed,
+    }
+    fn note(
+        live: &mut std::collections::HashMap<Value, UseGuard>,
+        v: Value,
+        g: UseGuard,
+    ) -> bool {
+        match live.get(&v).copied() {
+            None => {
+                live.insert(v, g);
+                true
+            }
+            Some(prev) => {
+                let merged = if prev == g { prev } else { UseGuard::Mixed };
+                if merged != prev {
+                    live.insert(v, merged);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    let mut live: std::collections::HashMap<Value, UseGuard> = std::collections::HashMap::new();
+    let mut overwrites: Vec<(Site, Value, Value)> = Vec::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let site = (b, i);
+            if folded.contains(&site) {
+                continue;
+            }
+            let use_g = match st.and_then(|s| s.guards.get(b)?.get(i).copied().flatten()) {
+                Some(gb) => UseGuard::Only(b, gb),
+                None => UseGuard::Mixed,
+            };
+            for &(reg, val) in &inst.reads {
+                if is_full_vgpr_overwrite(p, inst, reg) {
+                    if let Some(w_out) = inst.write(reg) {
+                        overwrites.push((site, w_out, val));
+                    }
+                } else {
+                    note(&mut live, val, use_g);
+                }
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+            if live.contains_key(&phi.value) {
+                for &arg in &phi.args {
+                    changed |= note(&mut live, arg, UseGuard::Mixed);
+                }
+            }
+        }
+        for &(site, w_out, v_old) in &overwrites {
+            let Some(&w_guard) = live.get(&w_out) else {
+                continue;
+            };
+            let killed = match st {
+                Some(s) => match s.guards.get(site.0).and_then(|g| g.get(site.1)).copied().flatten() {
+                    // Reaching `site` is enough: every lane executes the overwrite.
+                    None => true,
+                    // Partial guard: killed iff every live use of `w_out` is in the
+                    // same block under the exact same lane guard.
+                    Some(gw) => w_guard == UseGuard::Only(site.0, gw),
+                },
+                None => same_block_same_exec(p, defs.get(&v_old).copied(), site),
+            };
+            if !killed {
+                changed |= note(&mut live, v_old, UseGuard::Mixed);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    live.into_keys().collect()
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.
@@ -914,6 +1271,60 @@ mod tests {
                 (2, Input::Position(0)),
                 (3, Input::Position(1)),
             ]
+        );
+    }
+
+    #[test]
+    fn fp16_first_half_full_overwrite_stays_interpolated_while_partial_or_operand_stays_weighted() {
+        let mut attr_f16 = TEXCOORD;
+        attr_f16.fp16 = true;
+        // Case 1: v_interp_p1ll_f16 v2; v_interp_p2_f16 v3, ..., v2; v_cvt_f32_f16 v2, v3 (full 32-bit overwrite of v2)
+        // -> v2's p1 result is never read as data, so it must NOT become Interp::Weighted.
+        let p_full = program(&[
+            0xD742_0002, 0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003, 0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+            0x7E04_1703,              // v_cvt_f32_f16 v2, v3 (overwrites all 32 bits of v2)
+            0xF800_180F, 0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
+            S_ENDPGM,
+        ]);
+        let st_full = crate::structure::structure(&p_full).unwrap();
+        let io_full = raise_structured(&p_full, &pixel(vec![attr_f16], 2), Some(&st_full)).unwrap();
+        assert!(
+            !io_full.interps.iter().any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "full 32-bit overwrite of p1ll temp VGPR must not force Interp::Weighted: {:?}",
+            io_full.interps
+        );
+        assert_eq!(io_full.interps.len(), 1);
+        assert!(matches!(io_full.interps[0].1, Interp::Interpolated { .. }));
+
+        // Case 2: v_fma_mixlo_f16 v2 keeps high 16 bits of v2 -> MUST stay Interp::Weighted!
+        let p_part = program(&[
+            0xD742_0002, 0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003, 0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+            0xCC21_0002, 0x0A01_E503, // v_fma_mixlo_f16 v2, v3, 1.0, 0
+            0xF800_180F, 0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
+            S_ENDPGM,
+        ]);
+        let st_part = crate::structure::structure(&p_part).unwrap();
+        let io_part = raise_structured(&p_part, &pixel(vec![attr_f16], 2), Some(&st_part)).unwrap();
+        assert!(
+            io_part.interps.iter().any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "16-bit half-write keeping upper bits of p1ll VGPR must remain Interp::Weighted"
+        );
+
+        // Case 3: explicit operand read of v2 (`v_mov_b32 v4, v2`) -> MUST stay Interp::Weighted!
+        let p_read = program(&[
+            0xD742_0002, 0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0x7E08_0302,              // v_mov_b32 v4, v2
+            0xD75A_0003, 0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+            0xF800_180F, 0x0404_0303, // exp mrt0, v3, v3, v4, v4 done vm
+            S_ENDPGM,
+        ]);
+        let st_read = crate::structure::structure(&p_read).unwrap();
+        let io_read = raise_structured(&p_read, &pixel(vec![attr_f16], 2), Some(&st_read)).unwrap();
+        assert!(
+            io_read.interps.iter().any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "explicit operand read of p1ll VGPR must remain Interp::Weighted"
         );
     }
 }

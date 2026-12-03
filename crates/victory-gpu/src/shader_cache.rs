@@ -221,6 +221,16 @@ fn build() -> [u8; 32] {
         } else {
             b"VICTORY_1D_WAVE_BASE=0\0"
         });
+        bytes.extend_from_slice(if victory_shader::emit::opt_interp_live_on() {
+            b"VICTORY_OPT_INTERP_LIVE=1\0"
+        } else {
+            b"VICTORY_OPT_INTERP_LIVE=0\0"
+        });
+        bytes.extend_from_slice(if victory_shader::emit::opt_p11i_on() {
+            b"VICTORY_OPT_P11I=1\0"
+        } else {
+            b"VICTORY_OPT_P11I=0\0"
+        });
         bytes.extend_from_slice(b"VICTORY_EXCHANGE_SITES=");
         bytes.extend_from_slice(&victory_shader::emit::exchange_sites().to_le_bytes());
         bytes.push(0);

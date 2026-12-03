@@ -522,7 +522,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
             | (u8::from(opt_hoist_loops_only()) << 1)
             | (u8::from(paired_known_on()) << 2)
             | (u8::from(opt_waterfall_shape_on()) << 3)
-            | (u8::from(one_d_wave_base_on()) << 4),
+            | (u8::from(one_d_wave_base_on()) << 4)
+            | (u8::from(opt_interp_live_on()) << 5)
+            | (u8::from(opt_p11i_on()) << 6),
     );
     out.extend_from_slice(&exchange_sites().to_le_bytes());
     if let Some(lay) = slot_remap_dyn_layout() {
@@ -732,6 +734,32 @@ pub fn one_d_wave_base_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_1D_WAVE_BASE").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_OPT_INTERP_LIVE` (default on unless `0`): exact liveness for folded
+/// `v_interp_p1*` pixel interpolation first halves, ignoring dead implicit VGPR
+/// old-destination reads on full-32-bit overwrites so FP16 packed pixel inputs
+/// stay on hardware `LoadInput` (`IPA`) instead of `SV_Barycentrics` + `AttributeAtVertex`.
+pub fn opt_interp_live_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_INTERP_LIVE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_INTERP_LIVE").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_OPT_P11I` (default on unless `0`): bit-exact Blackwell shader passes:
+/// `FDiv` finiteness & integer sign-bit `FAbs`/`FNeg` in `bounded()`, non-zero float
+/// (`Rsqrt`/`Rcp`/`FDiv`/`Exp2`/`FMax(>0)`) zero-compare folding, partial-zero `legacy_mul`
+/// `or`-guard narrowing, and sibling read-only SRV / `t251` load hoisting.
+pub fn opt_p11i_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OPT_P11I.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_P11I").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_OPT_NARROW64_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -756,6 +784,8 @@ thread_local! {
     pub(crate) static TEST_PAIRED_KNOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_WATERFALL_SHAPE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_1D_WAVE_BASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_INTERP_LIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_OPT_P11I: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_OPT_NARROW64_BITS` (default on unless `0`): decomposes constant
@@ -1061,7 +1091,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise_structured(&p, &native, st.as_ref().ok())?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
 }
@@ -1100,7 +1130,7 @@ pub fn emit(
     let Some(q) = q else { return r };
     let again = (|| {
         let st = structure::structure(&q)?;
-        let io = io::raise(&q, native)?;
+        let io = io::raise_structured(&q, native, Some(&st))?;
         let res = resource::track(&q, &native.layout, native.stage, Some(&st))?;
         emit_any(c, native, &q, &st, &io, &res)
     })();
@@ -1426,7 +1456,7 @@ fn emit_forms(
                     return None;
                 }
             };
-            let io = match io::raise(&p, native) {
+            let io = match io::raise_structured(&p, native, Some(&st)) {
                 Ok(io) => io,
                 Err(e) => {
                     if why {
@@ -1708,7 +1738,7 @@ fn emit_forms(
     }
     let p = ir::thread_edges(p, &edges)?;
     let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
+    let io = io::raise_structured(&p, native, Some(&st))?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
@@ -1747,7 +1777,7 @@ fn split_choices(
     let mut form = ir::split_joins(p, &joins(res))?;
     for _ in 0..4 {
         let st = structure::structure(&form).ok()?;
-        let io = io::raise(&form, native).ok()?;
+        let io = io::raise_structured(&form, native, Some(&st)).ok()?;
         let res = resource::track(&form, &native.layout, native.stage, Some(&st)).ok()?;
         match emit_program(c, native, &form, &st, &io, &res) {
             Err(ShaderError::Unsupported { what, .. }) if what == lower::CHOSEN => {

@@ -403,7 +403,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -574,6 +574,11 @@ impl Module {
                 if !changed {
                     break;
                 }
+            }
+        }
+        if crate::emit::opt_p11i_on() && passes & LOADS != 0 && self.hoist_sibling_ro_loads() {
+            if passes & DEAD != 0 {
+                self.drop_dead_insts();
             }
         }
         if opt_vec_load && passes & LOADS != 0 && self.coalesce_raw_buffer_loads() {
@@ -1196,30 +1201,148 @@ impl Module {
 
     /// For a 32-bit integer `v` whose bits hold a finite, non-NaN `f32` on
     /// every path: a power of two that float's magnitude does not pass.
-    fn bounded_float_bits(&self, v: V, depth: u32) -> Option<f32> {
+    fn bounded_float_bits(&self, v: V, depth: u32, budget: &mut u32) -> Option<f32> {
         if let Some((32, bits)) = self.int_k(v) {
             let k = f32::from_bits(bits as u32);
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
         let depth = depth.checked_sub(1)?;
+        *budget = budget.checked_sub(1)?;
+        let p11i = crate::emit::opt_p11i_on();
         match &self.insts[i as usize].op {
             Op::Cast(Cast::Bitcast, y)
                 if matches!(self.types[self.type_of(*y).0 as usize], TypeDef::Float) =>
             {
-                self.bounded(*y, depth)
+                self.bounded_inner(*y, depth, budget)
             }
-            Op::Select(_, a, b) => {
-                Some(self.bounded_float_bits(*a, depth)?.max(self.bounded_float_bits(*b, depth)?))
+            // Integer-bit `FAbs` (`& 0x7FFF_FFFF`) and `FNeg` (`^ 0x8000_0000`) preserve finiteness and magnitude.
+            Op::Bin(Bin::And, a, b) if p11i => {
+                if self.int_k(*b) == Some((32, 0x7FFF_FFFF)) {
+                    self.bounded_float_bits(*a, depth, budget)
+                } else if self.int_k(*a) == Some((32, 0x7FFF_FFFF)) {
+                    self.bounded_float_bits(*b, depth, budget)
+                } else {
+                    None
+                }
             }
-            Op::Phi(inc) if !inc.is_empty() => {
+            Op::Bin(Bin::Xor, a, b) if p11i => {
+                if self.int_k(*b) == Some((32, 0x8000_0000)) {
+                    self.bounded_float_bits(*a, depth, budget)
+                } else if self.int_k(*a) == Some((32, 0x8000_0000)) {
+                    self.bounded_float_bits(*b, depth, budget)
+                } else {
+                    None
+                }
+            }
+            Op::Select(_, a, b) => Some(
+                self.bounded_float_bits(*a, depth, budget)?
+                    .max(self.bounded_float_bits(*b, depth, budget)?),
+            ),
+            Op::Phi(inc) if !inc.is_empty() && inc.len() <= 64 => {
                 let mut hi = f32::NEG_INFINITY;
-                for &(arg, _) in inc {
-                    hi = hi.max(self.bounded_float_bits(arg, depth)?);
+                for (idx, &(arg, _)) in inc.iter().enumerate() {
+                    if inc[..idx].iter().any(|&(prev, _)| prev == arg) {
+                        continue;
+                    }
+                    hi = hi.max(self.bounded_float_bits(arg, depth, budget)?);
                 }
                 (hi < 126.0).then_some(hi)
             }
             _ => None,
+        }
+    }
+
+    /// True when 32-bit integer `v` carries `f32` bits that are guaranteed
+    /// never to be `+0.0` or `-0.0` (non-zero finite, `±Inf`, or `NaN`).
+    fn is_never_zero_float_bits(&self, v: V, depth: u32) -> bool {
+        if let Some((32, bits)) = self.int_k(v) {
+            return f32::from_bits(bits as u32) != 0.0;
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(next) = depth.checked_sub(1) else { return false };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y)
+                if matches!(self.types[self.type_of(*y).0 as usize], TypeDef::Float) =>
+            {
+                self.is_never_zero_f32(*y, next)
+            }
+            Op::Bin(Bin::And, a, b) => {
+                if self.int_k(*b) == Some((32, 0x7FFF_FFFF)) {
+                    self.is_never_zero_float_bits(*a, next)
+                } else if self.int_k(*a) == Some((32, 0x7FFF_FFFF)) {
+                    self.is_never_zero_float_bits(*b, next)
+                } else {
+                    false
+                }
+            }
+            Op::Bin(Bin::Xor, a, b) => {
+                if self.int_k(*b) == Some((32, 0x8000_0000)) {
+                    self.is_never_zero_float_bits(*a, next)
+                } else if self.int_k(*a) == Some((32, 0x8000_0000)) {
+                    self.is_never_zero_float_bits(*b, next)
+                } else {
+                    false
+                }
+            }
+            Op::Select(_, a, b) => {
+                self.is_never_zero_float_bits(*a, next) && self.is_never_zero_float_bits(*b, next)
+            }
+            _ => false,
+        }
+    }
+
+    /// True when `f32` value `v` can never evaluate to `+0.0` or `-0.0`
+    /// (every possible runtime value is normal non-zero, `±Inf`, or `NaN`),
+    /// so `fcmp oeq v, 0.0` is provably `false` and `fcmp une v, 0.0` is `true`.
+    fn is_never_zero_f32(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k != 0.0;
+        }
+        if self.positive_lower_bound_f32(v, depth).is_some() {
+            return true;
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(next) = depth.checked_sub(1) else { return false };
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::SDiv, a, b)
+                if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) =>
+            {
+                if let Some(k) = self.float_k(*a)
+                    && k.is_finite()
+                    && k != 0.0
+                    && let Some(bb) = self.bounded(*b, next)
+                {
+                    // `|k / b| >= 2^(floor(log2(|k|)) - bb) >= 2^-125 > FLT_MIN` (even under FTZ),
+                    // or `±Inf` when `b == 0`.
+                    return k.abs().log2().floor() - bb >= -125.0;
+                }
+                false
+            }
+            Op::Bin(Bin::Sub, a, b) if self.float_k(*a) == Some(0.0) => {
+                self.is_never_zero_f32(*b, next)
+            }
+            Op::Select(_, a, b) => {
+                self.is_never_zero_f32(*a, next) && self.is_never_zero_f32(*b, next)
+            }
+            Op::Cast(Cast::Bitcast, x) if self.int_bits(self.type_of(*x)) == Some(32) => {
+                self.is_never_zero_float_bits(*x, next)
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = self.int_k(*args.first().unwrap_or(&V::Const(0))) else {
+                    return false;
+                };
+                match (code, &args[1..]) {
+                    // `Rcp(x)` and `Rsqrt(x)` of a bounded float cannot underflow to 0.0:
+                    // `|x| < 2^126` => `|1/x| > 2^-126` (normal), `1/sqrt(x) > 2^-63`,
+                    // or `±Inf` / `NaN` when `x <= 0`.
+                    (23 | 25, [x]) => self.bounded(*x, next).is_some(),
+                    (6, [x]) => self.is_never_zero_f32(*x, next),
+                    (21, [x]) => self.bounded(*x, next).is_some_and(|b| b <= 6.0),
+                    _ => false,
+                }
+            }
+            _ => false,
         }
     }
 
@@ -1242,6 +1365,7 @@ impl Module {
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
         let p11c = crate::emit::opt_p11c_on();
+        let p11i = crate::emit::opt_p11i_on();
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp, x) => Some(self.uitofp_bits(*x)),
             Op::Cast(Cast::SiToFp, _) => Some(32.0),
@@ -1249,7 +1373,7 @@ impl Module {
                 if matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float)
                     && self.int_bits(self.type_of(*x)) == Some(32)
                 {
-                    return self.bounded_float_bits(*x, depth);
+                    return self.bounded_float_bits(*x, depth, budget);
                 }
                 match *x {
                     V::Inst(j) => match self.insts[j as usize].op {
@@ -1264,6 +1388,16 @@ impl Module {
             Op::Bin(Bin::Mul, a, b) => held(
                 self.bounded_inner(*a, depth, budget)? + self.bounded_inner(*b, depth, budget)?,
             ),
+            Op::Bin(Bin::SDiv, a, b)
+                if p11i
+                    && matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) =>
+            {
+                let ba = self.bounded_inner(*a, depth, budget)?;
+                let lb = self
+                    .positive_lower_bound_f32(*b, depth)
+                    .filter(|&x| x.is_finite() && x > 0.0)?;
+                held(ba + (-lb.log2()).ceil().max(0.0))
+            }
             Op::Bin(Bin::Add | Bin::Sub, a, b) => {
                 if self.float_k(*a) == Some(0.0) {
                     self.bounded_inner(*b, depth, budget)
@@ -1342,12 +1476,20 @@ impl Module {
                         (ba, bb) => {
                             if code == 36 {
                                 if let Some(ub) = bb
-                                    && self.is_nonneg_f32(*a)
+                                    && if p11i {
+                                        self.is_nonneg_f32_depth(*a, depth)
+                                    } else {
+                                        self.is_nonneg_f32(*a)
+                                    }
                                 {
                                     return Some(ub.max(0.0));
                                 }
                                 if let Some(ua) = ba
-                                    && self.is_nonneg_f32(*b)
+                                    && if p11i {
+                                        self.is_nonneg_f32_depth(*b, depth)
+                                    } else {
+                                        self.is_nonneg_f32(*b)
+                                    }
                                 {
                                     return Some(ua.max(0.0));
                                 }
@@ -1553,7 +1695,24 @@ impl Module {
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
-                // every `x` (a negative zero, a signalling NaN).
+                // every `x` (a negative zero, a signalling NaN), EXCEPT `1.0 * x`
+                // preserves `±0.0` and all finite values (and cannot hit sNaN when
+                // `x` is proven finite).
+                if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                    && op == Bin::Mul
+                    && crate::emit::opt_p11i_on()
+                {
+                    if self.float_k(a).is_some_and(|k| k.to_bits() == 1.0f32.to_bits())
+                        && self.bounded(b, 8).is_some()
+                    {
+                        return Some(b);
+                    }
+                    if self.float_k(b).is_some_and(|k| k.to_bits() == 1.0f32.to_bits())
+                        && self.bounded(a, 8).is_some()
+                    {
+                        return Some(a);
+                    }
+                }
                 let bits = self.int_bits(ty)?;
                 let (ka, kb) = (self.int_k(a).map(|k| k.1), self.int_k(b).map(|k| k.1));
                 let all = mask(bits);
@@ -1919,6 +2078,13 @@ impl Module {
                         (false, true) => self.negate_bool_in_place(i, c, changed),
                     };
                 }
+                if crate::emit::opt_p11i_on() && matches!(p, pred::OEQ | pred::UNE) {
+                    let nonzero = (self.float_k(b) == Some(0.0) && self.is_never_zero_f32(a, 8))
+                        || (self.float_k(a) == Some(0.0) && self.is_never_zero_f32(b, 8));
+                    if nonzero {
+                        return Some(self.bool(p == pred::UNE));
+                    }
+                }
                 None
             }
             Op::Cmp(p, a, b) => {
@@ -2100,6 +2266,41 @@ impl Module {
                             });
                             if let Some(sc) = single {
                                 self.insts[i as usize].op = Op::Select(sc, t, f);
+                                *changed = true;
+                                return None;
+                            }
+                        }
+                    } else if let Some((ma, mb)) = mul_pair
+                        && crate::emit::opt_p11i_on()
+                        && let V::Inst(ci) = c
+                        && let Op::Bin(Bin::Or, oa, ob) = self.insts[ci as usize].op
+                    {
+                        // Partial-zero `select(or(other, ma == 0.0), +0.0, ma * mb)`: when
+                        // one arm of `or` already folded to a non-zero-compare boolean (e.g.
+                        // `two_valued_float` turned `select(g, 1.0, 0.0) == 0.0` into `!g`)
+                        // and `mb` is proven finite (e.g. `1.0`), `ma == 0.0` is redundant
+                        // because `0.0 * finite` is already `±0.0`.
+                        let has_zero_norm =
+                            matches!(self.insts[fi as usize].op, Op::Bin(Bin::Add, _, _));
+                        let rdna_legacy =
+                            crate::emit::lower::host_rdna() & crate::emit::rdna::LEGACY != 0;
+                        if has_zero_norm || rdna_legacy {
+                            let drop_redundant = |cand: V| -> bool {
+                                let Some(Some(asked)) =
+                                    self.classify_legacy_mul_guard(cand, ma, mb)
+                                else {
+                                    return false;
+                                };
+                                let other_factor = if asked == ma { mb } else { ma };
+                                self.bounded(other_factor, 12).is_some()
+                            };
+                            if drop_redundant(ob) {
+                                self.insts[i as usize].op = Op::Select(oa, t, f);
+                                *changed = true;
+                                return None;
+                            }
+                            if drop_redundant(oa) {
+                                self.insts[i as usize].op = Op::Select(ob, t, f);
                                 *changed = true;
                                 return None;
                             }
@@ -11203,5 +11404,91 @@ mod tests {
             cur = p;
         }
         assert_eq!(m.bounded(cur, 12), None);
+    }
+
+    #[test]
+    fn p11i_fdiv_bounded_never_zero_and_partial_or_legacy_mul() {
+        let mut m = Module::default();
+        let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        m.ptr(unary_ty);
+        let unary_fn = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        m.ptr(bin_ty);
+        let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(f32t, vec![i32t]);
+        m.ptr(load_ty);
+        let load_fn = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadOnly), false);
+        let out_ty = m.func_ty(void, vec![i32t, f32t]);
+        m.ptr(out_ty);
+        let out_fn = m.function("dx.op.storeOutput.f32", out_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+
+        let b0 = m.new_block();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k3 = m.i32(3);
+        let x = m.call(b0, load_fn, vec![k0]);
+        let y = m.call(b0, load_fn, vec![k1]);
+        let op_sat = m.i32(7);
+        let op_rsqrt = m.i32(25);
+        let op_fmax = m.i32(35);
+        let eps = m.f32(1e-5f32.to_bits());
+        let f0 = m.f32(0);
+        let f1 = m.f32(1.0f32.to_bits());
+
+        // 1. `1.0 / FMax(1e-5, x)` is bounded (even for x = +Inf -> 0.0, so NOT never-zero),
+        // while `1.0 / sat(x)` IS never-zero (`>= 1.0` or `+Inf`).
+        let clamped = m.call(b0, bin_fn, vec![op_fmax, eps, x]);
+        let rcp = m.bin(b0, Bin::SDiv, f1, clamped);
+        assert!(m.bounded(rcp, 12).is_some(), "1.0 / FMax(1e-5, x) must be bounded");
+        assert!(!m.is_never_zero_f32(rcp, 8), "1.0 / FMax(1e-5, +Inf) = 0.0 must not claim never-zero");
+
+        // 2. `Rsqrt(sat(x))` and `1.0 / sat(x)` are never zero, so `fcmp oeq ..., 0.0` folds to `false`.
+        let sat_x = m.call(b0, unary_fn, vec![op_sat, x]);
+        let rcp_sat = m.bin(b0, Bin::SDiv, f1, sat_x);
+        assert!(m.is_never_zero_f32(rcp_sat, 8), "1.0 / sat(x) must be never-zero");
+        let rsq = m.call(b0, unary_fn, vec![op_rsqrt, sat_x]);
+        let rsq_z = m.cmp(b0, pred::OEQ, rsq, f0);
+        let rsq_prod = m.bin(b0, Bin::Mul, rsq, y);
+        let y_z = m.cmp(b0, pred::OEQ, y, f0);
+        let or_z = m.bin(b0, Bin::Or, rsq_z, y_z);
+        let rsq_sel = m.select(b0, or_z, f0, rsq_prod);
+
+        // 3. `bounded_float_bits` sees through integer FAbs (`& 0x7FFF_FFFF`) and FNeg (`^ 0x8000_0000`).
+        let sat_i = m.cast(b0, Cast::Bitcast, sat_x, i32t);
+        let abs_m = m.i32(0x7FFF_FFFF);
+        let neg_m = m.i32(0x8000_0000);
+        let abs_i = m.bin(b0, Bin::And, sat_i, abs_m);
+        let neg_i = m.bin(b0, Bin::Xor, abs_i, neg_m);
+        let neg_f = m.cast(b0, Cast::Bitcast, neg_i, f32t);
+        assert_eq!(m.bounded(neg_f, 12), Some(0.0));
+
+        // 4. Partial-zero `select(or(g, y == 0.0), 0.0, (1.0 * y) + 0.0)` drops `y == 0.0`.
+        let g = m.cmp(b0, pred::OGT, x, f0);
+        let mul1 = m.bin(b0, Bin::Mul, f1, y);
+        let norm1 = m.bin(b0, Bin::Add, mul1, f0);
+        let or_part = m.bin(b0, Bin::Or, g, y_z);
+        let part_sel = m.select(b0, or_part, f0, norm1);
+
+        // 5. `1.0 * sat(x)` folds directly to `sat(x)` (sNaN-safe because bounded).
+        let mul1_sat = m.bin(b0, Bin::Mul, f1, sat_x);
+
+        m.call(b0, out_fn, vec![k0, rsq_sel]);
+        m.call(b0, out_fn, vec![k1, neg_f]);
+        m.call(b0, out_fn, vec![k2, part_sel]);
+        m.call(b0, out_fn, vec![k3, mul1_sat]);
+        m.terminate(b0, Term::Ret);
+
+        m.optimise(ALL);
+        let V::Inst(rsq_z_id) = rsq_z else { unreachable!() };
+        let V::Inst(or_part_id) = or_part else { unreachable!() };
+        let V::Inst(mul1_sat_id) = mul1_sat else { unreachable!() };
+        assert!(!m.blocks[b0].body.contains(&rsq_z_id), "fcmp oeq Rsqrt(sat), 0.0 must fold to false");
+        assert!(!m.blocks[b0].body.contains(&or_part_id), "partial-zero or(g, y==0) on 1.0*y must drop y==0");
+        assert!(!m.blocks[b0].body.contains(&mul1_sat_id), "1.0 * bounded must fold to bounded");
     }
 }

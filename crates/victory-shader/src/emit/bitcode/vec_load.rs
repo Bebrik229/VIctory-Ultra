@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use super::opt::{Effect, effect_with};
+use super::opt::{Effect, dominates, effect_with, map_operands};
 use super::{Bin, Const, Inst, Module, Op, Term, V, for_each_operand};
 
 /// Maximum instruction distance in a basic block from the first load in a
@@ -487,6 +487,402 @@ impl Module {
         }
         any_changed
     }
+
+    /// Deduplicates identical read-only `dx.op.rawBufferLoad` calls across sibling
+    /// basic blocks (and dominated blocks whose address `add`/`and`/`UMin`/`shl`
+    /// expression was recomputed locally) by hoisting one load to their lowest
+    /// common dominator `lcd`.
+    ///
+    /// Soundness invariants:
+    /// - Only runs when the entire module contains zero buffer-writing calls or atomics.
+    /// - Never hoists into a block that executes `dx.op.discard`.
+    /// - For immutable `SLOT_REMAP` (`t251`) loads: always bound & `UMin`-clamped;
+    ///   safe whenever the inner index operand dominates `lcd`.
+    /// - For title read-only `ByteAddressBuffer` SRV loads: safe whenever `handle`
+    ///   and `base` dominate `lcd` AND `handle` already has a `rawBufferLoad` in a
+    ///   block dominating `lcd` (proving `handle` is live/valid on every path to `lcd`).
+    pub(super) fn hoist_sibling_ro_loads(&mut self) -> bool {
+        if self.blocks.len() < 3 {
+            return false;
+        }
+        let effects: Vec<Effect> = self.funcs.iter().map(|f| effect_with(f, true)).collect();
+        let tree = self.dominator_tree();
+
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        let mut has_discard = vec![false; self.blocks.len()];
+        let mut handle_loaded_blocks: HashMap<V, Vec<usize>> = HashMap::new();
+
+        for &b in &tree.order {
+            for &pid in &self.blocks[b].phis {
+                def_block[pid as usize] = b;
+            }
+            for &id in &self.blocks[b].body {
+                def_block[id as usize] = b;
+                let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                    continue;
+                };
+                let fname = self.funcs[f as usize].name.as_str();
+                if fname == "dx.op.discard" {
+                    has_discard[b] = true;
+                }
+                if effects[f as usize] == Effect::Writes
+                    && self.resource_write_domains(f, args, true).0
+                {
+                    return false;
+                }
+                if (fname == "dx.op.rawBufferLoad.f32" || fname == "dx.op.rawBufferLoad.i32")
+                    && args.len() == 6
+                {
+                    handle_loaded_blocks.entry(args[1]).or_default().push(b);
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum RemapIdx {
+            Direct(V),
+            AndConst(V, u32),
+            LShrConst(V, u32),
+            AddLShrConst(V, u32, u32),
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum HoistKey {
+            Remap {
+                func: u32,
+                handle: V,
+                idx: RemapIdx,
+                mask: u8,
+                umin_fn: u32,
+                limit: u32,
+            },
+            TitleSrv {
+                func: u32,
+                handle: V,
+                base: Option<V>,
+                byte_off: u32,
+                mask: u8,
+            },
+        }
+
+        #[derive(Clone, Copy)]
+        struct Occ {
+            block: usize,
+            pos: usize,
+            id: u32,
+            align: u32,
+        }
+
+        let match_remap_idx = |m: &Self, off_v: V| -> Option<(RemapIdx, u32, u32)> {
+            // `shl(UMin(raw, limit), 2)`
+            let V::Inst(shl_id) = off_v else { return None };
+            let Op::Bin(Bin::Shl, umin_v, s2) = m.insts[shl_id as usize].op else {
+                return None;
+            };
+            if m.int_value(s2) != Some(2) {
+                return None;
+            }
+            let V::Inst(umin_id) = umin_v else { return None };
+            let Op::Call(umin_fn, ref uargs) = m.insts[umin_id as usize].op else {
+                return None;
+            };
+            if uargs.len() != 3 || m.int_value(uargs[0]) != Some(40) {
+                return None;
+            }
+            let (raw_idx, limit) = if let Some(k) = m.int_value(uargs[2])
+                && k > 0
+                && k <= i64::from(u32::MAX)
+            {
+                (uargs[1], k as u32)
+            } else if let Some(k) = m.int_value(uargs[1])
+                && k > 0
+                && k <= i64::from(u32::MAX)
+            {
+                (uargs[2], k as u32)
+            } else {
+                return None;
+            };
+            let key = if let V::Inst(rid) = raw_idx {
+                match m.insts[rid as usize].op {
+                    Op::Bin(Bin::And, a, b) => {
+                        if let Some(k) = m.int_value(b) {
+                            RemapIdx::AndConst(a, k as u32)
+                        } else if let Some(k) = m.int_value(a) {
+                            RemapIdx::AndConst(b, k as u32)
+                        } else {
+                            RemapIdx::Direct(raw_idx)
+                        }
+                    }
+                    Op::Bin(Bin::LShr, a, b) => {
+                        if let Some(s) = m.int_value(b) {
+                            let s = s as u32;
+                            if let V::Inst(aid) = a
+                                && let Op::Bin(Bin::Add, x, y) = m.insts[aid as usize].op
+                            {
+                                if let Some(ak) = m.int_value(y) {
+                                    RemapIdx::AddLShrConst(x, ak as u32, s)
+                                } else if let Some(ak) = m.int_value(x) {
+                                    RemapIdx::AddLShrConst(y, ak as u32, s)
+                                } else {
+                                    RemapIdx::LShrConst(a, s)
+                                }
+                            } else {
+                                RemapIdx::LShrConst(a, s)
+                            }
+                        } else {
+                            RemapIdx::Direct(raw_idx)
+                        }
+                    }
+                    _ => RemapIdx::Direct(raw_idx),
+                }
+            } else {
+                RemapIdx::Direct(raw_idx)
+            };
+            Some((key, umin_fn, limit))
+        };
+
+        let mut groups: HashMap<HoistKey, Vec<Occ>> = HashMap::new();
+        for &b in &tree.order {
+            for (pos, &id) in self.blocks[b].body.iter().enumerate() {
+                let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if args.len() != 6 || self.int_value(args[0]) != Some(139) {
+                    continue;
+                }
+                let fname = self.funcs[f as usize].name.as_str();
+                if fname != "dx.op.rawBufferLoad.f32" && fname != "dx.op.rawBufferLoad.i32" {
+                    continue;
+                }
+                if !matches!(args[3], V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
+                {
+                    continue;
+                }
+                let Some(mask_i) = self.int_value(args[4]) else {
+                    continue;
+                };
+                if !matches!(mask_i, 1 | 3 | 7 | 15) {
+                    continue;
+                }
+                let Some(align_i) = self.int_value(args[5]) else {
+                    continue;
+                };
+                if align_i < 4 {
+                    continue;
+                }
+                let mask = mask_i as u8;
+                let align = align_i as u32;
+                let key = if self.is_slot_remap_load(f, args) {
+                    let Some((idx, umin_fn, limit)) = match_remap_idx(self, args[2]) else {
+                        continue;
+                    };
+                    HoistKey::Remap {
+                        func: f,
+                        handle: args[1],
+                        idx,
+                        mask,
+                        umin_fn,
+                        limit,
+                    }
+                } else if self.is_title_raw_srv_handle(args[1]) {
+                    let Some((base, byte_off)) = self.decompose_byte_offset(args[2], true) else {
+                        continue;
+                    };
+                    HoistKey::TitleSrv {
+                        func: f,
+                        handle: args[1],
+                        base,
+                        byte_off,
+                        mask,
+                    }
+                } else {
+                    continue;
+                };
+                groups.entry(key).or_default().push(Occ {
+                    block: b,
+                    pos,
+                    id,
+                    align,
+                });
+            }
+        }
+
+        let mut ordered: Vec<(HoistKey, Vec<Occ>)> = groups
+            .into_iter()
+            .filter(|(_, occs)| occs.len() >= 2)
+            .collect();
+        ordered.sort_by_key(|(_, occs)| (occs[0].block, occs[0].pos, occs[0].id));
+
+        let mut rpo_num = vec![usize::MAX; self.blocks.len()];
+        for (idx, &b) in tree.order.iter().enumerate() {
+            rpo_num[b] = idx;
+        }
+        let lca = |mut a: usize, mut b: usize| -> usize {
+            while a != b {
+                if rpo_num[a] > rpo_num[b] {
+                    a = tree.idom[a];
+                } else {
+                    b = tree.idom[b];
+                }
+            }
+            a
+        };
+        let val_dom = |v: V, target: usize| -> bool {
+            match v {
+                V::Const(_) | V::Global(_) | V::Func(_) => true,
+                V::Inst(id) => {
+                    let db = def_block[id as usize];
+                    db != usize::MAX && dominates(&tree.idom, db, target)
+                }
+            }
+        };
+
+        let i32t = self.int(32);
+        let mut repl: HashMap<u32, V> = HashMap::new();
+        for (key, occs) in ordered {
+            let mut lcd = occs[0].block;
+            for occ in &occs[1..] {
+                lcd = lca(lcd, occ.block);
+            }
+            if has_discard[lcd] {
+                continue;
+            }
+            let (handle, root_v, is_title_srv) = match key {
+                HoistKey::Remap { handle, idx, .. } => {
+                    let rv = match idx {
+                        RemapIdx::Direct(v)
+                        | RemapIdx::AndConst(v, _)
+                        | RemapIdx::LShrConst(v, _)
+                        | RemapIdx::AddLShrConst(v, _, _) => Some(v),
+                    };
+                    (handle, rv, false)
+                }
+                HoistKey::TitleSrv { handle, base, .. } => (handle, base, true),
+            };
+            if !val_dom(handle, lcd) || root_v.is_some_and(|rv| !val_dom(rv, lcd)) {
+                continue;
+            }
+            if is_title_srv {
+                let live_at_lcd = handle_loaded_blocks
+                    .get(&handle)
+                    .is_some_and(|blks| blks.iter().any(|&hb| dominates(&tree.idom, hb, lcd)));
+                if !live_at_lcd {
+                    continue;
+                }
+            }
+
+            // If an occurrence is already in `lcd`, reuse the earliest one in `lcd`.
+            if let Some(dom_occ) = occs
+                .iter()
+                .filter(|o| o.block == lcd)
+                .min_by_key(|o| o.pos)
+                .copied()
+            {
+                let mut reused = false;
+                for occ in &occs {
+                    if occ.id != dom_occ.id {
+                        repl.insert(occ.id, V::Inst(dom_occ.id));
+                        reused = true;
+                    }
+                }
+                if reused {
+                    continue;
+                }
+            }
+
+            let min_align = occs.iter().map(|o| o.align).min().unwrap_or(4);
+            let ret_ty = self.insts[occs[0].id as usize].ty;
+            let (func, off_v, mask) = match key {
+                HoistKey::Remap {
+                    func,
+                    idx,
+                    mask,
+                    umin_fn,
+                    limit,
+                    ..
+                } => {
+                    let raw_idx = match idx {
+                        RemapIdx::Direct(v) => v,
+                        RemapIdx::AndConst(v, k) => {
+                            let kv = self.i32(k);
+                            self.bin(lcd, Bin::And, v, kv)
+                        }
+                        RemapIdx::LShrConst(v, s) => {
+                            let sv = self.i32(s);
+                            self.bin(lcd, Bin::LShr, v, sv)
+                        }
+                        RemapIdx::AddLShrConst(v, ak, s) => {
+                            let akv = self.i32(ak);
+                            let sum = self.bin(lcd, Bin::Add, v, akv);
+                            let sv = self.i32(s);
+                            self.bin(lcd, Bin::LShr, sum, sv)
+                        }
+                    };
+                    let k40 = self.i32(40);
+                    let klim = self.i32(limit);
+                    let umin_v = self.call(lcd, V::Func(umin_fn), vec![k40, raw_idx, klim]);
+                    let k2 = self.i32(2);
+                    let shl_v = self.bin(lcd, Bin::Shl, umin_v, k2);
+                    (func, shl_v, mask)
+                }
+                HoistKey::TitleSrv {
+                    func,
+                    base,
+                    byte_off,
+                    mask,
+                    ..
+                } => {
+                    let off_v = match base {
+                        None => self.i32(byte_off),
+                        Some(bv) if byte_off == 0 => bv,
+                        Some(bv) => {
+                            let kv = self.i32(byte_off);
+                            self.bin(lcd, Bin::Add, bv, kv)
+                        }
+                    };
+                    (func, off_v, mask)
+                }
+            };
+            let op_k = self.i32(139);
+            let undef_i32 = self.undef(i32t);
+            let mask_v = self.i8(mask);
+            let align_v = self.i32(min_align);
+            let new_id = self.insts.len() as u32;
+            self.insts.push(Inst {
+                ty: ret_ty,
+                op: Op::Call(func, vec![op_k, handle, off_v, undef_i32, mask_v, align_v]),
+            });
+            self.blocks[lcd].body.push(new_id);
+            for occ in &occs {
+                repl.insert(occ.id, V::Inst(new_id));
+            }
+        }
+
+        if repl.is_empty() {
+            return false;
+        }
+        let sub = |v: V| -> V {
+            if let V::Inst(id) = v
+                && let Some(&nv) = repl.get(&id)
+            {
+                nv
+            } else {
+                v
+            }
+        };
+        for b in 0..self.blocks.len() {
+            for &pid in &self.blocks[b].phis {
+                map_operands(&mut self.insts[pid as usize].op, sub);
+            }
+            for &id in &self.blocks[b].body {
+                map_operands(&mut self.insts[id as usize].op, sub);
+            }
+            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term {
+                *c = sub(*c);
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -763,5 +1159,93 @@ mod tests {
             })
             .collect();
         assert_eq!(lanes, vec![0, 1, 0, 2]);
+    }
+
+    #[test]
+    fn hoist_sibling_ro_loads_deduplicates_across_branches_and_enables_vec_load() {
+        let (mut m, b0, srv_h, rbl, _, base, k0) = make_raw_srv_test_module();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let k139 = m.i32(139);
+        let undef = m.undef(i32t);
+        let m1 = m.i8(1);
+        let a4 = m.i32(4);
+        let k4 = m.i32(4);
+        let out_ty = m.func_ty(void, vec![i32t, f32t]);
+        let out_fn = m.function("dx.op.storeOutput.f32", out_ty, Some(Attr::NoUnwind), false);
+
+        // Block 0: proves `srv_h` is validly dereferenced at base+0, then branches to b1 / b2.
+        let r0 = m.call(b0, rbl, vec![k139, srv_h, base, undef, m1, a4]);
+        let v0 = m.extract(b0, r0, 0);
+        let cond = m.cmp(b0, super::super::pred::NE, base, k0);
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let b3 = m.new_block();
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+
+        // Block 1 and Block 2 both independently compute `base + 4` and load `srv_h[base + 4]`.
+        let o4_a = m.bin(b1, Bin::Add, base, k4);
+        let r4_a = m.call(b1, rbl, vec![k139, srv_h, o4_a, undef, m1, a4]);
+        let v4_a = m.extract(b1, r4_a, 0);
+        m.terminate(b1, Term::Br(b3));
+
+        let o4_b = m.bin(b2, Bin::Add, base, k4);
+        let r4_b = m.call(b2, rbl, vec![k139, srv_h, o4_b, undef, m1, a4]);
+        let v4_b = m.extract(b2, r4_b, 0);
+        m.terminate(b2, Term::Br(b3));
+
+        let p = m.phi(b3, f32t);
+        m.set_phi(p, vec![(v4_a, b1), (v4_b, b2)]);
+        let sum = m.bin(b3, Bin::Add, v0, p);
+        m.call(b3, out_fn, vec![k0, sum]);
+        m.terminate(b3, Term::Ret);
+
+        assert!(m.hoist_sibling_ro_loads(), "sibling srv[base+4] must hoist to b0");
+        m.drop_dead_insts();
+        assert!(m.coalesce_raw_buffer_loads(), "hoisted base+4 must coalesce with base+0 into Load2");
+        m.drop_dead_insts();
+
+        let mut total_loads = Vec::new();
+        for (bi, blk) in m.blocks.iter().enumerate() {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &m.insts[id as usize].op
+                    && m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"
+                {
+                    total_loads.push((bi, m.int_value(args[4]).unwrap()));
+                }
+            }
+        }
+        assert_eq!(total_loads, vec![(b0, 3)], "3 scalar loads across 3 blocks must collapse into 1 Load2 in b0");
+    }
+
+    #[test]
+    fn hoist_sibling_ro_loads_skips_when_buffer_write_present() {
+        let (mut m, b0, srv_h, rbl, rbs, base, k0) = make_raw_srv_test_module();
+        let i32t = m.int(32);
+        let k139 = m.i32(139);
+        let k140 = m.i32(140);
+        let undef = m.undef(i32t);
+        let m1 = m.i8(1);
+        let a4 = m.i32(4);
+        let k4 = m.i32(4);
+
+        let r0 = m.call(b0, rbl, vec![k139, srv_h, base, undef, m1, a4]);
+        let v0 = m.extract(b0, r0, 0);
+        let cond = m.cmp(b0, super::super::pred::NE, base, k0);
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+
+        m.call(b1, rbs, vec![k140, srv_h, a4, undef, v0, v0, v0, v0, m1, a4]);
+        let o4_a = m.bin(b1, Bin::Add, base, k4);
+        let _r4_a = m.call(b1, rbl, vec![k139, srv_h, o4_a, undef, m1, a4]);
+        m.terminate(b1, Term::Ret);
+
+        let o4_b = m.bin(b2, Bin::Add, base, k4);
+        let _r4_b = m.call(b2, rbl, vec![k139, srv_h, o4_b, undef, m1, a4]);
+        m.terminate(b2, Term::Ret);
+
+        assert!(!m.hoist_sibling_ro_loads(), "must not hoist when module has a buffer store");
     }
 }

@@ -1005,6 +1005,32 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
   - `p11h-caste5-B2` (P11H, heavy scene `drw=6,191` = `+117` draws vs P11G): **`33.73 FPS`**, **`p50 29.41 ms`**, **`actGPU 26.76 ms` (`-0.76 ms` at `+117` draws!)**, **`prep 15.10 ms` (`-1.05 ms`)**, **`rxpci 3,671 MB/s` (`-648 MB/s`)**, `card-hash 4 passes / 93 pieces`, `PSNR 16.60 / ROI_PSNR 26.86 dB PASS` (note: `run-diag-single.ps1` uses `repo-e/scripts/run-nvidia-fast.ps1` which still forces `VICTORY_CAST_E5=0` unless `-ExtraEnv 'VICTORY_CAST_E5=1'` is passed).
 - **GPU Pass Profile (`p11g-timing`, `VICTORY_OUR_PASS_TIMING=7`):** `31.19 ms` total = `14.90 ms` graphics (`6,262` draws, #1 PS `2af15279` `2.21 ms` + #2 PS `19acd330` `0.93 ms`) + `12.04 ms` compute (`545` CS, #1 `34fb51b8` `0.54 ms`, #2 `df11dcd0` `0.50 ms`, #3 `be6ce5d8` `0.43 ms`, #4 `2dc364df` `0.43 ms`) + `2.00 ms` our passes (`card-send 0.511`, `alias-copy 0.458`, `ambient-resolve 0.320`, `twin-copy 0.171`).
 
+---
+
+## 34. Batch P11I — Zero-Day FP16 `SV_Barycentrics` Elimination (`io.rs`), `Bin::SDiv` / Never-Zero Float Folding & Sibling RO Buffer Hoisting
+
+### Summary of Changes (Original Architectural Implementations, GPL-3.0-or-later)
+1. **`VICTORY_OPT_INTERP_LIVE` (default ON unless `"0"`, `crates/victory-shader/src/io.rs`, `emit/mod.rs`):**
+   - Fixed compiler bug where `io::raise()` scanned raw `inst.reads` (including implicit preserved old-dst VGPR reads inserted by `ir.rs`), falsely flagging every RDNA FP16 pixel interpolation (`v_interp_p1ll_f16 vT` -> `v_interp_p2_f16 vD, ..., vT` with `vD != vT`) as `Interp::Weighted` -> `per_vertex(row) == true` -> `flags::BARYCENTRICS` + `nointerpolation` + `3× AttributeAtVertex + 2× fsub + 2× FMad` on every FP16 pixel attribute row.
+   - Added `io::raise_structured(p, native, st: Option<&Structured>)`, `is_full_vgpr_overwrite()`, `live_non_folded_values()`, and forward ROBDD witness check `first_half_value_reachable()` (using read-only `st.bools.meet()`, clearing `avoided` at loop headers) proving full-32-bit overwrites across complementary branches and dominated blocks.
+2. **`VICTORY_OPT_P11I` (default ON unless `"0"`, `crates/victory-shader/src/emit/bitcode/opt.rs`, `vec_load.rs`, `emit/mod.rs`):**
+   - Fixed dead `Rcp` finiteness analysis by adding `Op::Bin(Bin::SDiv, a, b)` on `TypeDef::Float` (LLVM `fdiv`) to `bounded_inner()`, upgraded `bounded_float_bits()` with shared budget + Phi dedup + integer sign-bit stripping, and upgraded `FMin(36)` to `is_nonneg_f32_depth()`.
+   - Added `is_never_zero_f32()` / `is_never_zero_float_bits()` (`Rsqrt(bounded)`, `Rcp(bounded)`, `FDiv(k, bounded)`, `Exp2(bounded<=6)`, `positive_lower_bound_f32`), folding `fcmp oeq v, 0.0 -> false` and `fcmp une v, 0.0 -> true`, plus partial-zero `select(or(other, ma == 0.0), +0.0, ma * mb)` narrowing when `bounded(mb).is_some()` and sNaN-safe `1.0 * bounded -> bounded`.
+   - Added `hoist_sibling_ro_loads()` in `vec_load.rs` deduplicating identical read-only `rawBufferLoad`s across sibling/dominated blocks to their lowest common dominator `lcd` in write-free shaders, enabling downstream `coalesce_raw_buffer_loads()`.
+3. **Cache Hygiene (`crates/victory-shader/src/lib.rs`, `crates/victory-gpu/src/shader_cache.rs`):**
+   - Bumped `TRANSLATOR_VERSION` `27 -> 28` and hashed `VICTORY_OPT_INTERP_LIVE` and `VICTORY_OPT_P11I`. `lower.rs` (`655,315` B) and `host.rs` (`637,624` B) untouched.
+
+### Verification & Observed Results (`cache-p11i`, 3,700/3,700 warmed `warm-bad.txt = 0 B`, RTX 5070 native 1440p)
+- **Unit & Validation Tests:** `cargo test -p victory-shader --lib`: **404/404 PASS** (incl. `io::tests` 8/8, `opt::tests::p11i_fdiv_bounded_never_zero_and_partial_or_legacy_mul`, `vec_load::tests` 2/2); 25/25 hot shaders `dxil.dll` VALID (`-1,286` DXIL lines, **`207 -> 0` `attributeAtVertex`**, **`3 -> 0` `SV_Barycentrics`**, `-156` `rawBufferLoad`, `-44` `t251`, `-159` `fcmp0`); `warm --used --jobs 12` compiled **3,700/3,700** pipelines (`0` refused, `0` crashed, `warm-bad.txt = 0 B`).
+- **Live Native 1440p Runs (`Scale=1.0`, `Settle=60`, `Measure=45`, `cache-p11i`, `q=0`, `rustc_max=0`, `exit=0x00000000`, all 3 PNGs visually verified 100% lossless via `read_file`):**
+  - `p11i-ab-B1` (default env, `drw=5,778`, `ROI_PSNR 28.50 dB PASS`): **`med_p50 29.20 -> 28.60 ms` (`28.40 ms` steady last 6 windows vs `29.45 ms` in `p11h-ab-B1`, `-1.05 ms/f`)**, peak **`36.0 fps` (`27.8 ms/f`)**, `actGPU ~25.65 ms`, `pwr 149.8 W` (`+6.6 W` vs P11H).
+  - `p11i-caste5-B2` (`VICTORY_CAST_E5=1`, `drw=5,909`, `ROI_PSNR 29.15 dB PASS`): `med_p50 30.20 ms` (`actGPU ~27.3 ms`, slower than `CAST_E5=0` — likely Blackwell DCC disable on castable `R9G9B9E5` RT/UAV; kept `CAST_E5=0` in `run-nvidia-fast.ps1`).
+  - `p11i-timing` (`VICTORY_OUR_PASS_TIMING=7`, `ROI_PSNR 29.83 dB PASS`) vs `p11g-timing` (45 s steady median):
+    - **Total GPU card time:** **`32.43 -> 30.29 ms` (`-2.14 ms/f`)**.
+    - **Title Graphics Draws:** **`15.13 -> 12.65 ms` (`-2.48 ms/f`)** — matched-draw per-draw reductions across almost every hot pixel/mesh pipeline: `3b408d7e+c5d4ff74 -40.0%`, `867e5203+8866d7d1 -27.5%`, `db875f50 -22.7%`, `f841ad74+6695d7f5 -12.1%`, `ff2afa5e+3084ebdc -11.2%`, `fe660f2d+b0e293b1 -10.6%`, `adc5c689+64ea0f34 -8.1%`, `903776ba+47ec4323 -8.1%`, `25ebc920+1cd9bc63 -6.6%`.
+    - **Our Card Passes:** `2.02 -> 1.71 ms` (`card-hash 0.025 ms`, `card-send 0.190 ms`); **Title Compute:** `12.68 ms` (`1,886` dispatches) — now tied #1 GPU target with Graphics (`12.65 ms`).
+
+
 
 
 
