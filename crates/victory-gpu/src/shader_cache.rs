@@ -253,6 +253,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::bvh_no_hit() {
             bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
         }
+        // Every `VICTORY_*` switch the translator's own source reads
+        // (`victory-shader`'s build script finds them) plus translator source
+        // hash and host facts, so new switches (`VICTORY_HOST_FLOAT`,
+        // `VICTORY_WATERFALL_SHAPE`, `VICTORY_GROUP_PACK`,
+        // `VICTORY_PACK_BARRIERS`, `VICTORY_LDS_BOUNDS_EXEMPT`, etc.)
+        // automatically separate cached translations.
+        bytes.extend_from_slice(&victory_shader::emit::translation_fingerprint());
         bytes
     });
     let mut hash = blake3::Hasher::new();

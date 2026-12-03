@@ -324,7 +324,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
-        views_mut().whole.remove(&section)
+        let mut v = views_mut();
+        v.sections.remove(&section);
+        v.whole.remove(&section)
     };
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
@@ -529,6 +531,39 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
         }
     }
     runs
+}
+
+/// Whether all of `[at, at + len)` is shown by views of sections made
+/// committed: memory that is there, by the runtime's own record, with no
+/// question to the host. False says nothing (a part is not a view, or is of
+/// a section whose pages are committed one by one): the host is to be asked.
+pub(crate) fn shown_committed(at: usize, len: usize) -> bool {
+    let v = views();
+    let end = at.saturating_add(len.max(1));
+    let committed = |section: usize| v.sections.get(&section).is_some_and(|&(_, c)| c);
+    let Some((&base, &(bytes, section, _))) = v
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > at)
+    else {
+        return false;
+    };
+    if !committed(section) {
+        return false;
+    }
+    let (mut reached, mut last) = (base + bytes, section);
+    while reached < end {
+        let Some(&(bytes, section, _)) = v.views.get(&reached) else {
+            return false;
+        };
+        if section != last && !committed(section) {
+            return false;
+        }
+        last = section;
+        reached += bytes;
+    }
+    true
 }
 
 /// How the views cover `[at, at + len)`.
@@ -1433,6 +1468,40 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+
+    /// What views of committed sections show whole is there without asking
+    /// the host; anything else is not said to be.
+    #[test]
+    fn views_of_committed_sections_say_what_is_there() {
+        const K64: usize = 64 << 10;
+        // Addresses nothing has: only the record is asked.
+        let at = 0x7ff2_0000_0000_usize;
+        super::title_memory_section(0x51, 16 * K64 as u64, true);
+        super::title_memory_section(0x52, 16 * K64 as u64, false);
+        for (block, blocks, section, offset) in [
+            (0, 2, 0x51, 0),
+            (2, 1, 0x51, 9),
+            (3, 1, 0x52, 0),
+            (5, 1, 0x51, 12),
+        ] {
+            super::title_memory_view(at + block * K64, blocks * K64, section, (offset * K64) as u64);
+        }
+        let there = |from: usize, len: usize| super::shown_committed(at + from, len);
+        assert!(there(0, 3 * K64), "views that touch, from two places of the section");
+        assert!(there(100, 10));
+        assert!(there(2 * K64 - 1, 2), "across two views");
+        assert!(there(0, 0));
+        assert!(!there(0, 4 * K64), "the last of it in a section committed page by page");
+        assert!(!there(3 * K64, 1));
+        assert!(!there(4 * K64, K64), "no view");
+        assert!(!there(2 * K64, 4 * K64), "a hole in it");
+        assert!(there(5 * K64, K64));
+        assert!(!there(5 * K64, K64 + 1), "past the last view");
+        super::views_gone(at, 8 * K64);
+        assert!(!there(0, K64));
+        super::title_memory_section_gone(0x51);
+        super::title_memory_section_gone(0x52);
     }
 
     #[test]

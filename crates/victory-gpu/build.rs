@@ -47,7 +47,20 @@ fn main() {
     ];
     let source = crates.join("victory-shader/src");
     println!("cargo:rerun-if-changed={}", source.display());
-    files(&source, &mut all);
+    let mut translator = Vec::new();
+    files(&source, &mut translator);
+    // Files of tests only (`emit/*_tests.rs` or `*_tests/`, declared under `#[cfg(test)]`)
+    // cannot change a translation: an edit to one of them must not send every
+    // run back to translate the title's shaders anew.
+    translator.retain(|path| {
+        !path
+            .file_stem()
+            .is_some_and(|stem| stem == "tests" || stem.to_string_lossy().ends_with("_tests"))
+            && !path
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().ends_with("_tests"))
+    });
+    all.extend(translator);
     all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {

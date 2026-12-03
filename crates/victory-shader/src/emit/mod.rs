@@ -106,6 +106,8 @@ mod own_bits;
 mod p4_tests;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+#[cfg(all(test, windows))]
+mod pack_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -134,19 +136,22 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use link::{link_mesh, mesh_fits};
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_export_clamp};
+pub use lower::{
+    group_pack, host_settings, lds_clamped, lds_clamped_mesh, pack_barriers, set_host_max_wave,
+    set_host_nvidia, set_host_rdna, take_pack_why, with_export_clamp, with_program,
+};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD, PORTABLE_VIEWS,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD, PACK_FOLD, PORTABLE_VIEWS,
     REMAP_TITLE_VIRT_CAP, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP,
     SLOT_REMAP_COUNT, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     SlotRemapDynLayout, code_table_private, constants_raw, direct_cbv_tables, fast_wave_base,
-    heap_banks, raw_views, remap_dyn_per_bank, set_raw_views, set_view_heap_limit, slot_remap,
-    slot_remap_dyn_layout, view_heap_limit,
+    heap_banks, pack_grid, pack_group, raw_views, remap_dyn_per_bank, set_raw_views,
+    set_view_heap_limit, slot_remap, slot_remap_dyn_layout, view_heap_limit,
 };
 
 /// Whether programs that reach memory by address (ray tracing and what
@@ -413,17 +418,25 @@ pub fn rdna_float() -> u32 {
     })
 }
 
-/// On non-RDNA hosts (such as NVIDIA): which hardware float fast-paths of
-/// [`rdna`] are enabled (`VICTORY_HOST_FLOAT`, decimal or `0x` hex; default
-/// `MAX_MIN | LEGACY | MED3` = `7`, keeping `FRACT` off because NVIDIA `Frc`
-/// on tiny negative floats can round to `1.0`).
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
+/// same, each kept only where it gives the console's result to the bit on the
+/// card (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the
+/// legacy product then asks its factors whether one is 0 even where they are
+/// bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set of those
+/// bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none.
 pub fn host_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_HOST_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::MAX_MIN | rdna::LEGACY | rdna::MED3, rdna::ALL)
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
     })
 }
+
+/// What [`host_float`] may hold (never [`rdna::FRACT`]).
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset.
+pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
 
 /// The bits of [`rdna_float`].
 pub mod rdna {
@@ -440,6 +453,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`]: +0 wherever a factor is 0 (asked of the factors, not only
+    /// where the other may be an infinity or NaN), so the zeros' signs are the
+    /// hardware's too (`host_float`).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -461,6 +478,12 @@ pub fn switch_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
     for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+        if matches!(
+            name,
+            "VICTORY_BVH_NO_HIT" | "VICTORY_BVH_BUILDER" | "VICTORY_BVH_MISS"
+        ) {
+            continue;
+        }
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -468,6 +491,8 @@ pub fn switch_fingerprint() -> Vec<u8> {
         }
         out.push(0);
     }
+    out.push(u8::from(bvh_no_hit()));
+    out.push(u8::from(lower::intersect::bvh_miss()));
     out
 }
 
@@ -483,6 +508,12 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
     for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+        if matches!(
+            name,
+            "VICTORY_BVH_NO_HIT" | "VICTORY_BVH_BUILDER" | "VICTORY_BVH_MISS"
+        ) {
+            continue;
+        }
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -490,6 +521,8 @@ pub fn translation_fingerprint() -> Vec<u8> {
         }
         out.push(0);
     }
+    out.push(u8::from(bvh_no_hit()));
+    out.push(u8::from(lower::intersect::bvh_miss()));
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
@@ -1082,11 +1115,25 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let first = translate_retried(container);
-    if first.is_err() && speed::any() {
-        return speed::without(|| translate_retried(container));
+    struct RestoreOcclusion(bool);
+    impl Drop for RestoreOcclusion {
+        fn drop(&mut self) {
+            lower::intersect::OCCLUSION.set(self.0);
+        }
     }
-    first
+    let _occlusion = RestoreOcclusion(lower::intersect::note_program(container));
+    let run = || {
+        let first = translate_retried(container);
+        if first.is_err() && speed::any() {
+            return speed::without(|| translate_retried(container));
+        }
+        first
+    };
+    if lower::has_program() {
+        run()
+    } else {
+        lower::with_program(&hash::hex16(container), run)
+    }
 }
 
 fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1135,6 +1182,9 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    if !c.input.is_empty() && !lower::has_program() {
+        return lower::with_program(&hash::hex16(c.input), || emit(c, native, p, st, io, res));
+    }
     let r = emit_any(c, native, p, st, io, res);
     // (portB: the retry of a program that translated, soldsawn's, `VICTORY_WHOLE_SECTIONS=1`)
     if r.is_ok() && (!permutes_outside_sections(p) || !base_switch("VICTORY_WHOLE_SECTIONS")) {
@@ -1202,11 +1252,18 @@ fn emit_any(
         Ok((_, wave)) => too_wide(*wave),
         Err(e) => matches!(e, ShaderError::Unsupported { .. }),
     };
+    let defrag_off = std::env::var_os("VICTORY_DEFRAG").is_some_and(|v| v == "0")
+        && c.digest
+            == [
+                0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a,
+                0xa1, 0x23, 0xc6,
+            ];
     if refused
         && native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
         && pairs_on()
+        && !defrag_off
     {
         let again = paired(c, native, p, io, res);
         if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
@@ -1329,6 +1386,8 @@ fn paired_by_default(input: &[u8]) -> bool {
     let hex = hash::hex16(input);
     DEFAULT_WAVE_PAIRS_HASHES.contains(&hex.as_str())
         || (paired_known_on() && PAIRED_KNOWN_HASHES.contains(&hex.as_str()))
+        || (hex == "02384a60fda6f2d0"
+            && std::env::var_os("VICTORY_DEFRAG").is_none_or(|v| v != "0"))
 }
 
 fn wave_pairs_listed_for(override_list: Option<&std::ffi::OsStr>, input: &[u8]) -> bool {
@@ -1435,7 +1494,21 @@ fn emit_forms(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if !too_wide(*wave));
-        if cs_half && crate::fold::enabled() && fold_named(c) {
+        let defrag_off = std::env::var_os("VICTORY_DEFRAG").is_some_and(|v| v == "0")
+            && c.digest
+                == [
+                    0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a,
+                    0xa1, 0x23, 0xc6,
+                ];
+        let skipped = defrag_off
+            || (lower::wide_fallback_skipped()
+                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "1"));
+        if cs_half
+            && !skipped
+            && crate::fold::enabled()
+            && crate::fold::fits_host_regs(native.vgprs)
+            && fold_named(c)
+        {
             match folded(c, native, why) {
                 Ok(shader) => {
                     if why {
@@ -1544,8 +1617,11 @@ fn emit_forms(
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
         let safe_single_wave = wide_option.is_none()
+            && std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_none_or(|v| v != "0")
             && !wide_on
             && !driver_loop
+            && !lower::wide_fallback_skipped()
+            && !defrag_off
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // Where an approximate form below translates the program, the paired form
         // ([`paired`]) is tried first: it runs each console wave as one host wave and gives
@@ -1574,6 +1650,9 @@ fn emit_forms(
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && skipped {
+                break;
+            }
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
@@ -1654,7 +1733,7 @@ fn emit_forms(
                 }
             }
         }
-        if cs_half && local_on && !exact_only {
+        if cs_half && local_on && !exact_only && !skipped {
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {
@@ -1678,7 +1757,7 @@ fn emit_forms(
         // is entered and left (`lower::with_loose_lds`, approximate). A 32-lane host refuses
         // the 64-lane form outright, which drops every dispatch of the program.
         let loose_on = std::env::var_os("VICTORY_WAVE_LDS_LOOSE").is_none_or(|v| v != "0");
-        if cs_half && loose_on && !strict {
+        if cs_half && loose_on && !strict && !skipped {
             let bases = [forms[0].1.as_ref(), forms[1].1.as_ref()];
             for (name, f) in [("without early-outs", bases[0]), ("without skips", bases[1])] {
                 if let Some((p, st, io, res)) = f {
@@ -1706,7 +1785,7 @@ fn emit_forms(
         // wave-wide branches ([`widen`]) for a program still stuck, which a 32-lane host
         // would refuse. Programs that translate otherwise never get here and keep their forms.
         let wide_last = std::env::var_os("VICTORY_WAVE_WIDE_LAST").is_some_and(|v| v == "1");
-        if !wide_on && !driver_loop && wide_last {
+        if !wide_on && !driver_loop && wide_last && !skipped {
             let bases = [forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)];
             if let Some(base) = bases.into_iter().flatten().next() {
                 let again = widen(c, native, base, why, WidenMode::All);
@@ -1724,7 +1803,9 @@ fn emit_forms(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0")
+                && (!lower::wide_fallback_skipped()
+                    || std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")) =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All);
             match again {
@@ -2283,7 +2364,7 @@ fn emit_program(
         emit_program_plain(c, native, p, &st, io, &res)
     });
     match again {
-        Ok((shader, Some(w))) if w <= *wave => {
+        Ok((shader, Some(w))) if w <= *wave && !too_wide(Some(w)) => {
             lower::take_needs();
             Ok((shader, Some(w)))
         }

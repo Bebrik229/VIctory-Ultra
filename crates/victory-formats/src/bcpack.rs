@@ -752,10 +752,18 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
+/// Channel rotation bits; only BC7 modes 4 and 5 have a rotation field.
+fn rotation(mode: u16, ctrl: u16) -> usize {
+    if matches!(mode, 4 | 5) {
+        usize::from(ctrl >> 3 & 3)
+    } else {
+        0
+    }
+}
+
 /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
 /// with the rotated channel.
-fn bc7_precision(ctrl: u16) -> [u8; 4] {
-    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
+fn bc7_precision(mode: u16, rot: usize) -> [u8; 4] {
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
@@ -778,89 +786,121 @@ fn bc7<'a>(
         if ctrl == 0 {
             return Err(Error("unused BC7 control code"));
         }
-        let mode = usize::from(ctrl & 7);
-        let subsets = usize::from((ctrl & 0xff) >> 6);
-        let prec = bc7_precision(ctrl);
-        let three = subsets == 3;
-        let or0 = |v: u8| if three { 0 } else { v };
-        let if3 = |v: u8| if three { v } else { 0 };
-        let stored = [
-            [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
-            [
-                s[12],
-                s[13],
-                s[14],
-                s[15],
-                s[16],
-                s[17],
-                or0(s[18]),
-                or0(s[19]),
-            ],
-            [
-                s[20],
-                s[21],
-                if3(s[10]),
-                if3(s[11]),
-                if3(s[18]),
-                if3(s[19]),
-                0,
-                0,
-            ],
-        ];
         let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
-        let mut ep = Bc7Ep {
-            ctrl,
-            ..Default::default()
-        };
-        // Rows the reference lacks build on its first row.
-        let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
-        let columns = if prec[3] > 0 { 8 } else { 6 };
-        for c in 0..columns {
-            let p = prec[c / 2];
-            if p == 0 {
-                continue;
-            }
-            let mask = 0xffffu16 << (16 - p);
-            for (row, st) in stored.iter().enumerate().take(subsets) {
-                let v = st[c];
-                let residual =
-                    (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
-                let base = r.rows[if row < common { row } else { 0 }][c] & mask;
-                ep.rows[row][c] = base.wrapping_add(residual);
-            }
-        }
-        let bits = BC7_INDEX[mode];
         let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
-        let mut ix = Bc7Ix {
-            bits,
-            ..Default::default()
+        let mode = ctrl & 7;
+        let subsets = usize::from((ctrl >> 6) & 3);
+        let mut decode_block = |mode, subsets| bc7_block(s, ctrl, mode, subsets, r, rx, block);
+        // Specialize the standard layouts, preserving the encoded subset
+        // count for custom control tables.
+        history[i % HISTORY] = match (mode, subsets) {
+            (0, 3) => decode_block(0, 3),
+            (1, 2) => decode_block(1, 2),
+            (2, 3) => decode_block(2, 3),
+            (3, 2) => decode_block(3, 2),
+            (4, 1) => decode_block(4, 1),
+            (5, 1) => decode_block(5, 1),
+            (6, 1) => decode_block(6, 1),
+            (7, 2) => decode_block(7, 2),
+            _ => decode_block(mode, subsets),
         };
-        for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
-            if bits[set] == 0 {
-                continue;
-            }
-            for (k, o) in offsets.into_iter().enumerate() {
-                for (b, &byte) in s[o..o + 2].iter().enumerate() {
-                    let pair = nibbles(byte, k < 3);
-                    for (h, &v) in pair.iter().enumerate() {
-                        let p = 4 * k + 2 * b + h;
-                        ix.ix[set][p] = add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
-                    }
-                }
-            }
-        }
-        history[i % HISTORY] = (ep, ix);
-        bc7_pack(&ep, &ix, prec, block);
     }
     Ok(())
 }
 
-fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
+#[inline(always)]
+fn bc7_block(
+    s: &[u8],
+    ctrl: u16,
+    mode: u16,
+    subsets: usize,
+    r: &Bc7Ep,
+    rx: &Bc7Ix,
+    block: &mut [u8],
+) -> (Bc7Ep, Bc7Ix) {
+    let rot = rotation(mode, ctrl);
+    let prec = bc7_precision(mode, rot);
+    let three = subsets == 3;
+    let or0 = |v: u8| if three { 0 } else { v };
+    let if3 = |v: u8| if three { v } else { 0 };
+    let stored = [
+        [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
+        [
+            s[12],
+            s[13],
+            s[14],
+            s[15],
+            s[16],
+            s[17],
+            or0(s[18]),
+            or0(s[19]),
+        ],
+        [
+            s[20],
+            s[21],
+            if3(s[10]),
+            if3(s[11]),
+            if3(s[18]),
+            if3(s[19]),
+            0,
+            0,
+        ],
+    ];
+    let mut ep = Bc7Ep {
+        ctrl,
+        ..Default::default()
+    };
+    // Rows the reference lacks build on its first row.
+    let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
+    let columns = if prec[3] > 0 { 8 } else { 6 };
+    for c in 0..columns {
+        let p = prec[c / 2];
+        if p == 0 {
+            continue;
+        }
+        let mask = 0xffffu16 << (16 - p);
+        for (row, st) in stored.iter().enumerate().take(subsets) {
+            let v = st[c];
+            let residual = (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
+            let base = r.rows[if row < common { row } else { 0 }][c] & mask;
+            ep.rows[row][c] = base.wrapping_add(residual);
+        }
+    }
+    let bits = BC7_INDEX[usize::from(mode)];
+    let mut ix = Bc7Ix {
+        bits,
+        ..Default::default()
+    };
+    for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
+        if bits[set] == 0 {
+            continue;
+        }
+        for (k, o) in offsets.into_iter().enumerate() {
+            for (b, &byte) in s[o..o + 2].iter().enumerate() {
+                let pair = nibbles(byte, k < 3);
+                for (h, &v) in pair.iter().enumerate() {
+                    let p = 4 * k + 2 * b + h;
+                    ix.ix[set][p] = add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
+                }
+            }
+        }
+    }
+    bc7_pack(&ep, &ix, mode, subsets, rot, prec, block);
+    (ep, ix)
+}
+
+#[inline(always)]
+fn bc7_pack(
+    ep: &Bc7Ep,
+    ix: &Bc7Ix,
+    mode: u16,
+    subsets: usize,
+    rot: usize,
+    prec: [u8; 4],
+    out: &mut [u8],
+) {
     let ctrl = ep.ctrl;
-    let mode = ctrl & 7;
-    let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
-    let rot = usize::from(ctrl >> 3 & 3);
     let mut w = Bits::default();
     w.put(1 << mode, u32::from(mode) + 1);
     match mode {
@@ -1347,6 +1387,144 @@ mod tests {
         w.put(1, 1);
         w.put(1, 1);
         assert_eq!(dst, w.v.to_le_bytes());
+    }
+
+    /// Golden BC7 blocks from the scalar decoder. Each record after the first
+    /// references the previous block, crossing subset counts and index widths.
+    #[test]
+    fn bc7_all_modes_with_history() {
+        const WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        // Modes 0..7 use nonzero partitions or rotations where available.
+        // Repeat mode 4 with the other index selection bit, then exercise a
+        // custom table entry for mode 7 with one subset.
+        let controls = [
+            0x0bc0, 0x1181, 0x26c2, 0x2283, 0x0074, 0x005d, 0x0046, 0x3287, 0x004c, 0x0947,
+        ];
+        let mut t = Tables::parse(&tables()).unwrap();
+        t.ctrl7[..controls.len()].copy_from_slice(&controls);
+        let mut records = random_records(&WIDTHS, 2, controls.len(), true);
+        for (code, record) in records.iter_mut().enumerate() {
+            record[..4].copy_from_slice(&[0, 0, u8::from(code != 0), 0]);
+            record[30] = code as u8;
+        }
+        let src = stream(&t, &WIDTHS, 2, &records);
+        let mut out = vec![0; records.len() * 16];
+        decode(7, &src, &mut out, &t).unwrap();
+        let expected: [u128; 10] = [
+            0xc3d25f69fa53c70b8f5ca00b088e0377,
+            0x1213dfc681c9293f571799064930e946,
+            0x864b15e854df30801e97da1a2f0a3f34,
+            0x76f8b3e00776318fc9dbd950b83da628,
+            0x6e71e8cd8860f6b5b79819b79b94fed0,
+            0x179b117ebdbdb466d25af47d736f55e0,
+            0xf35f067ed8519a97291ca465dd710a40,
+            0x7247e0364d591be813dbd96d4424f280,
+            0x1dbe94a2e6371c80435c8faed1093f30,
+            0x0000000000441f7eb399b8dd7e9e8980,
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(out[16 * i..16 * (i + 1)], want.to_le_bytes(), "block {i}");
+        }
+    }
+
+    #[test]
+    fn bc7_rotation_applies_only_to_modes_4_and_5() {
+        const BC7_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        const CTRL7_OFFSET: usize = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
+        let tables_for = |ctrl: u16| {
+            let mut raw = tables();
+            raw[CTRL7_OFFSET..CTRL7_OFFSET + 2].copy_from_slice(&ctrl.to_le_bytes());
+            let t = Tables::parse(&raw).unwrap();
+            assert_eq!(t.ctrl7[0], ctrl);
+            t
+        };
+
+        let mut record = vec![0u8; 32];
+        for (i, &val) in [11, 23, 5, 19, 13, 29, 7, 17, 3, 25, 9, 21, 15, 31, 1, 12]
+            .iter()
+            .enumerate()
+        {
+            record[4 + i] = zigzag(val);
+        }
+        record[20] = zigzag(6);
+        record[21] = zigzag(14);
+
+        // Modes without a BC7 rotation field must ignore ctrl bits 4:3 instead of
+        // panicking on shift overflow (modes 0/1/3 with rot=1) or corrupting channels.
+        for (mode, subsets) in [(0u16, 3u16), (1, 2), (2, 3), (3, 2), (6, 1), (7, 2)] {
+            let base_ctrl = (subsets << 6) | mode;
+            let base_tables = tables_for(base_ctrl);
+            let base_src = stream(&base_tables, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
+            let mut want = [0u8; 16];
+            decode(7, &base_src, &mut want, &base_tables).unwrap();
+
+            for rot in 1..=3u16 {
+                let ctrl = base_ctrl | (rot << 3);
+                let t = tables_for(ctrl);
+                let src = stream(&t, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
+                let mut got = [0u8; 16];
+                decode(7, &src, &mut got, &t).unwrap();
+                assert_eq!(got, want, "mode {mode} rot {rot}");
+                assert_eq!(
+                    bc7_precision(mode, rotation(mode, ctrl)),
+                    bc7_precision(mode, rotation(mode, base_ctrl)),
+                    "mode {mode} rot {rot}"
+                );
+            }
+        }
+
+        // Modes 4 and 5 do have a 2-bit rotation field: rotation swaps alpha with channel rot-1.
+        for (mode, base_bits) in [(4u16, [5u8, 5, 5, 6]), (5u16, [7u8, 7, 7, 8])] {
+            for rot in 1..=3usize {
+                let ctrl = (1 << 6) | ((rot as u16) << 3) | mode;
+                let mut expected_prec = base_bits;
+                expected_prec.swap(3, rot - 1);
+                assert_eq!(
+                    bc7_precision(mode, rotation(mode, ctrl)),
+                    expected_prec,
+                    "mode {mode} rot {rot}"
+                );
+            }
+
+            // Decode mode 4/5 with rot=1 (swap R and A) and check the packed BC7 block.
+            let ctrl = (1 << 6) | (1 << 3) | mode;
+            let t = tables_for(ctrl);
+            let mut s = vec![0u8; 32];
+            s[4] = zigzag(0x21); // stored R0 (holds alpha precision after rot=1)
+            s[5] = zigzag(0x12); // stored R1
+            s[6] = zigzag(0x05); // stored G0
+            s[7] = zigzag(0x06); // stored G1
+            s[8] = zigzag(0x09); // stored B0
+            s[9] = zigzag(0x0a); // stored B1
+            s[10] = zigzag(0x0d); // stored A0 (holds color precision after rot=1)
+            s[11] = zigzag(0x0e); // stored A1
+            let src = stream(&t, &BC7_WIDTHS, 2, &[s]);
+            let mut dst = [0u8; 16];
+            decode(7, &src, &mut dst, &t).unwrap();
+
+            let color_bits = u32::from(base_bits[0]);
+            let alpha_bits = u32::from(base_bits[3]);
+            let mut w = Bits::default();
+            w.put(1 << mode, u32::from(mode) + 1);
+            w.put(1, 2); // rotation = 1
+            if mode == 4 {
+                w.put(0, 1); // indexSelectionBit = 0
+            }
+            // Endpoint order after rot=1 swaps indices 3 and 0: [3 (R), 1 (G), 2 (B), 0 (A)].
+            for (v, n) in [
+                (0x0d, color_bits),
+                (0x0e, color_bits),
+                (0x05, color_bits),
+                (0x06, color_bits),
+                (0x09, color_bits),
+                (0x0a, color_bits),
+                (0x21, alpha_bits),
+                (0x12, alpha_bits),
+            ] {
+                w.put(v, n);
+            }
+            assert_eq!(dst, w.v.to_le_bytes(), "mode {mode} rot 1");
+        }
     }
 
     #[test]

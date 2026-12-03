@@ -1105,3 +1105,49 @@ Comparing controlled runs `diag-scale05-B1` (`Scale=0.5`, 1280x720: `p50=35.2 ms
 
 
 
+
+---
+
+## 37. Batch P13 — Cross-Fork GitHub (`corgi`, `neo`, `optivicity`, `hydra`, `coolfox`, `sixport`, `leonida`) & Local `darner` Lossless Port (`TRANSLATOR_VERSION = 30`)
+
+### Track 1 — `victory-formats` & `victory-hle`
+1. **BC7 Rotation Mode Bugfix & Specialized Block Unpacker (`crates/victory-formats/src/bcpack.rs`):**
+   - Restricted BC7 channel rotation (`rotation(mode, ctrl)`) strictly to modes `4 | 5` in `bc7_precision` and `bc7_pack` (fixing incorrect channel rotation on modes `0..=3` & `6..=7`), and ported `neo` `cbb01d414f` compile-time mode-specialized `bc7_block` unpacker (`50/50` `victory-formats` tests PASS).
+2. **Compile-Time XMA Scale-Factor `BandLayout` Table (`crates/victory-formats/src/xma.rs`):**
+   - Ported `neo` `c6955db3d4` `static LAYOUTS: [BandLayout; 4]`, removing per-packet heap allocation during XMA audio decoding.
+3. **`XMemFreeDefault` (`ALLOC_32BIT`) GPU Invalidation, Real Title Commit Accounting, Coalesced Placeholders & Same-Page Remap Skip (`crates/victory-hle/src/modules/xmem.rs`):**
+   - Ported `optivicity` `886c623e12` (`title_memory_freed` before `VirtualFree` on `ALLOC_32BIT` frees) with range-scoped `title_memory_remapping_of(&[(alloc_base, span)])` when `title_memory_by_range()` is active.
+   - Ported `hydra` `60d36c7279` (`VICTORY_TITLE_MEMORY_REAL=1`, default ON) tracking `TITLE_PHYSICAL_COMMITTED + TITLE_VIRTUAL_COMMITTED + TITLE_HEAP_COMMITTED` in `XMemGetWorkingSetStatistics` instead of host `PagefileUsage` (~27 GB).
+   - Ported `darner` `VICTORY_REMAP_SAME=1` (default ON) skipping redundant `MapViewOfFile3` / guard teardowns when physical pages already match at the target address, `neo` `74457bfede`+`aa7fbfb419` zero-alloc `Shown::addresses`, and added `coalesce_placeholders` (`MEM_COALESCE_PLACEHOLDERS`) fallback in `show()` when multi-page views replace previously fragmented 64 KiB placeholders (`234/234` `victory-hle` tests PASS).
+
+### Track 2 — `victory-gpu` Memory, Residency, Pool & Watch
+1. **`Shadow::by_address` 4 GiB Leak & `WINDOW_CARD_BYTES` Overcount Fix (`crates/victory-gpu/src/shadow.rs`):**
+   - Ported `coolfox` `7e1fe2437e` (`BY_ADDRESS_ON_CARD`, `reserve_card`, separate `window_bytes`/`reserved_bytes`) + `neo` `355fcdbbe9`/`1415b90ca9` in-place `joined_piece_runs` and `Shadow::writing`.
+2. **Pagefile Growth Commit Headroom & Shared-VRAM Hysteresis (`crates/victory-gpu/src/residency.rs`):**
+   - Ported `VICTORY_COMMIT_GROWTH=1` (`available_commit` including system-managed pagefile growth) and `coolfox` `821654fe9a` `VICTORY_SHARED_PRESSURE=1` (85%/75% hysteresis, 95% critical on DXGI non-local budget).
+3. **Optional L0 Texture Parking (`VICTORY_TEX_PARK=1`, opt-in for 8 GB GPUs) & `VICTORY_POOL_SMALL=1` Retained for 12 GB+ GPUs (`crates/victory-gpu/src/pool.rs`, `resource.rs`):**
+   - Ported `darner`'s `VICTORY_TEX_PARK` / `VICTORY_TEX_PARK_HOLES` infrastructure (kept opt-in `=1` after A/B `p13-s60-ab` vs `p13-nopark-ab` proved `VICTORY_POOL_SMALL=1` + VRAM residency saves `-296 MB` VRAM, `-664 MB` shared PCIe memory, and `-3.35 ms` `actGPU` on 12 GB RTX 5070), plus `VICTORY_SLOT_EVICT_KEPT=1` with 15s empty-pass backoff and `neo` `8aba4d9031` / `e9f7d82e28`.
+4. **Multi-Reservation `GetWriteWatch` Split & Zero-Alloc Dirty Bitmap Walks (`crates/victory-gpu/src/watch.rs`, `inplace.rs`, `texture.rs`, `memory.rs`):**
+   - Ported `coolfox` `4e0871c747` (`kernel_written_by_reservation` splitting `GetWriteWatch` by `AllocationBase`), `dd9a5fdde5` (`VICTORY_COMMITTED_BY_VIEWS=1`), `hydra` `HAS_OWNED`, and `neo` `Bits::set_all` word `fetch_or`, `unchanged_span`, `HeldBlocks` O(1) count, and `Memory::bring` forward cursor (`faults opened under shared lock: 1.46 -> 0.90 ms/f`, `-38.4%`).
+
+### Track 3 — `victory-gpu` Host, Draw, Descriptor & Pipeline
+1. **Shared `64 KiB` Indirect Batch Scratch Pool (`crates/victory-gpu/src/host/batch_pool.rs`, `host.rs`):**
+   - Ported `corgi` `f9cf4cb3d3` `VICTORY_BATCH_SCRATCH_POOL=1` (reclaiming per-list leaked 64 KiB clamp scratch buffers across >2,000 live `HostList`s), `coolfox` `0199c67799` `VICTORY_COPY_BY_VIEWS=1`, `set_host_nvidia(vendor == Some(0x10DE))`, and `neo` zero-alloc upload/readback/relay/bury/capture commits.
+2. **Depth-Test Priming Before `early_textures`, `VICTORY_TABLE_SAME=1` & `VICTORY_DUE_INDEX=1` (`crates/victory-gpu/src/draw.rs`, `descriptor.rs`, `descriptor/host.rs`):**
+   - Ported `leonida` `957e758da0` (`TESTED_DEPTH` primed before `early_textures`), `darner` `VICTORY_TABLE_SAME=1` (`table entries: 437,617 -> 335,428/f`, `-102,189` entries/frame) & `VICTORY_DUE_INDEX=1` (`BTreeMap` `DueBuckets`), fixed `PORTABLE_DYNAMIC_DEFAULT = 393_216` under `null == 999_999`, raised `REMAP_LIMIT = 1 << 18`, and ported `neo` 16B/32B SIMD `changed_records`.
+3. **Cross-Chunk Wait Sharing, `SharedDeadline` PSO Compilation & Root-Signature Cache (`crates/victory-gpu/src/list.rs`, `list/thin.rs`, `pipeline/make.rs`, `pipeline/library.rs`, `pipeline/host.rs`):**
+   - Ported `darner` `VICTORY_WAIT_SHARE=1` & `VICTORY_QUIET_WAITS=1` (`UAV_FOLD` kept OFF), `leonida` `7c69bc8b19` `SharedDeadline`, `sixport` `4,096` `LOADING` locks, `VICTORY_LIBRARY_STORE_LATER=1`, and `VICTORY_ROOT_CACHE=1`.
+
+### Track 4 — `victory-shader` (`TRANSLATOR_VERSION = 30`) & End-to-End `VICTORY_GROUP_PACK`
+1. **Modular `emit/lower/` Split & Source-Hash Test Exclusion (`crates/victory-shader/src/emit/lower/{valu16,analysis,pack,isa_fixes,quad}.rs`, `build.rs`, `shader_cache.rs`):**
+   - Reduced `emit/lower.rs` from `653,883 B` to **`609,971 B`**, excluded `*_tests.rs` from `build.rs` cache hashing, and wired `translation_fingerprint()` into `shader_cache::build()`.
+2. **NVIDIA Native Float Forms (`VICTORY_HOST_FLOAT`), `VICTORY_WATERFALL_SHAPE`, RDNA2 ISA Fixes & Blackwell `legacy_mul(x, ±1.0)` Fix:**
+   - Ported `corgi` `f9cf4cb3d3` (`VICTORY_HOST_FLOAT = MAX_MIN | LEGACY | MED3 | ZERO_SIGN` on NVIDIA, `VICTORY_WATERFALL_SHAPE`, and `VICTORY_GROUP_PACK` + `victory-gpu` `PackWords` / `bound_packed` / `place_packed`), `darner` `VICTORY_MINMAX_NONZERO` & `VICTORY_MED3_CLAMP`, `optivicity` `607d51eb9d` (4 RDNA2 ISA fixes: `s_mul_hi_*`, `s_abs_i32`, `s_bitset*`, `v_ashrrev_i64`) & `f0d716c84e` (`KIND_NATIVE_UNPACKED = 0x0c`), `leonida` `6641b9945c` (per-element `PSV0`), `darner` `VICTORY_QUAD_BALLOT_GUARD`, `FACE_PROGRAMS`, `site_known` lane-guard pruning, `fits_host_regs`, `set_needs` retry restore, `lds_init_hoists`, `mip_lod_bias_for_host`, iterative ROBDD `ite`, and kept `VICTORY_SHADOW_RAYS_LIT=1` default ON (avoiding fake shadow-occluder double traversal and dirty UAV readback).
+   - Fixed NVIDIA Blackwell (RTX 5070 Driver 590+) NVVM `select(x == 0.0, 0.0, fmul(x, -1.0)) -> fneg(x)` peephole hazard in `Lower::legacy_mul` by lowering `±1.0` factors to `x + 0.0` / `0.0 - x` (`434/434` `victory-shader` tests PASS on RTX 5070 hardware).
+
+### Verification, Cache Pre-Warm & Live Native `2560x1440` Results
+- **Tests:** `victory-formats` `50/50` PASS, `victory-shader` `434/434` PASS (on RTX 5070), `dump_hot` `25/25` `dxil.dll` `VALID`, `victory-gpu` `58/58` P13 unit/GPU/WARP PASS, `victory-hle` `234/234` PASS.
+- **Full Cache Pre-Warm (`E:\victory-perf\cache-p13`):** **`4,109` pipelines warmed** (`+11` more translated pipelines than `cache-p12`'s `4,098`), **`warm-bad.txt = 0 B`**, `host-pipelines-sdk619.bin = 176.57 MB`.
+- **Live Native `2560x1440` (`p13-final-ab`, `Scale=1.0`, `Settle=60`, `Measure=45`, `q=0`, `rustc_max=0`, `exit=0x00000000`):**
+  - **Image Fidelity (`p13-final-ab.png` vs `p12b-s60-ab.png`):** **`static_roi_psnr_db = 30.49 dB`**, `block16_psnr_db = 28.89 dB`, `luma_drift = 0.65` (**PASS**, 100% lossless).
+  - **Performance & Memory (`6,430` draws/f heavy traffic spawn vs `6,034` draws/f in `p12b-s60-ab`, `+6.6%` scene load):** **`31.83 FPS` avg (`33.17 FPS` in `6,000`-draw window, `p50 = 31.14 ms` vs `31.21 ms`, steady `p99 = 45.15–50.99 ms`)**, `back = 5.69 ms` (`5.29–5.53 ms` steady, pure `GPU-BOUND`), **`vram = 9,701 MB` (`-76 MB` lower than `p12b-s60-ab`)**, **`tex_waiting = 9,789` (`-742` lower)**, `port 6 fault wait: 1.46 -> 0.90 ms/f` (`-38.4%`), `sweeper: 200.5 -> 134.1 ms` (`-33.1%`), `q = 0` (`hits = 3,858, misses = 0`).

@@ -1134,6 +1134,49 @@ fn emit_targeted_uav_barriers(
     }
 }
 
+/// (`VICTORY_WAIT_SHARE`, default on unless `0`) Deduplicates consecutive global
+/// waits on the same host list during thin-stream translation when only binds or
+/// waits ran in between.
+#[cfg(windows)]
+pub(super) fn wait_share() -> bool {
+    crate::toggled!("VICTORY_WAIT_SHARE")
+}
+
+#[cfg(windows)]
+std::thread_local! {
+    /// (`VICTORY_WAIT_SHARE`) Host list pointer of the last global wait during
+    /// `thin::translate` (`Some(0)` = active, no unshared global wait yet).
+    pub(super) static QUIET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+fn wait_shared(list: &crate::host::HostList) -> bool {
+    if !wait_share() {
+        return false;
+    }
+    let at = std::ptr::from_ref(list) as usize;
+    QUIET.with(|q| q.replace(Some(at)) == Some(at))
+}
+
+#[cfg(windows)]
+fn wait_needed(this: This) -> bool {
+    let mut out = true;
+    with_state(this, |list, state| out = state.wait_needed(list));
+    out
+}
+
+#[cfg(windows)]
+fn wrote_since_wait(this: This) -> bool {
+    let mut out = true;
+    with_state(this, |list, state| out = state.wrote_since_wait(list));
+    out
+}
+
+#[cfg(windows)]
+fn mark_waited(this: This) {
+    with_state(this, |_, state| state.mark_waited());
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -1171,7 +1214,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-            if collect_buffer_barriers_active() {
+            if !wrote_since_wait(this) && crate::draw::quiet_waits() {
+                count_barrier_elided(1);
+            } else if collect_buffer_barriers_active() {
                 let mut items = [ThinBufferBarrier::default(); MAX_THIN_BUF_BARRIERS];
                 let mut n = 0usize;
                 let mut overflow = false;
@@ -1188,7 +1233,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 }
                 if overflow {
                     count_buf_barrier_fallback_global(1, BufFbReason::Cap);
-                    host.push(UAV_BARRIER);
+                    if !host.as_slice().is_empty() || !wait_shared(list) {
+                        host.push(UAV_BARRIER);
+                    } else {
+                        count_barrier_elided(1);
+                    }
+                    mark_waited(this);
                 } else if n > 0
                     && !try_handle_buffer_barriers(
                         list,
@@ -1196,26 +1246,37 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                         crate::host::narrow::WaitKind::GraphicsAll,
                     )
                 {
-                    host.push(UAV_BARRIER);
+                    if !host.as_slice().is_empty() || !wait_shared(list) {
+                        host.push(UAV_BARRIER);
+                    } else {
+                        count_barrier_elided(1);
+                    }
+                    mark_waited(this);
                 }
             } else {
-                host.push(UAV_BARRIER);
+                if !host.as_slice().is_empty() || !wait_shared(list) {
+                    host.push(UAV_BARRIER);
+                } else {
+                    count_barrier_elided(1);
+                }
+                mark_waited(this);
             }
         }
         let has_global = host.as_slice().iter().any(|h| h.kind == 2 && h.first.is_null());
         if native {
             if has_global {
-                if list.take_uav_dirty() {
+                if (!wrote_since_wait(this) && crate::draw::quiet_waits()) || !list.take_uav_dirty() {
+                    host.retain(|h| !(h.kind == 2 && h.first.is_null()));
+                    count_barrier_elided(1);
+                } else {
                     host.retain(|h| h.kind != 2);
+                    mark_waited(this);
                     if crate::host::narrow::on() {
                         list.list.title_wait();
                     } else {
                         host.push(UAV_BARRIER);
                         count_barrier_emitted(1);
                     }
-                } else {
-                    host.retain(|h| !(h.kind == 2 && h.first.is_null()));
-                    count_barrier_elided(1);
                 }
             } else {
                 let targeted = host.as_slice().iter().filter(|h| h.kind == 2 && !h.first.is_null()).count() as u64;
@@ -1329,6 +1390,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
     } else {
+        with_state(this, |_, state| state.wrote());
         list.defer_copy(to, from, len);
     }
 }
@@ -1441,6 +1503,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.raw().CopyResource(to, from) };
+            with_state(this, |_, state| state.wrote());
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1502,6 +1565,9 @@ extern "system" fn copy_texture_region(
             static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let made = read_back(list, dst, x, y, z, src, source_box);
+            if made.is_ok() {
+                with_state(this, |_, state| state.wrote());
+            }
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
@@ -1668,6 +1734,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        with_state(this, |_, state| state.wrote());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1847,6 +1914,7 @@ extern "system" fn resolve(
                 );
             }
         }
+        with_state(this, |_, state| state.wrote());
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1902,6 +1970,7 @@ extern "system" fn clear_rtv(
             }
             list.list.raw().ClearRenderTargetView(rtv, color, rects);
         }
+        with_state(this, |_, state| state.wrote());
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1950,6 +2019,7 @@ extern "system" fn clear_dsv(
                 .raw()
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
+        with_state(this, |_, state| state.wrote());
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -2046,6 +2116,10 @@ extern "system" fn resolve_queries(
             defer_write(this, at as u64, what, 8);
         }
     }
+    #[cfg(windows)]
+    if count > 0 {
+        with_state(this, |_, state| state.wrote());
+    }
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -2097,6 +2171,11 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                     );
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+            }
+            if !wait_needed(this) || wait_shared(list) {
+                list.clear_uav_dirty();
+                count_barrier_elided(1);
+                return;
             }
             if native_elide() {
                 if !list.take_uav_dirty() {
@@ -4274,10 +4353,22 @@ pub(super) fn groups_need_uav_bool(count: u32, groups: *const u8) -> bool {
 
 #[cfg(windows)]
 fn emit_global_barrier_group(
+    this: This,
     list: &crate::host::HostList,
     kind: crate::host::narrow::WaitKind,
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    let full_wait = !crate::host::narrow::on() || kind == crate::host::narrow::WaitKind::GraphicsAll;
+    if full_wait {
+        if !wait_needed(this) || wait_shared(list) {
+            list.clear_uav_dirty();
+            count_barrier_elided(1);
+            return;
+        }
+    } else if !wrote_since_wait(this) && crate::draw::quiet_waits() {
+        count_barrier_elided(1);
+        return;
+    }
     if native_elide() {
         if !list.take_uav_dirty() {
             count_barrier_elided(1);
@@ -4325,7 +4416,7 @@ pub(super) fn barrier_groups_known(
     {
         if !native_barriers() {
             with_state(this, |_, state| state.synced());
-            emit_global_barrier_group(list, crate::host::narrow::WaitKind::GraphicsAll);
+            emit_global_barrier_group(this, list, crate::host::narrow::WaitKind::GraphicsAll);
             return;
         }
         if !needs_uav {
@@ -4336,7 +4427,7 @@ pub(super) fn barrier_groups_known(
             return;
         }
         with_state(this, |_, state| state.synced());
-        emit_global_barrier_group(list, kind);
+        emit_global_barrier_group(this, list, kind);
     }
 }
 
@@ -4359,7 +4450,7 @@ pub(super) fn barrier_groups_textures(
     {
         if !native_barriers() || handles.is_empty() {
             with_state(this, |_, state| state.synced());
-            emit_global_barrier_group(list, crate::host::narrow::WaitKind::GraphicsAll);
+            emit_global_barrier_group(this, list, crate::host::narrow::WaitKind::GraphicsAll);
             return;
         }
         if native_elide() && !list.is_uav_dirty() {
@@ -4369,7 +4460,7 @@ pub(super) fn barrier_groups_textures(
         if defer_texture_uav_barriers_active() {
             if !try_latch_named_texture_handles(list, handles, kind) {
                 with_state(this, |_, state| state.synced());
-                emit_global_barrier_group(list, kind);
+                emit_global_barrier_group(this, list, kind);
             }
             return;
         }
@@ -4378,7 +4469,7 @@ pub(super) fn barrier_groups_textures(
             let r = (raw & !3) as This;
             let Some(host_tex) = host_uav_texture_in(Some(list), r) else {
                 with_state(this, |_, state| state.synced());
-                emit_global_barrier_group(list, kind);
+                emit_global_barrier_group(this, list, kind);
                 return;
             };
             if !texs.iter().any(|t: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| {
@@ -4415,17 +4506,17 @@ pub(super) fn barrier_groups_targeted(
         }
         if !collect_buffer_barriers_active() || (tex_handles.is_empty() && buf_items.is_empty()) {
             with_state(this, |_, state| state.synced());
-            emit_global_barrier_group(list, kind);
+            emit_global_barrier_group(this, list, kind);
             return;
         }
         if defer_texture_uav_barriers_active() {
             if !buf_items.is_empty() && !try_handle_buffer_barriers(list, buf_items, kind) {
-                emit_global_barrier_group(list, kind);
+                emit_global_barrier_group(this, list, kind);
                 return;
             }
             if !tex_handles.is_empty() && !try_latch_named_texture_handles(list, tex_handles, kind) {
                 with_state(this, |_, state| state.synced());
-                emit_global_barrier_group(list, kind);
+                emit_global_barrier_group(this, list, kind);
             }
             return;
         }
@@ -4434,7 +4525,7 @@ pub(super) fn barrier_groups_targeted(
             let r = (raw & !3) as This;
             let Some(host_tex) = host_uav_texture_in(Some(list), r) else {
                 with_state(this, |_, state| state.synced());
-                emit_global_barrier_group(list, kind);
+                emit_global_barrier_group(this, list, kind);
                 return;
             };
             if !texs.iter().any(|t: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| {
@@ -4444,7 +4535,7 @@ pub(super) fn barrier_groups_targeted(
             }
         }
         if !buf_items.is_empty() && !try_handle_buffer_barriers(list, buf_items, kind) {
-            emit_global_barrier_group(list, kind);
+            emit_global_barrier_group(this, list, kind);
             return;
         }
         if !texs.is_empty() {
@@ -4479,7 +4570,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     {
         if !native_barriers() {
             with_state(this, |_, state| state.synced());
-            emit_global_barrier_group(list, crate::host::narrow::WaitKind::GraphicsAll);
+            emit_global_barrier_group(this, list, crate::host::narrow::WaitKind::GraphicsAll);
             return;
         }
         let (sync, kind) = enhanced_barrier::parse_in(list, count, groups);
@@ -4498,7 +4589,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 if defer_texture_uav_barriers_active() {
                     if !try_latch_resolved_textures(list, &texs, kind) {
                         with_state(this, |_, state| state.synced());
-                        emit_global_barrier_group(list, kind);
+                        emit_global_barrier_group(this, list, kind);
                     }
                     return;
                 }
@@ -4512,7 +4603,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             } => {
                 with_state(this, |_, state| state.synced());
                 if !try_handle_buffer_barriers(list, &buffers[..usize::from(buf_len)], kind) {
-                    emit_global_barrier_group(list, kind);
+                    emit_global_barrier_group(this, list, kind);
                     return;
                 }
                 if !textures.is_empty() {
@@ -4522,7 +4613,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     }
                     if defer_texture_uav_barriers_active() {
                         if !try_latch_resolved_textures(list, &textures, kind) {
-                            emit_global_barrier_group(list, kind);
+                            emit_global_barrier_group(this, list, kind);
                         }
                         return;
                     }
@@ -4532,7 +4623,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             }
             enhanced_barrier::GroupSync::Global => {
                 with_state(this, |_, state| state.synced());
-                emit_global_barrier_group(list, kind);
+                emit_global_barrier_group(this, list, kind);
             }
         }
     }

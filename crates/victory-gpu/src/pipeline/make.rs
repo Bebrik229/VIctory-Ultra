@@ -537,6 +537,79 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Whether concurrent recording threads share real wall-clock wait time per frame
+/// (`VICTORY_PIPELINE_WAIT_DEADLINE`, default on unless `0`, A/B-able via `VICTORY_AB`),
+/// instead of the first thread reserving 100% of `SPENT` upfront and starving
+/// sibling recording threads.
+fn shared_deadline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let default = *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PIPELINE_WAIT_DEADLINE").is_none_or(|v| v != "0")
+    });
+    crate::ab::pick("VICTORY_PIPELINE_WAIT_DEADLINE").unwrap_or(default)
+}
+
+/// Whether each pending pipeline only waits within a single compile-budget window
+/// from its first live request (`VICTORY_PIPELINE_WAIT_ONCE`, default on unless `0`).
+fn wait_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
+}
+
+#[derive(Clone, Copy)]
+struct SharedDeadline {
+    frame: u64,
+    elapsed: Duration,
+    waiters: usize,
+    active_since: Option<Instant>,
+}
+
+impl SharedDeadline {
+    const fn new() -> Self {
+        Self {
+            frame: u64::MAX,
+            elapsed: Duration::ZERO,
+            waiters: 0,
+            active_since: None,
+        }
+    }
+
+    fn enter(&mut self, frame: u64, budget: Duration, now: Instant) -> Duration {
+        if self.frame != frame {
+            *self = Self {
+                frame,
+                elapsed: Duration::ZERO,
+                waiters: 0,
+                active_since: None,
+            };
+        }
+        let cur = self.elapsed
+            + self
+                .active_since
+                .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        let left = budget.saturating_sub(cur);
+        if !left.is_zero() {
+            if self.waiters == 0 {
+                self.active_since = Some(now);
+            }
+            self.waiters += 1;
+        }
+        left
+    }
+
+    fn leave(&mut self, frame: u64, budget: Duration, now: Instant) {
+        if self.frame != frame {
+            return;
+        }
+        self.waiters = self.waiters.saturating_sub(1);
+        if self.waiters == 0
+            && let Some(since) = self.active_since.take()
+        {
+            self.elapsed = (self.elapsed + now.saturating_duration_since(since)).min(budget);
+        }
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
@@ -544,13 +617,70 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
-    let first_wait = p.first_wait.get_or_init(Instant::now);
-    let pipeline_left = budget.saturating_sub(first_wait.elapsed());
+    let now = Instant::now();
+    let pipeline_left = if wait_once() {
+        let first_wait = p.first_wait.get_or_init(|| now);
+        budget.saturating_sub(now.saturating_duration_since(*first_wait))
+    } else {
+        budget
+    };
     if pipeline_left.is_zero() {
         return;
     }
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
+    if shared_deadline() && shared_budget() {
+        static DEADLINE: [Mutex<SharedDeadline>; 2] = [const { Mutex::new(SharedDeadline::new()) }; 2];
+        let slot = &DEADLINE[usize::from(screen)];
+        let frame_left = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enter(frame, budget, now);
+        if frame_left.is_zero() {
+            return;
+        }
+        let left = frame_left.min(pipeline_left);
+        struct LeaveGuard<'a> {
+            slot: &'a Mutex<SharedDeadline>,
+            frame: u64,
+            budget: Duration,
+        }
+        impl Drop for LeaveGuard<'_> {
+            fn drop(&mut self) {
+                self.slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .leave(self.frame, self.budget, Instant::now());
+            }
+        }
+        let guard = LeaveGuard { slot, frame, budget };
+        let started = Instant::now();
+        let (lock, done) = &DONE;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while p.made.get().is_none() {
+            let rest = left.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
+            }
+            held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(held);
+        drop(guard);
+        let waited = started.elapsed().min(left);
+        if screen && waited > Duration::from_millis(500) {
+            tracing::info!(
+                ms = waited.as_millis() as u64,
+                made = p.made.get().is_some(),
+                shaders = ?p.shaders,
+                "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+            );
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::PipelineWaitUs,
+            started.elapsed().as_micros() as u64,
+        );
+        return;
+    }
+    // Legacy reservation mode (`VICTORY_PIPELINE_WAIT_DEADLINE=0`).
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
@@ -1248,5 +1378,26 @@ mod tests {
         let started = Instant::now();
         wait(&p, 900_001);
         assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn concurrent_threads_share_wall_clock_deadline_without_starvation() {
+        let budget = Duration::from_millis(500);
+        let t0 = Instant::now();
+        let mut d = SharedDeadline::new();
+        let left1 = d.enter(77, budget, t0);
+        assert_eq!(left1, budget);
+        // Second thread entering 10 ms later while thread 1 is still waiting gets 490 ms, not 0!
+        let left2 = d.enter(77, budget, t0 + Duration::from_millis(10));
+        assert_eq!(left2, Duration::from_millis(490));
+        // Both threads finish at +40 ms: total wall-clock elapsed charged to frame is 40 ms, not 80 ms.
+        d.leave(77, budget, t0 + Duration::from_millis(30));
+        assert_eq!(d.waiters, 1);
+        d.leave(77, budget, t0 + Duration::from_millis(40));
+        assert_eq!(d.waiters, 0);
+        assert_eq!(d.elapsed, Duration::from_millis(40));
+        // Recording gap of 200 ms with zero waiters does not consume wait budget.
+        let left3 = d.enter(77, budget, t0 + Duration::from_millis(240));
+        assert_eq!(left3, Duration::from_millis(460));
     }
 }

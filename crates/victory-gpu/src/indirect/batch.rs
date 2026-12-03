@@ -24,6 +24,8 @@ pub(crate) const JOBS: u32 = 256;
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
+// (a packed dispatch's record, `super::PACKED` bytes, fits a slot)
+const _: () = assert!(super::PACKED <= SLOT);
 /// The source buffers a pass can read.
 pub(crate) const SOURCES: usize = 4;
 /// The most executions charged by one job: the most a record costs (2^26)
@@ -38,7 +40,8 @@ ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
 // The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
-// record's offset in the source; its place in the scratch buffer; nothing.
+// record's offset in the source; its place in the scratch buffer; for a
+// dispatch, the console groups a host group runs of a packed program (0: one).
 ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
@@ -181,6 +184,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
+    if (kind == 2 && job.w > 1) {
+        // A packed program's dispatch (as the clamp of one execution writes it): the console's
+        // grid in three dwords, then the host's (at most 2^20 groups in all).
+        uint total = record[0] * record[1] * record[2];
+        uint n = (total + job.w - 1) / job.w;
+        uint hx = min(n, 65535u);
+        uint hy = hx == 0 ? 1u : (n + hx - 1) / hx;
+        dst_args.Store3(job.z, uint3(record[0], record[1], total));
+        dst_args.Store3(job.z + 12, uint3(hx, hy, 1));
+        return;
+    }
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }
@@ -208,10 +222,10 @@ pub(crate) struct Table {
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
-    /// How many executions each job is charged for so far.
-    times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// Jobs written so far.
+    jobs: u32,
+    /// The job and execution count of a record `(source, offset, kind, pack) -> (job, times)`.
+    known: std::collections::HashMap<(u32, u32, u32, u32), (u32, u32)>,
 }
 
 impl Table {
@@ -232,36 +246,67 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.place_packed(id, offset, kind, 0)
+    }
+
+    /// [`Table::place`] for a dispatch of a program that runs `pack` console groups to a host
+    /// group (over 1, `VICTORY_GROUP_PACK`): the place of the 24 bytes the pass writes for it
+    /// (`super::PACKED`), which another program's dispatch of the same record, or of the same
+    /// program not packed, does not share. From ProjectLeonida/mandy (GPL-3.0).
+    pub(crate) fn place_packed(&mut self, id: u64, offset: u64, kind: u32, pack: u32) -> Option<u64> {
+        use std::collections::hash_map::Entry;
+        let pack = if kind == 2 && pack > 1 { pack } else { 0 };
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let key = (source, offset, kind, pack);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
-        {
-            self.times[i as usize] += 1;
-            // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+        match self.known.entry(key) {
+            Entry::Occupied(mut found) => {
+                let (i, times) = found.get_mut();
+                if *times < TIMES {
+                    *times += 1;
+                    // SAFETY: the job's own word of the table ([`Table::new`]).
+                    unsafe { table.add(4 + 4 * *i as usize).write_volatile(job(source, kind, *times)) };
+                    return Some(place(*i));
+                }
+                let next = self.jobs;
+                if next == JOBS {
+                    return None;
+                }
+                *found.get_mut() = (next, 1);
+                self.jobs = next + 1;
+                // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                unsafe {
+                    let to = table.add(4 + 4 * next as usize);
+                    to.write_volatile(job(source, kind, 1));
+                    to.add(1).write_volatile(offset);
+                    to.add(2).write_volatile(self.base + next * SLOT);
+                    to.add(3).write_volatile(pack);
+                    table.write_volatile(self.jobs);
+                }
+                Some(place(next))
+            }
+            Entry::Vacant(slot) => {
+                let next = self.jobs;
+                if next == JOBS {
+                    return None;
+                }
+                slot.insert((next, 1));
+                self.jobs = next + 1;
+                // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+                unsafe {
+                    let to = table.add(4 + 4 * next as usize);
+                    to.write_volatile(job(source, kind, 1));
+                    to.add(1).write_volatile(offset);
+                    to.add(2).write_volatile(self.base + next * SLOT);
+                    to.add(3).write_volatile(pack);
+                    table.write_volatile(self.jobs);
+                }
+                Some(place(next))
+            }
         }
-        let i = self.times.len() as u32;
-        if i == JOBS {
-            return None;
-        }
-        self.times.push(1);
-        self.known.insert(key, i);
-        // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
-        unsafe {
-            let to = table.add(4 + 4 * i as usize);
-            to.write_volatile(job(source, kind, 1));
-            to.add(1).write_volatile(offset);
-            to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
-            table.write_volatile(i + 1);
-        }
-        Some(place(i))
     }
 }
 
@@ -386,7 +431,7 @@ pub(super) fn record_with(
         }
         barriers.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     } else {
-        if waits {
+        if waits && uav_dirty {
             barriers.push(uav_barrier());
         }
         barriers.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));

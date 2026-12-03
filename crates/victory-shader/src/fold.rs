@@ -51,6 +51,11 @@ const EXEC_HI: u8 = 127;
 const SCC: u8 = 253;
 /// VGPRs past the twins the rewrite uses itself.
 const TEMP_VGPRS: u16 = 2;
+const HOST_MAX_REGS: u16 = 255;
+
+pub(crate) fn fits_host_regs(console_vgprs: u16) -> bool {
+    2 * u32::from(console_vgprs) + u32::from(TEMP_VGPRS) <= u32::from(HOST_MAX_REGS)
+}
 
 /// Whether console wave64 compute programs that a 32-lane host cannot run in
 /// another exact form are folded: on unless `VICTORY_WAVE_FOLDED=0`. Part of
@@ -1701,4 +1706,18 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     Ok((folded, Folded { console_vgprs: n, host_threads: host }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_host_regs_caps_folded_vgprs_at_255() {
+        assert!(fits_host_regs(0));
+        assert!(fits_host_regs(64));
+        assert!(fits_host_regs(126)); // 2 * 126 + 2 = 254 <= 255
+        assert!(!fits_host_regs(127)); // 2 * 127 + 2 = 256 > 255
+        assert!(!fits_host_regs(256));
+    }
 }

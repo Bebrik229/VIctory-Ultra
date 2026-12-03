@@ -1182,9 +1182,49 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[inline]
+fn binds_only(op: u64) -> bool {
+    op == Plain::TOPOLOGY as u64
+        || op == Plain::STENCIL_REF as u64
+        || op == Plain::DEPTH_BOUNDS as u64
+        || op == Plain::COMPUTE_TABLE as u64
+        || op == Plain::GRAPHICS_TABLE as u64
+        || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == Plain::COMPUTE_VIEW as u64
+        || op == Plain::GRAPHICS_VIEW as u64
+        || op == Plain::SET_PIPELINE as u64
+        || matches!(
+            op,
+            VIEWPORTS
+                | SCISSORS
+                | BLEND_FACTOR
+                | HEAPS
+                | COMPUTE_CONSTANTS
+                | GRAPHICS_CONSTANTS
+                | INDEX_BUFFER
+                | VERTEX_BUFFERS
+        )
+}
+
+#[inline]
+fn waits(op: u64) -> bool {
+    op == BARRIER || op == BARRIER_GROUPS || op == Plain::SYNC as u64
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    struct Quiet;
+    impl Drop for Quiet {
+        fn drop(&mut self) {
+            super::QUIET.set(None);
+        }
+    }
+    let _quiet = super::wait_share().then(|| {
+        super::QUIET.set(Some(0));
+        Quiet
+    });
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -1194,6 +1234,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         calls += 1;
         if calls % 64 == 0 {
             skip = left();
+        }
+        if op == EXTERNAL || (!binds_only(op) && !waits(op)) {
+            super::QUIET.with(|q| {
+                if q.get().is_some() {
+                    q.set(Some(0));
+                }
+            });
         }
         #[cfg(feature = "diagnostics")]
         let op_t0 = std::time::Instant::now();

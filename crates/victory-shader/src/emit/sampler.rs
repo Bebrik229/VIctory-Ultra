@@ -46,6 +46,18 @@ impl StaticSampler {
         }
     }
 
+    /// The mip LOD bias clamped to D3D12's `[-16.0, 15.99]` static-sampler
+    /// range (`D3D12_MIP_LOD_BIAS_MIN..=D3D12_MIP_LOD_BIAS_MAX`). The
+    /// hardware's signed 14-bit 6.8 field spans `[-32.0, +31.996]`, which
+    /// `D3D12SerializeVersionedRootSignature` rejects when left unclamped.
+    pub fn mip_lod_bias_for_host(&self) -> f32 {
+        if self.mip_lod_bias.is_nan() {
+            0.0
+        } else {
+            self.mip_lod_bias.clamp(-16.0, 15.99)
+        }
+    }
+
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
@@ -182,6 +194,27 @@ mod tests {
                 assert_eq!(s.filter_for_host(false), s.filter);
                 assert_eq!(s.filter_for_host(true), s.filter);
             }
+        }
+    }
+
+    #[test]
+    fn host_mip_lod_bias_clamps_to_d3d12_static_sampler_range() {
+        let base = StaticSampler::from_words([0; 4]);
+        for (bias, want) in [
+            (-32.0f32, -16.0),
+            (-16.0, -16.0),
+            (-2.0, -2.0),
+            (0.0, 0.0),
+            (15.5, 15.5),
+            (15.99, 15.99),
+            (31.996, 15.99),
+            (f32::NAN, 0.0),
+        ] {
+            let s = StaticSampler {
+                mip_lod_bias: bias,
+                ..base
+            };
+            assert_eq!(s.mip_lod_bias_for_host(), want, "bias={bias}");
         }
     }
 }

@@ -2,6 +2,31 @@
 //! to keep `lower.rs` comfortably under the 640 KiB file-size cap.
 
 use super::*;
+use crate::emit::bitcode::Module;
+
+/// `VICTORY_MINMAX_NONZERO` (default on unless `0`): when one operand of `v_max_f32` /
+/// `v_min_f32` is a constant whose magnitude bits are non-zero, the two operands are
+/// never both zero, so DXIL `FMax` / `FMin` is bit-exact without the signed-zero select.
+pub(in crate::emit) fn minmax_nonzero_on() -> bool {
+    #[cfg(test)]
+    if TEST_RDNA.get() == Some(0) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MINMAX_NONZERO").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_MED3_CLAMP` (default on unless `0`): when two operands of `v_med3_f32` are
+/// non-zero, non-denormal, non-NaN constants, `min(max(x, lo), hi)` is bit-exact on
+/// every host (including NaN `x`, which `FMax(NaN, lo)` maps to `lo`).
+pub(in crate::emit) fn med3_clamp_on() -> bool {
+    #[cfg(test)]
+    if TEST_RDNA.get() == Some(0) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MED3_CLAMP").is_none_or(|v| v != "0"))
+}
 
 impl Lower<'_> {
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
@@ -11,6 +36,11 @@ impl Lower<'_> {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         if host_rdna() & crate::emit::rdna::MAX_MIN != 0 {
+            return r;
+        }
+        let nonzero =
+            |m: &Module, v: V| m.float_k(v).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
+        if minmax_nonzero_on() && (nonzero(&self.s.m, a) || nonzero(&self.s.m, b)) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -61,6 +91,11 @@ impl Lower<'_> {
                 return self.binary(36, t, high);
             }
         }
+        if med3_clamp_on()
+            && let Some(r) = self.med3_clamp(a, b, third)
+        {
+            return r;
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -72,5 +107,26 @@ impl Lower<'_> {
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
         self.s.m.select(c, nan, least, median)
+    }
+
+    /// Exact clamp form `min(max(x, lo), hi)` when two of the three operands are
+    /// normal or infinite constants (no NaN, no zero, no denormal).
+    fn med3_clamp(&mut self, a: V, b: V, third: V) -> Option<V> {
+        let k = [a, b, third].map(|v| self.s.m.float_k(v).map(f32::to_bits));
+        let (x, c1, c2) = match k {
+            [None, Some(p), Some(q)] => (a, p, q),
+            [Some(p), None, Some(q)] => (b, p, q),
+            [Some(p), Some(q), None] => (third, p, q),
+            _ => return None,
+        };
+        let odd = |k: u32| k & 0x7FFF_FFFF > 0x7F80_0000 || k & 0x7F80_0000 == 0;
+        if odd(c1) || odd(c2) {
+            return None;
+        }
+        let key = |k: u32| if k & 0x8000_0000 != 0 { !k } else { k | 0x8000_0000 };
+        let (lo, hi) = if key(c1) <= key(c2) { (c1, c2) } else { (c2, c1) };
+        let (lo, hi) = (self.s.m.f32(lo), self.s.m.f32(hi));
+        let t = self.binary(35, x, lo);
+        Some(self.binary(36, t, hi))
     }
 }

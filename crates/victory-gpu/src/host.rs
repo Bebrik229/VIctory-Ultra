@@ -862,11 +862,15 @@ fn bury(finished: u64) {
         }
         let done: Vec<(u64, Retired)> = {
             let mut retired = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-            let popped = if n == 0 {
-                Vec::new()
+            let popped = if retired.back().is_some_and(|(at, _)| *at <= finished) {
+                std::mem::take(&mut *retired).into()
             } else {
-                retired.drain(..n).collect()
+                let n = retired.partition_point(|(at, _)| *at <= finished);
+                if n == 0 {
+                    Vec::new()
+                } else {
+                    retired.drain(..n).collect()
+                }
             };
             shard
                 .oldest
@@ -1225,8 +1229,10 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
+            let vendor = crate::indirect::vendor(&device);
+            let amd = vendor == Some(0x1002);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            victory_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
         }
         let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         let device10 = device.cast::<ID3D12Device10>().ok();
@@ -4127,7 +4133,7 @@ mod relay_tests {
         // Copy a: piece 3 under two ranges, flagged under the first only;
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true, 1), (a, 4, false, 0), (a, 3, false, 0), (b, 3, false, 0), (b, 9, true, 2)];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags);
         assert!(fetch.iter().any(|f| (f.0, f.1) == (a, 3)));
         assert!(!fetch.iter().any(|f| (f.0, f.1) == (a, 4)));
         assert!(!fetch.iter().any(|f| (f.0, f.1) == (b, 3)));
@@ -4295,18 +4301,24 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
+/// Sorts and merges overlapping or adjacent non-empty `(from, to)` ranges in place.
+fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    ranges.dedup_by(|right, left| {
+        if right.0 <= left.1 {
+            left.1 = left.1.max(right.1);
+            true
+        } else {
+            false
+        }
+    });
+}
+
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
-    }
-    *ranges = out;
+    coalesce_ranges(ranges);
 }
 
 /// Whether anything is in the air.
@@ -5203,14 +5215,15 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                line.signals_in_hand = items.iter().filter_map(|l| if let &Late::Signal(f, v) = l { Some((f, v)) } else { None }).collect();
+                line.in_hand.clear();
+                line.signals_in_hand.clear();
+                for item in &items {
+                    match *item {
+                        Late::Write(at, what, bytes) => line.in_hand.push((at, what, bytes)),
+                        Late::Signal(f, v) => line.signals_in_hand.push((f, v)),
+                        Late::Run(_) => {}
+                    }
+                }
                 if card_steps::stage() > 0 {
                     line.landing = card_steps::writers(&items);
                 }
@@ -5251,12 +5264,12 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         if shadow.carded() {
             continue;
         }
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        join_ranges(&mut spans, declared.iter().copied());
-        for &(from, to) in &spans {
-            shadow.relay_compared(from, to - from);
-        }
-        work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+        with_read_back_ranges(declared, |spans| {
+            for &(from, to) in spans {
+                shadow.relay_compared(from, to - from);
+                work.push((shadow.clone(), from, to));
+            }
+        });
     }
     RelayBack { work, found: None }
 }
@@ -5496,6 +5509,9 @@ mod panel;
 mod place;
 mod prelude_pool;
 pub(crate) mod prio;
+mod batch_pool;
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_imports))]
+pub(crate) use batch_pool::batch_scratch_line;
 mod uav_pool;
 pub(crate) use uav_pool::{allocator_trim, leave_uav_pool};
 pub(crate) mod rec;
@@ -5745,6 +5761,32 @@ fn read_backs(list: &HostList, scratch: &mut crate::texback::Scratch) {
     }
 }
 
+std::thread_local! {
+    static READ_BACK_RANGES: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+fn with_read_back_ranges(declared: &[(usize, usize)], f: impl FnOnce(&[(usize, usize)])) {
+    match declared {
+        [] => f(&[]),
+        [one] => {
+            if one.0 < one.1 {
+                f(declared);
+            } else {
+                f(&[]);
+            }
+        }
+        _ => {
+            let mut spans = READ_BACK_RANGES.take();
+            spans.clear();
+            spans.extend_from_slice(declared);
+            coalesce_ranges(&mut spans);
+            f(&spans);
+            spans.clear();
+            READ_BACK_RANGES.set(spans);
+        }
+    }
+}
+
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
@@ -5756,16 +5798,9 @@ fn hand_back(back: &[Declared]) {
             if shadow.carded() {
                 continue;
             }
-            let mut sorted = declared.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
-            work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
+            with_read_back_ranges(declared, |spans| {
+                work.extend(spans.iter().map(|&(from, to)| (shadow.clone(), from, to)));
+            });
         }
         #[cfg(feature = "diagnostics")]
         let scanning = std::time::Instant::now();
@@ -5795,21 +5830,14 @@ fn hand_back(back: &[Declared]) {
         // MB shaders wrote. Only ranges that overlap or touch are
         // joined: what lies between two was not given to shaders (the
         // snapshot does not hold it).
-        let mut sorted = declared.clone();
-        sorted.sort_unstable();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in sorted {
-            match spans.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => spans.push((from, to)),
+        with_read_back_ranges(declared, |spans| {
+            for &(from, to) in spans {
+                let written = shadow.copy_back(from, to - from);
+                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::compared(from, to - from, written);
             }
-        }
-        for (from, to) in spans {
-            let written = shadow.copy_back(from, to - from);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::compared(from, to - from, written);
-        }
+        });
         shadow.copy_back_done(declared);
     }
 }
@@ -6187,8 +6215,14 @@ impl Host {
             return None;
         }
         // The ranges this submission's shaders may write, per copy.
-        let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let declared: std::borrow::Cow<'_, [Declared]> = if crate::picked::lands() {
+            let carded: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
+            std::borrow::Cow::Owned(crate::picked::with(carded, &picked.written))
+        } else if declared.iter().all(|(shadow, _)| shadow.carded()) {
+            std::borrow::Cow::Borrowed(declared)
+        } else {
+            std::borrow::Cow::Owned(declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect())
+        };
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
@@ -6228,7 +6262,7 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty, &masked) } else { None };
         taking.end();
         Some(send_split::CardTake {
-            declared,
+            declared: declared.into_owned(),
             looked,
             sent_as,
             dirty,
@@ -6398,16 +6432,8 @@ impl Host {
         // results go behind those of plans still in the air.
         let mut at = work.taken;
         let first_result = at;
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
+        for (shadow, mut spans) in declared {
+            coalesce_ranges(&mut spans);
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
@@ -6586,26 +6612,17 @@ impl Host {
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
                 plan.check_gpu_ro(differs);
-                let flags: Vec<(usize, u32, bool, u32)> = plan
-                    .ranges
-                    .iter()
-                    .filter(|r| !r.picked)
-                    .flat_map(|r| {
-                        (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
-                            let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
-                            // A piece the compare did not flag but `torn`
-                            // wants comes down whole: its mask is of the
-                            // flight that flagged it, not of this one.
-                            let parts = match flagged {
-                                true => flagged_parts(marks, r.compared, r.at + p),
-                                false => 0,
-                            };
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted, parts)
-                        })
+                let fetched = flagged_pieces(plan.ranges.iter().filter(|r| !r.picked).flat_map(|r| {
+                    (0..r.span.pieces).map(move |p| {
+                        let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+                        let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
+                        let parts = match flagged {
+                            true => flagged_parts(marks, r.compared, r.at + p),
+                            false => 0,
+                        };
+                        (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted, parts)
                     })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                }));
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -8843,6 +8860,12 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset();
+        if batch_pool::batch_pool() {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            if args.1 == 0 && !args.0.is_empty() {
+                batch_pool::give_batches(std::mem::take(&mut args.0));
+            }
+        }
         self.reset_uav_scratch();
         self.list.restart();
         passtime::reset(self.list.raw());
@@ -10138,8 +10161,14 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = uav_pool::BATCH_ARGS_BYTES;
-            let made = uav_pool::take_uav(host()?, size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
+            let made = match batch_pool::take_batch_scratch() {
+                Some(buf) => buf,
+                None => {
+                    let buf = uav_pool::take_uav(host()?, size)?;
+                    name(&buf, || format!("indirect batches {size:#x}"));
+                    buf
+                }
+            };
             args.0.push(made);
         }
         args.1 += 1;
@@ -10867,10 +10896,10 @@ fn written_views(at: usize, len: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// (Coder W) `VICTORY_ASK_KEPT_EARLY=1` ([`Batch::flush_all`]).
+/// (Coder W) `VICTORY_ASK_KEPT_EARLY` (default on unless `0`, [`Batch::flush_all`]).
 fn ask_kept_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_KEPT_EARLY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_KEPT_EARLY").is_none_or(|v| v != "0"))
 }
 
 /// (Coder W, diagnostics) Flushes that left the ask ahead out ([`ask_kept_early`]).
@@ -11870,13 +11899,53 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
-    if !title_dst && len >= 64 << 10 {
+    if !title_dst && copy_by_views() {
+        read_around(src, dst, len);
+    } else if !title_dst && len >= 64 << 10 {
         read_sparse(src, dst, len);
     } else {
         read_pieces(src, dst, len);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// (`VICTORY_COPY_BY_VIEWS`, default on unless `0`, provenance:
+/// `DoubleGhosty/cool_fox` `0199c67799`, GPL-3.0-or-later) Uses `inplace::shown_runs`
+/// instead of `VirtualQuery` / page-by-page kernel reads when copying sparse title
+/// pool memory into a host buffer.
+fn copy_by_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_BY_VIEWS").is_none_or(|v| v != "0"))
+}
+
+fn read_around(src: *const u8, dst: *mut u8, len: usize) {
+    let start = src as usize;
+    let runs = crate::inplace::shown_runs(start, len);
+    if runs.is_empty() {
+        if len >= 64 << 10 {
+            read_sparse(src, dst, len);
+        } else {
+            read_pieces(src, dst, len);
+        }
+        return;
+    }
+    // SAFETY: `!title_dst` caller guarantees `dst..dst + len` is mapped writable host memory.
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    zero_between(dst_slice, start, &runs);
+    #[cfg(feature = "diagnostics")]
+    {
+        let shown: usize = runs.iter().map(|&(_, n)| n).sum();
+        if shown < len {
+            crate::copystat::add(crate::copystat::C::Unmapped, (len - shown) as u64);
+        }
+    }
+    for (at, n) in runs {
+        let to = dst.wrapping_add(at - start);
+        if !read(at as *const u8, to, n) {
+            read_pieces(at as *const u8, to, n);
+        }
+    }
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
@@ -11973,15 +12042,12 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
             got += n;
             continue;
         }
-        // (What failed may have written its first pages.)
-        piece.fill(0);
         for_pieces(at, n, 64 << 10, |from, n| {
             let piece = &mut dst[from - start..from - start + n];
             if read_into(from as *const u8, piece) {
                 got += n;
                 return;
             }
-            piece.fill(0);
             for_pieces(from, n, 4 << 10, |from, n| {
                 let piece = &mut dst[from - start..from - start + n];
                 if read_into(from as *const u8, piece) {

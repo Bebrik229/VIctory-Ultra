@@ -858,3 +858,100 @@ fn a_node_test_that_answers_no_hit_reads_nothing_on_hardware_and_warp() {
     }
     assert!(ran_devices > 0, "no SM 6.6 device available");
 }
+
+#[test]
+fn shadow_ray_programs_are_told_by_name() {
+    use super::lower::intersect::{is_shadow_ray_program, occlusion_program};
+    assert!(is_shadow_ray_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(!is_shadow_ray_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
+    assert!(!is_shadow_ray_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
+    assert!(!is_shadow_ray_program(b"..CS_CollisionRaytraced.."));
+    assert!(!is_shadow_ray_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+}
+
+#[test]
+fn shadow_ray_stand_in_occluder_hits_without_memory_loads_on_hardware_and_warp() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran_devices = 0;
+    for wide in [true, false] {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::lower::intersect::TEST_MISS.set(false);
+                super::lower::intersect::OCCLUSION.set(false);
+            }
+        }
+        let reset = Reset;
+        super::lower::intersect::TEST_MISS.set(true);
+        super::lower::intersect::OCCLUSION.set(true);
+        let (shader, _) = build(wide, WHOLE).expect("lowers with shadow stand-in");
+        drop(reset);
+
+        assert!(!shader.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(!shader.root_uavs.contains(&super::SLOT_FAULTS));
+
+        let mut data = vec![0u32; (THREADS * RECORD / 4) as usize];
+        for t in 0..THREADS as usize {
+            let base = t * (RECORD / 4) as usize;
+            let active = t < 16;
+            let kind = (t % 8) as u32;
+            data[base] = ((t as u32 + 1) << 6) | kind;
+            data[base + 1] = if wide { 0x12u32 } else { 0 };
+            data[base + 2] = 100.0f32.to_bits();
+            data[base + 6] = 1.0f32.to_bits();
+            data[base + 9] = 1.0f32.to_bits();
+            data[base + 12] = u32::from(active);
+        }
+
+        let boxes = [8u32, bvh::NONE, bvh::NONE, bvh::NONE];
+        let hit_t = (100.0f32 * 0.996f32).to_bits();
+        let triangle = [hit_t, 1.0f32.to_bits(), 0.25f32.to_bits(), 0.25f32.to_bits()];
+        let miss = bvh::MISS.map(f32::to_bits);
+
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: compute_pipeline failed: {e}"));
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        views: &[
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Raw,
+                            },
+                            View::RawUav(4 * THREADS),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: dispatch failed: {e}"));
+            for t in 0..THREADS as usize {
+                let got = &out[0][4 * t..4 * t + 4];
+                let want = if t >= 16 {
+                    BEFORE
+                } else if matches!(t % 8, 4 | 5) {
+                    boxes
+                } else if (t % 8) < 4 {
+                    triangle
+                } else {
+                    miss
+                };
+                assert_eq!(got, want, "{label} wide={wide} thread {t}");
+            }
+            ran_devices += 1;
+        }
+    }
+    assert!(ran_devices > 0, "no SM 6.6 device available");
+}

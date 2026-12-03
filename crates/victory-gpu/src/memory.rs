@@ -226,6 +226,8 @@ impl Memory {
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        // Ours alone to write ([`fill`]): its writes are told, not asked for.
+        crate::watch::own(entries, bytes as usize);
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -393,7 +395,17 @@ impl Memory {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
+        crate::watch::own(at, ARENA as usize);
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+            crate::watch::disown(at);
+            // SAFETY: the reservation just made, which nothing else knows of.
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualFree(
+                    at as *mut _,
+                    0,
+                    windows_sys::Win32::System::Memory::MEM_RELEASE,
+                );
+            }
             return false;
         };
         self.arenas.push((n, at));
@@ -421,6 +433,7 @@ impl Memory {
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { self.entry(page).write_volatile(0) };
+                crate::watch::owner_wrote(self.entry(page) as usize, 8);
             }
         }
         self.stats.gone += 1;
@@ -509,6 +522,9 @@ impl Memory {
         }
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let now = answer.as_ref().map_or(1, |a| a.0.max(1));
+        // The write-watch answer has one mark per page, in page order.
+        let mut pending = answer.as_ref().map(|(_, written)| written.as_slice());
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -518,25 +534,44 @@ impl Memory {
             }
             held.looked = frame;
             self.stats.looked += 1;
-            let wrote = answer
-                .as_ref()
-                .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
-            let now = answer.as_ref().map_or(1, |a| a.0);
-            let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
-            if !stale {
-                continue;
+            if held.taken != 0
+                && let Some(pending) = &mut pending
+            {
+                let page = page as usize;
+                if pending.first().is_some_and(|&(at, _)| at < page) {
+                    let skipped = pending.partition_point(|&(at, _)| at < page);
+                    *pending = &pending[skipped..];
+                }
+                let Some((&(at, write), rest)) = pending.split_first() else {
+                    continue;
+                };
+                if at != page {
+                    continue;
+                }
+                *pending = rest;
+                if write <= held.taken {
+                    continue;
+                }
             }
-            let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+            let never = std::mem::replace(&mut held.taken, now) == 0;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
+            let mut wrote = (usize::MAX, 0);
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                let changed = merge(&title, ours, never);
+                if changed != 0 {
+                    wrote = (wrote.0.min(piece), piece + PIECE);
+                }
+                self.stats.changed += changed as u64 * 4;
+            }
+            if wrote.0 < wrote.1 {
+                crate::watch::owner_wrote(held.at + wrote.0, wrote.1 - wrote.0);
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -625,7 +660,6 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
-        crate::watch::wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -646,7 +680,7 @@ impl Memory {
             let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                crate::watch::owner_wrote(held.at + at, n);
             }
             at += n;
         }
@@ -854,6 +888,7 @@ fn fill(entry: *mut u32, n: usize, offset: u64) {
         entry.add(1).write_volatile(offset as u32);
         entry.write_volatile(n as u32 + 1);
     }
+    crate::watch::owner_wrote(entry as usize, 8);
 }
 
 /// The bytes of a packed structure whose first two dwords these are: the

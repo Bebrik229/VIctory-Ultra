@@ -1786,6 +1786,16 @@ impl Module {
         opt_p8: bool,
         opt_p9: bool,
     ) -> bool {
+        self.simplify_legacy_mul_guards_with(opt_p7c, opt_p8, opt_p9, false)
+    }
+
+    pub(super) fn simplify_legacy_mul_guards_with(
+        &mut self,
+        opt_p7c: bool,
+        opt_p8: bool,
+        opt_p9: bool,
+        zero_sign: bool,
+    ) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -1903,17 +1913,37 @@ impl Module {
                 match kind {
                     Some(factor) => {
                         // One-sided guard `factor == 0.0` (only emitted when `factor` is finite or other is finite).
+                        // With `zero_sign` (`rdna::ZERO_SIGN` on NVIDIA), keep `+0.0` whenever `factor` can be `0.0`.
                         let factor_nz = (factor == ma && nz_a) || (factor == mb && nz_b);
-                        if factor_nz || (opt_p7c && ba && bb) {
+                        if factor_nz || (!zero_sign && opt_p7c && ba && bb) {
                             replace.insert(id, f);
                         }
                     }
                     None => {
                         // Two-sided guard (`FMin(FAbs, FAbs) == 0.0` or `(a == 0.0) || (b == 0.0)`).
-                        if nz_a || nz_b || (ba && bb) || ma == mb {
+                        let elim = if zero_sign {
+                            (nz_a && nz_b) || ma == mb
+                        } else {
+                            nz_a || nz_b || (ba && bb) || ma == mb
+                        };
+                        let narrow_to = if zero_sign {
+                            if nz_a {
+                                Some(mb)
+                            } else if nz_b {
+                                Some(ma)
+                            } else {
+                                None
+                            }
+                        } else if ba {
+                            Some(ma)
+                        } else if bb {
+                            Some(mb)
+                        } else {
+                            None
+                        };
+                        if elim {
                             replace.insert(id, f);
-                        } else if ba || bb {
-                            let finite = if ba { ma } else { mb };
+                        } else if let Some(finite) = narrow_to {
                             // Reuse existing `fcmp oeq finite, 0.0` if `c` is `(za || zb)`.
                             let reused = if let V::Inst(oi) = c
                                 && let Op::Bin(Bin::Or, xa, xb) = self.insts[oi as usize].op

@@ -922,6 +922,7 @@ fn log_memory() {
     {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        crate::host::batch_scratch_line();
         let [copies, bytes] = crate::resource::host_pressure_reclaimed();
         let [blocks, block_bytes] = crate::pool::let_go();
         tracing::info!(

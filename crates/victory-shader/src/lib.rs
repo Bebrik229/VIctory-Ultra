@@ -23,7 +23,7 @@ pub mod structure;
 /// cached translation (`victory-gpu`'s `shader_cache`): bump it with any
 /// change that alters the translation of a shader (its DXIL or what the
 /// host binds for it) so stale cached entries rebuild automatically.
-pub const TRANSLATOR_VERSION: u32 = 29; // 29: P12B dead-guard VGPR select elision (keep_old) and Wave64 one-half LDS barrier batching (lds_batch)
+pub const TRANSLATOR_VERSION: u32 = 30; // 30: P13 NVIDIA bit-exact float forms, group packing, RDNA2 ISA fixes, PSV0 per-element names, XDAT 0x0c, and Wave32/visual fixes
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

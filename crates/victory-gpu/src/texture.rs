@@ -1524,7 +1524,8 @@ impl Staging {
     /// ([`unchanged`]).
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) =
+            hash.map(|hash| (self.first, self.read, hash));
     }
 
     /// (C3, `VICTORY_BAKE_DELTA`) Whether nothing has written the texture's
@@ -1998,37 +1999,41 @@ fn staged_from(resource: This) -> u32 {
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
+    unchanged_span(resource, first).is_some()
+}
+
+/// On a match, returns the title span for the requested view. The digest
+/// covers the level range previously uploaded, which can differ from the view.
+#[allow(dead_code)]
+pub(crate) fn unchanged_span(resource: This, first: u32) -> Option<(u64, u64)> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
-        return false;
+        return None;
     }
-    let Some(copy) = crate::resource::made_copy(resource) else {
-        return false;
-    };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
-    };
-    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
-        return false;
-    };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
-        return false;
-    };
-    let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return false;
-    }
-    let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
-            return false;
+    let copy = crate::resource::made_copy(resource)?;
+    let (from, bytes, held) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let view_bytes = if first == 0 && from == 0 {
+        // Staging recorded the same first-plane span as a view from mip zero.
+        bytes as u64
+    } else {
+        let texture = crate::resource::texture_layout(&desc)?;
+        let layout = &texture.planes[0].layout;
+        let wanted = crate::resource::read_from(layout, first);
+        if from > wanted.max(copy.base) {
+            return None;
         }
-        digest(read) == held
+        layout.bytes_from(wanted)
+    };
+    with_read(bytes, |read| {
+        (crate::host::read_there(memory, read) != 0 && digest(read) == held)
+            .then_some((memory as u64, view_bytes))
     })
 }
 
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
+#[allow(dead_code)]
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let layout = crate::resource::texture_layout(&desc)?;
@@ -2055,6 +2060,13 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *BY_VIEWS.get_or_init(|| {
+        std::env::var_os("VICTORY_COMMITTED_BY_VIEWS").is_none_or(|v| v != "0")
+    }) && crate::inplace::shown_committed(at as usize, len)
+    {
+        return true;
+    }
     if by_query() {
         return committed_by_query(at, len);
     }
@@ -2242,8 +2254,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         return Some(s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
-    else {
+    let Some(layout) = crate::resource::first_texture_plane_layout(&desc) else {
         once!(
             ?desc,
             "texture contents without a console layout not uploaded"

@@ -184,6 +184,12 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     .ok()
 }
 
+/// The layout of the first console texture plane, moved from the full layout.
+#[cfg(windows)]
+pub(crate) fn first_texture_plane_layout(desc: &ResourceDesc) -> Option<texture::Layout> {
+    texture_layout(desc)?.planes.into_iter().next().map(|plane| plane.layout)
+}
+
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
 /// aligned), textures their console layout (formats it does not know:
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
@@ -1913,9 +1919,9 @@ pub(crate) fn placed_target_raws(address: u64) -> Option<(usize, usize)> {
 }
 
 /// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// byte count and hash of the title memory it was read from.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<(u32, usize, crate::texture::Digest)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1963,6 +1969,41 @@ struct Hosted {
     raw_twin_plane: std::sync::atomic::AtomicUsize,
     /// Protection timestamp (`crate::host::moment`) when remade after `slot_evict`.
     slot_protected: std::sync::atomic::AtomicU64,
+}
+
+/// Since the start, with `VICTORY_TEX_PARK=1` (`crate::pool::park_on`):
+/// textures the card had no room for whose whole copy was let be made (in a
+/// card hole, else parked); and those that could not be ([`park_admit`]).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) static PARK_ADMITS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether title texture `this`, which the card has no room for, may have its
+/// whole host copy made now with `VICTORY_TEX_PARK=1`: one the texture pool
+/// places (`crate::pool::texture`), so that what fits no card hole is parked in
+/// L0 host memory and nothing falls back to a committed resource on the card.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn park_admit(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ok = !this.is_null() && crate::pool::on() && {
+        let r = resource(this);
+        parkable(&r.desc, r.host.clear.is_some(), crate::tiles::wanted())
+    };
+    PARK_ADMITS[usize::from(!ok)].fetch_add(1, Relaxed);
+    ok
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+fn parkable(desc: &ResourceDesc, clear: bool, tiles: bool) -> bool {
+    fills(desc)
+        && desc.sample_count <= 1
+        && !clear
+        && !tiles
+        && footprint(desc).is_some_and(|f| f.size <= 64 << 20)
+        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2478,16 +2519,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 }
 
 #[cfg(windows)]
+fn texture_budget_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
+    })
+}
+
+#[cfg(windows)]
 fn texture_room(memory: Option<[u64; 4]>, reusable: impl FnOnce() -> u64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
-    });
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = texture_budget_limit() {
         return limit.saturating_sub(filled);
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -2748,9 +2793,11 @@ pub(crate) fn commit_cut_tick(memory: Option<[u64; 4]>) {
     use std::sync::atomic::Ordering::Relaxed;
     let floor = commit_floor();
     let Some([budget, used, ..]) = memory else { return };
-    let Some((_, _, avail_commit, total_commit)) = crate::residency::memory_status_raw() else {
+    let Some(status) = crate::residency::memory_status() else {
         return;
     };
+    let avail_commit = crate::residency::available_commit(&status);
+    let total_commit = status.ullTotalPageFile;
     let reusable = crate::pool::texture_room().saturating_add(crate::tiles::free_bytes());
     let counted = used
         .saturating_sub(reusable)
@@ -2915,7 +2962,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
                 on_demand[1] += bytes;
                 continue;
             }
-            let Some(layout) = texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
+            let Some(layout) = first_texture_plane_layout(&desc) else {
                 c[6] += 1;
                 continue;
             };
@@ -4329,6 +4376,59 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
 }
 
 #[cfg(windows)]
+fn slot_evict_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SLOT_EVICT_KEPT").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(any(windows, test))]
+fn slot_plan(evicting: bool, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
+    if !evicting && used <= high {
+        return (false, 0);
+    }
+    match used.saturating_sub(low) {
+        0 => (false, 0),
+        need => (true, need.min(cap)),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn slot_plan_for_queue(
+    evicting: bool,
+    budget: u64,
+    counted: u64,
+    (high, low, cap): (u64, u64, u64),
+    line: u64,
+    align: bool,
+) -> (bool, u64) {
+    let percent = budget / 100;
+    let (high, low) = if align && line > 0 {
+        let high = (percent * high).min(line - 1);
+        let low = (percent * low).min(high.saturating_sub(percent * 6));
+        (high, low)
+    } else {
+        let line_pct = (line * 100 / budget.max(1)).clamp(50, 97);
+        let high = high.min(line_pct);
+        let low = low.min(high.saturating_sub(6).max(40));
+        (percent * high, percent * low)
+    };
+    slot_plan(evicting, counted, high, low, cap)
+}
+
+/// Empty passes (when bindless or active table-kept textures block eviction)
+/// back off for 15 s so descriptor-heap scans do not stall every second for zero gain.
+#[cfg(any(windows, test))]
+fn slot_evict_backoff_ms(evicted: u64, over_budget: bool) -> u64 {
+    if evicted == 0 {
+        15_000
+    } else if over_budget {
+        2_000
+    } else {
+        5_000
+    }
+}
+
+#[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4339,7 +4439,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     let evict_idle_ms = if over_budget {
         3_000
     } else {
-        idle_ms.clamp(4_500, 15_000)
+        idle_ms.clamp(4_000, 15_000)
     };
     let cutoff = record_frame_ring(frame, now_ms, evict_idle_ms);
     let Some(((high_pct, low_pct, cap), [budget, used, ..])) = slot_evict_settings().zip(video) else {
@@ -4348,24 +4448,22 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     if budget == 0 {
         return;
     }
+    let count_kept = slot_evict_kept();
     let reusable = crate::pool::texture_room().saturating_add(crate::tiles::free_bytes());
-    let counted = used
-        .saturating_sub(reusable)
-        .saturating_add(crate::shadow::card_room_kept())
-        .saturating_add(targets_room_kept());
-    let line = texture_line(budget);
-    let pct = budget / 100;
-    let high_bytes = (pct * high_pct).min(line.saturating_sub(64 << 20));
-    let low_bytes = (pct * low_pct).min(high_bytes.saturating_sub(pct * 6));
-    let was_evicting = EVICTING.load(Relaxed);
-    let (on, need) = if !was_evicting && counted <= high_bytes {
-        (false, 0)
+    let counted = if count_kept {
+        used.saturating_sub(reusable)
+            .saturating_add(crate::shadow::card_room_kept())
+            .saturating_add(targets_room_kept())
     } else {
-        match counted.saturating_sub(low_bytes) {
-            0 => (false, 0),
-            n => (true, n.min(if over_budget { cap.max(768 << 20) } else { cap })),
-        }
+        used.saturating_sub(reusable)
     };
+    let line = texture_line(budget);
+    let cap = if over_budget { cap.max(768 << 20) } else { cap };
+    let align = count_kept
+        && texture_budget_limit().is_none()
+        && KINDS[1].load(Relaxed) + crate::tiles::given_total() >= texture_floor_bytes(Some(budget));
+    let (on, need) =
+        slot_plan_for_queue(EVICTING.load(Relaxed), budget, counted, (high_pct, low_pct, cap), line, align);
     EVICTING.store(on, Relaxed);
     if need == 0 || now_ms < NEXT_MS.load(Relaxed) {
         return;
@@ -4421,7 +4519,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         }
     }
     if copies.is_empty() {
-        NEXT_MS.store(now_ms.saturating_add(10_000), Relaxed);
+        NEXT_MS.store(now_ms.saturating_add(slot_evict_backoff_ms(0, over_budget)), Relaxed);
         return;
     }
     let (mut slot_map, kept_cnt, blocked_cnt) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
@@ -4492,14 +4590,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
             None => {}
         }
     }
-    let backoff = if evicted_n == 0 {
-        12_000
-    } else if over_budget {
-        1_500
-    } else {
-        4_000
-    };
-    NEXT_MS.store(now_ms.saturating_add(backoff), Relaxed);
+    NEXT_MS.store(
+        now_ms.saturating_add(slot_evict_backoff_ms(evicted_n, over_budget)),
+        Relaxed,
+    );
     if evicted_n > 0 {
         RO_COPY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         tracing::info!(
@@ -5016,7 +5110,11 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    made_copy(resource)?
+        .holds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|(first, _, hash)| (first, hash))
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -7038,6 +7136,21 @@ float4 lit() : SV_Target { return 1.0; }
         // Recovers by 128 MiB/s once headroom >= floor + 1 GiB:
         let c3 = next_cut(c1, CutInputs { headroom: 5500 << 20, ..base });
         assert_eq!(c3, 128 << 20);
+    }
+
+    #[test]
+    fn slot_evict_plan_and_empty_pass_backoff() {
+        assert_eq!(slot_evict_backoff_ms(0, false), 15_000);
+        assert_eq!(slot_evict_backoff_ms(0, true), 15_000);
+        assert_eq!(slot_evict_backoff_ms(4, true), 2_000);
+        assert_eq!(slot_evict_backoff_ms(4, false), 5_000);
+
+        let budget = 8000 << 20;
+        let line = 5272 << 20;
+        // Aligned queue plan triggers before the queue's byte line when kept reserves push `counted` above `line - 1`.
+        let (on, need) = slot_plan_for_queue(false, budget, 5365 << 20, (85, 77, 384 << 20), line, true);
+        assert!(on);
+        assert_eq!(need, 384 << 20);
     }
 }
 

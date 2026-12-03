@@ -119,10 +119,23 @@ impl Heap {
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = *INDEX_SHIFTS.get(self.desc.kind as usize)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
+    }
+
+    /// The descriptor start handles inside this heap that lie at or past
+    /// `host_count`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn unmirrored_handles(&self, host_count: u32) -> Option<std::ops::RangeInclusive<u64>> {
+        if host_count >= self.desc.count {
+            return None;
+        }
+        let step = u64::from(increment(self.desc.kind)?);
+        let first = self.start.checked_add(u64::from(host_count) * step)?;
+        let last = self.start.checked_add(u64::from(self.desc.count - 1) * step)?;
+        Some(first..=last)
     }
 }
 
@@ -400,7 +413,10 @@ pub(crate) fn round_mark() -> u64 {
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
-    let (from, to) = (at as u64, at as u64 + len as u64);
+    if len == 0 {
+        return false;
+    }
+    let (from, to) = (at as u64, (at as u64).saturating_add(len as u64));
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
 }
 
@@ -948,10 +964,13 @@ impl Drop for Heap {
     }
 }
 
+const STRIDES: [u32; 4] = [32, 16, 128, 128];
+const INDEX_SHIFTS: [u8; 4] = [5, 4, 7, 7];
+
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    STRIDES.get(kind as usize).copied()
 }
 
 /// Device method.
@@ -2818,6 +2837,54 @@ mod tests {
         }
         assert_eq!(shapes(), 1);
         assert_eq!(VIEWS.read().unwrap().list.len(), before_entries);
+    }
+
+    #[test]
+    fn heap_indices_include_interior_bytes_and_exclude_the_end() {
+        for (kind, step) in [(0, 32u64), (1, 16), (2, 128), (3, 128)] {
+            let heap = Heap {
+                object: Object::new(&FUNCTIONS),
+                desc: HeapDesc {
+                    kind,
+                    count: 3,
+                    flags: 0,
+                    nodes: 0,
+                },
+                id: 1,
+                start: 0x1000,
+                memory: None,
+                #[cfg(windows)]
+                host: std::sync::OnceLock::new(),
+                #[cfg(windows)]
+                pending: std::sync::Mutex::new(Vec::new()),
+                #[cfg(windows)]
+                written: None,
+            };
+            assert_eq!(heap.index(0x0fff), None);
+            assert_eq!(heap.index(0x1000), Some(0));
+            assert_eq!(heap.index(0x1000 + step - 1), Some(0));
+            assert_eq!(heap.index(0x1000 + step), Some(1));
+            assert_eq!(heap.index(0x1000 + 3 * step - 1), Some(2));
+            assert_eq!(heap.index(0x1000 + 3 * step), None);
+            assert_eq!(heap.unmirrored_handles(3), None);
+            assert_eq!(heap.unmirrored_handles(1), Some((0x1000 + step)..=(0x1000 + 2 * step)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn in_shader_heap_takes_no_empty_range_and_does_not_overflow() {
+        let _ = in_shader_heap(usize::MAX - 7, 16);
+        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        heaps.push((0x1000, 0x2000, 0));
+        drop(heaps);
+        let empty_inside = in_shader_heap(0x1800, 0);
+        let one_inside = in_shader_heap(0x1800, 1);
+        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        heaps.retain(|&(_, _, at)| at != 0);
+        drop(heaps);
+        assert!(!empty_inside);
+        assert!(one_inside);
     }
 }
 

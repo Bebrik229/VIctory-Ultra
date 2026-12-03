@@ -539,8 +539,11 @@ impl Module {
                     changed = true;
                 }
                 if opt_p6b && passes & FOLD != 0 {
+                    let zero_sign =
+                        crate::emit::lower::host_rdna() & crate::emit::rdna::ZERO_SIGN != 0;
                     changed |= self.p6b_peepholes();
-                    changed |= self.simplify_legacy_mul_guards(opt_p7c, opt_p8, opt_p9);
+                    changed |=
+                        self.simplify_legacy_mul_guards_with(opt_p7c, opt_p8, opt_p9, zero_sign);
                     changed |= self.fuse_same_cond_diamonds();
                 }
                 if opt_p8 && passes & FOLD != 0 {

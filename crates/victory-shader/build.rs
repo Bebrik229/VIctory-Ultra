@@ -20,6 +20,14 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether `p` is a test-only module or directory, which the fingerprint leaves out.
+fn is_tests(p: &Path) -> bool {
+    p.file_stem()
+        .is_some_and(|stem| stem == "tests" || stem.to_string_lossy().ends_with("_tests"))
+        || p.components()
+            .any(|c| c.as_os_str().to_string_lossy().ends_with("_tests"))
+}
+
 /// FNV-1a, 64 bits, two lanes with different offsets: a mismatch only costs
 /// a cache miss, so this need not be cryptographic.
 fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
@@ -42,6 +50,10 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     let mut list = Vec::new();
     files(&src, &mut list);
+    // Not the test modules (`*_tests.rs` or `*_tests/`, declared under `#[cfg(test)]`):
+    // they never change what the translator emits, and editing tests must not
+    // invalidate cached translations or scrape test-only switches.
+    list.retain(|p| !is_tests(p));
     list.sort();
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
     let mut switches = std::collections::BTreeSet::new();

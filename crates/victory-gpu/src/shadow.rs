@@ -621,6 +621,10 @@ struct Card {
     bindless_slot: AtomicU16,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Bytes counted in [`WINDOW_CARD_BYTES`] when `self.window` is true (`size` for card windows, `reserved_bytes` for [`by_address`]).
+    window_bytes: u64,
+    /// Bytes reserved in [`BY_ADDRESS_ON_CARD`] (`0` unless placed on the card by [`by_address`]).
+    reserved_bytes: u64,
 }
 
 impl Card {
@@ -645,6 +649,8 @@ impl Card {
             me: std::sync::OnceLock::new(),
             bindless_slot: AtomicU16::new(0),
             size,
+            window_bytes: size,
+            reserved_bytes: 0,
         }
     }
 }
@@ -1861,17 +1867,15 @@ fn joined_with_gap(mut ranges: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, u
 /// so a piece that held several ranges was hashed once for each.
 pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
-    let mut out: Vec<CardSpan> = Vec::new();
-    for run in runs {
-        match out.last_mut() {
-            Some(last) if run.first <= last.first + last.pieces => {
-                last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                last.to = last.to.max(run.to);
-            }
-            _ => out.push(run),
+    runs.dedup_by(|next, previous| {
+        if next.first > previous.first + previous.pieces {
+            return false;
         }
-    }
-    out
+        previous.pieces = previous.pieces.max(next.first + next.pieces - previous.first);
+        previous.to = previous.to.max(next.to);
+        true
+    });
+    runs
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -4497,7 +4501,8 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                WINDOW_CARD_BYTES.fetch_sub(card.window_bytes, Ordering::Relaxed);
+                BY_ADDRESS_ON_CARD.fetch_sub(card.reserved_bytes, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
                 if card.size < 1 << 20 {
@@ -6119,23 +6124,36 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
+        let mut parts = Vec::with_capacity(if pending.is_empty() { 1 } else { 2 });
+        parts.push(self.inside(address, len));
         for &(a, e) in pending.iter() {
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
+            if parts.is_empty() {
+                break;
             }
-            parts = rest;
+            let (a, e) = self.inside(a, e - a);
+            // Only the consecutive parts with to > a and from < e can change.
+            // A zero-width declaration strictly inside a part still splits it.
+            let first = parts.partition_point(|&(_, to)| to <= a);
+            let Some(&(from, to)) = parts.get(first) else { continue };
+            if from >= e {
+                continue;
+            }
+            if from < a && e < to {
+                parts[first].1 = a;
+                parts.insert(first + 1, (e, to));
+                continue;
+            }
+            let mut last = first + 1 + parts[first + 1..].partition_point(|&(from, _)| from < e);
+            let mut remove = first;
+            if from < a {
+                parts[first].1 = a;
+                remove += 1;
+            }
+            if e < parts[last - 1].1 {
+                parts[last - 1].0 = e;
+                last -= 1;
+            }
+            parts.drain(remove..last);
         }
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
@@ -9635,6 +9653,50 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// Bytes of [`by_address`] copies alive on the card, held to its limit. It
+/// was a running total of every copy ever placed, never given back, and the
+/// bytes of a refused card buffer stayed in it too: once a session had passed
+/// the limit through it, every later copy went to the PC's memory (two shared
+/// buffers each) whatever room the card had. The fix is VIctory-xmem's
+/// (lobomfz, 7df1fdd).
+static BY_ADDRESS_ON_CARD: AtomicU64 = AtomicU64::new(0);
+
+/// Reserves `len` bytes of [`BY_ADDRESS_ON_CARD`] within `most` and makes the
+/// card's buffer with `make`; the reservation is undone when the limit would
+/// be passed or `make` gives nothing.
+fn reserve_by_address<T>(len: u64, most: u64, make: impl FnOnce() -> Option<T>) -> Option<T> {
+    reserve_card(&BY_ADDRESS_ON_CARD, len, most, make)
+}
+
+fn reserve_card<T>(used: &AtomicU64, len: u64, most: u64, make: impl FnOnce() -> Option<T>) -> Option<T> {
+    if used.fetch_add(len, Ordering::Relaxed).saturating_add(len) > most {
+        used.fetch_sub(len, Ordering::Relaxed);
+        return None;
+    }
+    let made = make();
+    if made.is_none() {
+        used.fetch_sub(len, Ordering::Relaxed);
+    }
+    made
+}
+
+#[cfg(test)]
+mod by_address_reserve_tests {
+    use super::*;
+
+    #[test]
+    fn the_count_is_of_copies_alive() {
+        let used = AtomicU64::new(0);
+        assert_eq!(reserve_card(&used, 60, 100, || Some(())), Some(()));
+        assert_eq!(reserve_card(&used, 60, 100, || Some(())), None);
+        assert_eq!(used.load(Ordering::Relaxed), 60);
+        assert_eq!(reserve_card(&used, 30, 100, || None::<()>), None);
+        assert_eq!(used.load(Ordering::Relaxed), 60);
+        used.fetch_sub(60, Ordering::Relaxed);
+        assert_eq!(reserve_card(&used, 100, 100, || Some(())), Some(()));
+    }
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -9652,7 +9714,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
@@ -9667,24 +9728,32 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         crate::host::name(&buf, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
         (CardStaging::D3d(buf), ptr)
     };
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room {
+        reserve_by_address(len, most, || host.uav_buffer(len))
     } else {
         None
     };
+    let reserved_bytes = if on_card.is_some() { len } else { 0 };
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // Only count actual device-local VRAM in `WINDOW_CARD_BYTES`; shared-memory
+    // fallback copies hold 0 card bytes and give 0 back when dropped.
+    if reserved_bytes != 0 {
+        WINDOW_CARD_BYTES.fetch_add(reserved_bytes, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = Some(Card::with_staging(staging, len));
+    let mut card = Card::with_staging(staging, len);
+    card.window_bytes = reserved_bytes;
+    // Given back to `BY_ADDRESS_ON_CARD` when the copy goes (`Drop`).
+    card.reserved_bytes = reserved_bytes;
+    shadow.card = Some(card);
     let shadow = Arc::new(shadow);
     carded(&shadow);
     elide::made(&shadow);

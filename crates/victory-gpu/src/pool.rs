@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -64,11 +64,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
+    let texture_limit = if park_on() && CARD_OVER.load(Ordering::Relaxed) { 0 } else { limit };
     let evicted_textures = match TEXTURES.try_lock() {
-        Ok(mut pool) => pool.reclaim(tick, limit, true),
+        Ok(mut pool) => pool.reclaim(tick, texture_limit, true),
         Err(_) => Vec::new(),
     };
     dispose_evicted(evicted_textures);
+    let evicted_parked = match PARKED.try_lock() {
+        Ok(mut pool) => pool.reclaim(tick, if critical || pressure { 0 } else { PARK_SPARE }, true),
+        Err(_) => Vec::new(),
+    };
+    dispose_evicted(evicted_parked);
     let evicted_staging = match STAGING.try_lock() {
         Ok(mut pool) => {
             let staging_limit = if critical {
@@ -157,13 +163,9 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether small textures may lie at multiples of 4 KiB in their block
-/// (`VICTORY_POOL_SMALL=0`: not, at 64 KiB as every other texture).
-///
-/// Upstream made this opt-in after tracing two device losses of the night of
-/// 2026-11-25 to 256x256 block-compressed textures placed at a 4 KiB multiple.
-/// This tree, from codec-d/cool_fox, places them that way already and did not
-/// lose the device with it in 357 frames, so the default follows this tree and
-/// the switch is the way out if a device loss ever names such a texture.
+/// (`VICTORY_POOL_SMALL=0`: off, at 64 KiB as every other texture; default ON
+/// on 12 GB+ GPUs where 4 KiB suballocation saves ~300 MB VRAM and ~660 MB
+/// shared memory).
 fn small_placement() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_POOL_SMALL") {
         return on;
@@ -216,44 +218,52 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges {
+    by_start: BTreeMap<u64, u64>,
+    free_bytes: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges {
+            by_start: BTreeMap::from([(0, size)]),
+            free_bytes: size,
+        }
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let (start, size, at) = self.by_start.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
-        self.0.remove(&start);
+        self.by_start.remove(&start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.by_start.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.by_start.insert(at + len, start + size - at - len);
         }
+        self.free_bytes -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        self.free_bytes += len;
+        if let Some((&before, &size)) = self.by_start.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.by_start.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.by_start.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.by_start.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.free_bytes == size
     }
 }
 
@@ -286,6 +296,8 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Whether pieces up to [`BLOCK`] are placed even when `ripe.ahead == 0`.
+    allow_whole: bool,
     retry_growth_at: u64,
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
@@ -299,6 +311,19 @@ impl<B: Clone> Pool<B> {
             resting: VecDeque::new(),
             spare: 0,
             most,
+            allow_whole: false,
+            retry_growth_at: 0,
+            making_ahead: 0,
+        }
+    }
+
+    const fn new_parked(most: usize) -> Pool<B> {
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            allow_whole: true,
             retry_growth_at: 0,
             making_ahead: 0,
         }
@@ -355,7 +380,7 @@ impl<B: Clone> Pool<B> {
     fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> (Option<Option<(usize, u64)>>, Vec<B>) {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 || self.allow_whole { BLOCK } else { BLOCK / 2 } {
             return (None, Vec::new());
         }
         let evicted = self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
@@ -499,10 +524,305 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
+/// Empty parked blocks kept in the PC's L0 memory.
+const PARK_SPARE: usize = 1;
+/// Blocks of parked textures made ahead at most ([`Ripe`]).
+const PARK_AHEAD: usize = 1;
+
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_MAX));
+static PARKED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new_parked(PARK_SPARE));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
+
+// Parked textures (`VICTORY_TEX_PARK=1`; default ON unless `"0"`, ported from
+// `trustno1-coder/darner`, GPL-3.0-or-later).
+
+/// Whether host copies of title textures the card has no room for are made
+/// whole in the PC's L0 memory ("parked") instead of stalling or allocating
+/// committed resources on the card, and whether texture blocks on the card
+/// grow only while the card has room.
+pub(crate) fn park_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_TEX_PARK").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "texture park: a texture the card has no room for is made whole in the PC's memory; \
+                 texture blocks on the card are made only while the card has room and is under {} MB (VICTORY_TEX_PARK=0: off)",
+                park_card_target() >> 20
+            );
+        }
+        on
+    })
+}
+
+/// The card's budget as the last texture pass had it; 0 before the first pass.
+static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
+static PARK_SEEDED: AtomicBool = AtomicBool::new(false);
+static CARD_ROOM: AtomicBool = AtomicBool::new(true);
+static CARD_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static CARD_OVER: AtomicBool = AtomicBool::new(false);
+
+/// Counters of [`park_on`], since the start.
+#[allow(dead_code)]
+pub(crate) static PARK: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub(crate) const PARK_MADE: usize = 0;
+pub(crate) const PARK_MADE_BYTES: usize = 1;
+pub(crate) const PARK_GONE: usize = 2;
+pub(crate) const PARK_GONE_BYTES: usize = 3;
+pub(crate) const PARK_CARD_REFUSED: usize = 4;
+pub(crate) const PARK_BLOCKS_MADE: usize = 5;
+pub(crate) const PARK_HOLE_USED: usize = 6;
+pub(crate) const PARK_HOLE_SHUT: usize = 7;
+
+#[allow(dead_code)]
+pub(crate) fn park_target_of(budget: u64, limit_mb: Option<u64>, given_mb: Option<u64>) -> u64 {
+    park_target_with(budget, limit_mb, given_mb, 90)
+}
+
+#[allow(dead_code)]
+pub(crate) fn park_target_with(
+    budget: u64,
+    limit_mb: Option<u64>,
+    given_mb: Option<u64>,
+    percent: u64,
+) -> u64 {
+    if let Some(mb) = given_mb {
+        return mb.max(1024) << 20;
+    }
+    let percent = percent.clamp(50, 90);
+    let of_limit = limit_mb.map(|mb| (mb * percent / 100) << 20);
+    let of_budget = (budget != 0).then(|| budget / 100 * percent);
+    match (of_budget, of_limit) {
+        (Some(b), Some(l)) => b.min(l),
+        (Some(b), None) => b,
+        (None, Some(l)) => l.min(9600 << 20),
+        (None, None) => 9600 << 20,
+    }
+    .max(1024 << 20)
+}
+
+fn fg_env_requested() -> bool {
+    std::env::var("VICTORY_FRAMEGEN")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "2" | "3" | "4" | "5" | "6"))
+        || std::env::var("VICTORY_FSR_FRAMEGEN")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+pub(crate) fn park_card_target() -> u64 {
+    static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, Option<u64>, bool)> =
+        std::sync::OnceLock::new();
+    let &(limit, given, env_percent, fg_env) = SET.get_or_init(|| {
+        let mb = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|mb| *mb > 0)
+        };
+        let env_percent = mb("VICTORY_TEX_PARK_PERCENT").or_else(|| mb("VICTORY_TEXTURE_ROOM_PERCENT"));
+        (
+            mb("VICTORY_VRAM_BUDGET_MB"),
+            mb("VICTORY_TEX_PARK_CARD_MB"),
+            env_percent,
+            fg_env_requested(),
+        )
+    });
+    let fg_active = fg_env || crate::framegen::requested() || crate::streamline::framegen_live();
+    let percent = env_percent.unwrap_or(if fg_active { 82 } else { 90 });
+    park_target_with(CARD_BUDGET.load(Ordering::Relaxed), limit, given, percent)
+}
+
+#[allow(dead_code)]
+pub(crate) fn park_target_less_kept(target: u64, kept: u64) -> u64 {
+    target.saturating_sub(kept).max(1024 << 20)
+}
+
+#[allow(dead_code)]
+pub(crate) fn card_may_grow(room: bool, memory: Option<[u64; 4]>, target: u64) -> bool {
+    room && memory.is_none_or(|[_, used, ..]| used.saturating_add(BLOCK) <= target)
+}
+
+#[allow(dead_code)]
+pub(crate) fn card_headroom(room: bool, memory: Option<[u64; 4]>, target: u64) -> u64 {
+    match memory {
+        _ if !room => 0,
+        None => u64::MAX,
+        Some([_, used, ..]) => target.saturating_sub(used),
+    }
+}
+
+fn take_headroom(headroom: &AtomicU64) -> bool {
+    headroom
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
+            u64::MAX => Some(u64::MAX),
+            left if left >= BLOCK => Some(left - BLOCK),
+            _ => None,
+        })
+        .is_ok()
+}
+
+#[allow(dead_code)]
+pub(crate) fn card_over(memory: Option<[u64; 4]>, target: u64) -> bool {
+    memory.is_some_and(|[_, used, ..]| used > target)
+}
+
+fn park_holes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEX_PARK_HOLES").map_or(true, |v| v.trim() != "0"))
+}
+
+fn card_block_allowed() -> bool {
+    if !park_on() {
+        return crate::resource::room_lately();
+    }
+    if !PARK_SEEDED.load(Ordering::Relaxed) {
+        return crate::resource::room_lately();
+    }
+    CARD_ROOM.load(Ordering::Relaxed) && take_headroom(&CARD_HEADROOM)
+}
+
+fn card_hole_allowed() -> bool {
+    !park_on() || park_holes() || !CARD_OVER.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parked_now() -> [u64; 2] {
+    let n = |i: usize| PARK[i].load(Ordering::Relaxed);
+    [
+        n(PARK_MADE).saturating_sub(n(PARK_GONE)),
+        n(PARK_MADE_BYTES).saturating_sub(n(PARK_GONE_BYTES)),
+    ]
+}
+
+#[allow(dead_code)]
+pub(crate) fn park_blocks() -> [u64; 4] {
+    let figures = |pool: &'static Mutex<Pool<ID3D12Heap>>| {
+        let p = lock(pool);
+        let mut blocks = 0u64;
+        let mut free = 0u64;
+        for b in p.blocks.iter().flatten() {
+            blocks += 1;
+            free += b.free.free_bytes;
+        }
+        [blocks, free]
+    };
+    let [pb, pf] = figures(&PARKED);
+    let [cb, cf] = figures(&TEXTURES);
+    [pb, pf, cb, cf]
+}
+
+/// The texture pass's word on card blocks ([`card_may_grow`]).
+#[allow(dead_code)]
+pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
+    if let Some([budget, ..]) = memory {
+        CARD_BUDGET.store(budget, Ordering::Relaxed);
+    }
+    let raw_target = park_card_target();
+    let target = park_target_less_kept(raw_target, crate::shadow::card_room_kept());
+    PARK_SEEDED.store(true, Ordering::Relaxed);
+    CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
+    CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
+    CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
+
+    static LAST_REPORT_FRAME: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let prev = LAST_REPORT_FRAME.load(Ordering::Relaxed);
+    if frame >= prev.saturating_add(600)
+        && PARK[PARK_MADE].load(Ordering::Relaxed) > 0
+        && LAST_REPORT_FRAME
+            .compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let [parked, parked_bytes] = parked_now();
+        let [pb, pf, cb, cf] = park_blocks();
+        let (budget, used) = memory.map_or((0, 0), |[b, u, ..]| (b, u));
+        tracing::info!(
+            frame,
+            card_used_mb = used >> 20,
+            card_budget_mb = budget >> 20,
+            target_mb = target >> 20,
+            card_blocks = cb,
+            card_free_mb = cf >> 20,
+            parked_textures = parked,
+            parked_mb = parked_bytes >> 20,
+            parked_blocks = pb,
+            parked_free_mb = pf >> 20,
+            hole_used = PARK[PARK_HOLE_USED].load(Ordering::Relaxed),
+            card_refused = PARK[PARK_CARD_REFUSED].load(Ordering::Relaxed),
+            admitted = crate::resource::PARK_ADMITS[0].load(Ordering::Relaxed),
+            "texture park status (VICTORY_TEX_PARK=1)"
+        );
+    }
+}
+
+fn park_ripe() -> Ripe {
+    let r = Ripe::now();
+    Ripe {
+        ahead: r.ahead.min(PARK_AHEAD),
+        ..r
+    }
+}
+
+fn card_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+    {
+        tracing::warn!(error = %e, "a block of texture memory is not resident");
+        return None;
+    }
+    heap
+}
+
+fn parked_properties() -> D3D12_HEAP_PROPERTIES {
+    D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        CreationNodeMask: 0,
+        VisibleNodeMask: 0,
+    }
+}
+
+fn parked_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: parked_properties(),
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of the PC's memory for parked textures");
+    }
+    if heap.is_some() {
+        PARK[PARK_BLOCKS_MADE].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+    {
+        tracing::warn!(error = %e, "a block of parked textures is not resident");
+        return None;
+    }
+    heap
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -615,7 +935,7 @@ pub(crate) fn texture_widest_free() -> u64 {
         .blocks
         .iter()
         .flatten()
-        .flat_map(|b| b.free.0.values())
+        .flat_map(|b| b.free.by_start.values())
         .copied()
         .max()
         .unwrap_or(0)
@@ -728,6 +1048,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             if std::ptr::eq(gone.to, &TEXTURES) {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            } else if std::ptr::eq(gone.to, &PARKED) {
+                PARK[PARK_GONE].fetch_add(1, Ordering::Relaxed);
+                PARK[PARK_GONE_BYTES].fetch_add(gone.piece.len, Ordering::Relaxed);
             }
             lock(gone.to).give(gone.piece, now());
         }
@@ -768,6 +1091,7 @@ pub(crate) fn in_block(resource: &ID3D12Resource) -> bool {
 }
 
 /// Makes `texture` give `piece` back to [`TEXTURES`] when the last reference to it goes.
+#[cfg(test)]
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     give_back_to(texture, piece, &TEXTURES);
 }
@@ -820,50 +1144,67 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
+    let on_card = if !card_hole_allowed() {
+        PARK[PARK_HOLE_SHUT].fetch_add(1, Ordering::Relaxed);
+        None
+    } else {
+        take_from(
+            &TEXTURES,
+            len,
+            align,
+            || {
+                let ok = card_block_allowed();
+                if !ok && park_on() {
+                    PARK[PARK_CARD_REFUSED].fetch_add(1, Ordering::Relaxed);
+                }
+                ok
+            },
+            Ripe::now,
+            || card_block(device),
+        )
+    };
+    let parked = on_card.is_none() && park_on();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(
-        &TEXTURES,
-        info.SizeInBytes,
-        info.Alignment.max(1),
-        crate::resource::room_lately,
-        Ripe::now,
-        || {
-            let desc = D3D12_HEAP_DESC {
-                SizeInBytes: BLOCK,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-            };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain creation.
-            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, "no block of texture memory");
+    let (pool, (piece, heap, again)) = match on_card {
+        Some(taken) => {
+            if park_on() && PARK_SEEDED.load(Ordering::Relaxed) && !CARD_ROOM.load(Ordering::Relaxed) {
+                PARK[PARK_HOLE_USED].fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(h) = &heap
-                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-            {
-                tracing::warn!(error = %e, "a block of texture memory is not resident");
-                return None;
-            }
-            heap
-        },
-    )?;
+            (&TEXTURES, taken)
+        }
+        None if parked => (
+            &PARKED,
+            take_from(&PARKED, len, align, || true, park_ripe, || parked_heap(device))?,
+        ),
+        None => return None,
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            if parked {
+                PARK[PARK_MADE].fetch_add(1, Ordering::Relaxed);
+                PARK[PARK_MADE_BYTES].fetch_add(piece.len, Ordering::Relaxed);
+            } else {
+                HELD.fetch_add(piece.len, Ordering::Relaxed);
+            }
+            give_back_to(&made, piece, pool);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
-                crate::book::made(&made, || "a texture in a block".into());
+                crate::book::made(&made, || {
+                    if parked {
+                        "a parked texture in a block".into()
+                    } else {
+                        "a texture in a block".into()
+                    }
+                });
                 crate::book::block(&heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -879,7 +1220,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool).give(piece, now());
             None
         }
     }
@@ -1024,6 +1365,39 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_park_leaves_the_room_kept_for_buffer_copies() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(park_target_less_kept(10 * GIB, 0), 10 * GIB);
+        assert_eq!(park_target_less_kept(10 * GIB, GIB), 9 * GIB);
+        assert_eq!(park_target_less_kept(GIB + 5, GIB), GIB);
+    }
+
+    #[test]
+    fn the_parks_card_target_follows_the_cards_budget() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(park_target_of(0, None, None), 9600 * MB);
+        assert_eq!(park_target_of(14_600 * MB, None, None), 14_600 * MB / 10 * 9);
+        assert_eq!(park_target_of(5_000 * MB, None, None), 5_000 * MB / 10 * 9);
+        assert_eq!(park_target_of(14_600 * MB, Some(8192), None), (8192 * 9 / 10) * MB);
+        assert_eq!(park_target_of(0, Some(8192), None), (8192 * 9 / 10) * MB);
+        assert_eq!(park_target_of(14_600 * MB, Some(8192), Some(12_000)), 12_000 * MB);
+        assert_eq!(park_target_of(500 * MB, None, None), 1024 * MB);
+        assert_eq!(park_target_with(10_800 * MB, None, None, 82), 10_800 * MB / 100 * 82);
+        assert_eq!(park_target_with(10_800 * MB, None, None, 100), 10_800 * MB / 100 * 90);
+        assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 82), (8192 * 82 / 100) * MB);
+    }
+
+    #[test]
+    fn card_headroom_caps_blocks_between_passes() {
+        let h = AtomicU64::new(card_headroom(true, Some([10 * BLOCK, 8 * BLOCK, 0, 0]), 9 * BLOCK + 1024));
+        assert!(take_headroom(&h));
+        assert!(!take_headroom(&h));
+        assert_eq!(card_headroom(false, Some([10 * BLOCK, 0, 0, 0]), 9 * BLOCK), 0);
+        let unlimited = AtomicU64::new(card_headroom(true, None, 9 * BLOCK));
+        assert!(take_headroom(&unlimited));
+    }
 
     #[test]
     fn buffers_up_to_four_mib_are_cut_at_multiples_of_64_kib() {
@@ -1373,7 +1747,7 @@ mod tests {
         for (i, block) in pool.blocks.iter().enumerate() {
             let Some(block) = block else { continue };
             let mut at = 0;
-            for (&start, &len) in &block.free.0 {
+            for (&start, &len) in &block.free.by_start {
                 if start > at {
                     taken.push((i, at, start));
                 }

@@ -688,80 +688,69 @@ pub(super) fn take(
     // them in a word may be the card's.)
     let short = |a: usize, b: usize| short(a, b - a);
     let mut at = 0u64;
-    let mut all_runs: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(dirty.len());
+    let mut copies: Vec<Copy> = Vec::with_capacity(dirty.len());
     let mut copy_words: Vec<usize> = Vec::with_capacity(dirty.len());
-    let mut chunk_words: Vec<usize> = Vec::with_capacity(dirty.len() * 2);
-    let mut total_runs = 0usize;
+    let mut moves_rel: Vec<(usize, u64, usize)> = Vec::with_capacity(dirty.len() * 2);
+    let mut work_rel: Vec<(usize, &[(usize, usize)], usize)> = Vec::with_capacity(dirty.len() * 2);
     let mut total_run_bytes = 0u64;
-    for (_, ranges) in dirty {
+    let total_masked_pages: usize = masked.iter().map(Vec::len).sum();
+    for (copy_idx, (shadow, ranges)) in dirty.iter().enumerate() {
+        let from = shadow.card_data() as usize;
         let mut runs = Vec::new();
         let mut words = 0usize;
-        let mut in_chunk = 0usize;
-        let mut chunk_len = 0usize;
-        for &(a, b) in ranges {
-            if short(a, b) {
-                let w = (b - a) / 4;
-                words += w;
-                in_chunk += w;
-            } else {
-                let len = b - a;
-                runs.push((a, at, len));
-                at += (len as u64).next_multiple_of(16);
-                total_run_bytes += len as u64;
+        for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+            let chunk_word_start = words;
+            let mut in_chunk = 0usize;
+            for &(a, b) in chunk {
+                if short(a, b) {
+                    let w = (b - a) / 4;
+                    words += w;
+                    in_chunk += w;
+                } else {
+                    let len = b - a;
+                    runs.push((a, at, len));
+                    moves_rel.push((from + a, at, len));
+                    at += (len as u64).next_multiple_of(16);
+                    total_run_bytes += len as u64;
+                }
             }
-            chunk_len += 1;
-            if chunk_len == RUNS_AT_A_TIME {
-                chunk_words.push(in_chunk);
-                in_chunk = 0;
-                chunk_len = 0;
+            if in_chunk > 0 {
+                work_rel.push((copy_idx, chunk, chunk_word_start));
             }
         }
-        if chunk_len > 0 {
-            chunk_words.push(in_chunk);
-        }
-        total_runs += runs.len();
-        all_runs.push(runs);
+        copies.push(Copy {
+            runs,
+            pairs: (0, 0, 0),
+            masked: (0, 0),
+        });
         copy_words.push(words);
     }
     let (pairs_meta, batches, mut total_at) = plan_scatter_batches(&copy_words, at);
-    let mut copies: Vec<Copy> = all_runs
-        .into_iter()
-        .zip(pairs_meta)
-        .map(|(runs, pairs)| Copy {
-            runs,
-            pairs,
-            masked: (0, 0),
-        })
-        .collect();
-    let mut total_masked_pages = 0usize;
+    for (copy, pairs) in copies.iter_mut().zip(pairs_meta) {
+        copy.pairs = pairs;
+    }
     let mut total_masked_bytes = 0u64;
     for (copy, pages) in copies.iter_mut().zip(masked) {
         copy.masked = (total_at, pages.len() as u32);
         total_at += pages.len() as u64 * MASKED;
-        total_masked_pages += pages.len();
         total_masked_bytes += pages.iter().map(|p| 4 * u64::from(p.words)).sum::<u64>();
     }
     if total_at == 0 {
         return None;
     }
     let memory = memory(host, total_at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_runs + total_masked_pages);
-    let mut work: Vec<(usize, &[(usize, usize)], usize, u32)> = Vec::with_capacity(chunk_words.len());
-    let mut chunk_idx = 0usize;
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        let slot = copy.pairs.2;
-        for chunk in ranges.chunks(RUNS_AT_A_TIME) {
-            let words = chunk_words[chunk_idx];
-            chunk_idx += 1;
-            if words > 0 {
-                work.push((from, chunk, to, slot));
-                to += words * 8;
-            }
-        }
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(moves_rel.len() + total_masked_pages);
+    moves.extend(
+        moves_rel
+            .into_iter()
+            .map(|(src_addr, to_off, len)| (src_addr, memory.data + to_off as usize, len)),
+    );
+    let mut work: Vec<(usize, &[(usize, usize)], usize, u32)> = Vec::with_capacity(work_rel.len());
+    for (copy_idx, chunk, chunk_word_start) in work_rel {
+        let from = dirty[copy_idx].0.card_data() as usize;
+        let (pair_base, _, slot) = copies[copy_idx].pairs;
+        let to = memory.data + pair_base as usize + chunk_word_start * 8;
+        work.push((from, chunk, to, slot));
     }
     // The masked pages: their heads and masks here, their words with the
     // other bytes.

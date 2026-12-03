@@ -692,6 +692,9 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Cached at creation: whether any bound stage is a known bake shader
+    /// (`crate::draw::bake_shader`).
+    pub(crate) known_bake: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -1081,6 +1084,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                known_bake: false,
                 state: String::new(),
                 amplified: None,
             });
@@ -1172,6 +1176,7 @@ impl HostPipeline {
                     }
                 }
             });
+            let known_bake = bound.iter().any(|s| crate::draw::bake_shader(&s.shader));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1182,6 +1187,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                known_bake,
                 state: String::new(),
                 amplified,
             });
@@ -1289,6 +1295,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let known_bake = bound.iter().any(|s| crate::draw::bake_shader(&s.shader));
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1299,6 +1306,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            known_bake,
             amplified: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1535,17 +1543,198 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+/// Whether host pipelines with identical root-signature descriptions on the
+/// same device share one `ID3D12RootSignature` and serialized blob
+/// (`VICTORY_ROOT_CACHE`, default on unless `0`, A/B-able via `VICTORY_AB`).
+fn root_cache_on() -> bool {
+    crate::toggled!("VICTORY_ROOT_CACHE")
+}
+
+/// Every field of `D3D12_STATIC_SAMPLER_DESC` is encoded into [`root_sig_key`].
+const _: () = assert!(size_of::<D3D12_STATIC_SAMPLER_DESC>() == 13 * 4);
+
+struct RootSigKeyBuf {
+    inline: [u32; 256],
+    len: usize,
+    spill: Vec<u32>,
+}
+
+impl RootSigKeyBuf {
+    fn new() -> Self {
+        Self {
+            inline: [0; 256],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, word: u32) {
+        if self.spill.is_empty() {
+            if self.len < self.inline.len() {
+                self.inline[self.len] = word;
+                self.len += 1;
+                return;
+            }
+            self.spill.reserve(self.inline.len() * 2);
+            self.spill.extend_from_slice(&self.inline);
+        }
+        self.spill.push(word);
+    }
+
+    fn extend<const N: usize>(&mut self, words: [u32; N]) {
+        for w in words {
+            self.push(w);
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+
+    fn into_boxed_slice(self) -> Box<[u32]> {
+        if self.spill.is_empty() {
+            self.inline[..self.len].into()
+        } else {
+            self.spill.into_boxed_slice()
+        }
+    }
+}
+
+fn root_sig_key_raw(
+    device_raw: usize,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+) -> Option<RootSigKeyBuf> {
+    let mut key = RootSigKeyBuf::new();
+    let raw = device_raw as u64;
+    key.extend([
+        raw as u32,
+        (raw >> 32) as u32,
+        flags.0 as u32,
+        params.len() as u32,
+    ]);
+    for p in params {
+        key.extend([p.ParameterType.0 as u32, p.ShaderVisibility.0 as u32]);
+        match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                // SAFETY: `ParameterType` selects `Constants`.
+                let c = unsafe { p.Anonymous.Constants };
+                key.extend([c.ShaderRegister, c.RegisterSpace, c.Num32BitValues]);
+            }
+            D3D12_ROOT_PARAMETER_TYPE_CBV
+            | D3D12_ROOT_PARAMETER_TYPE_SRV
+            | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                // SAFETY: `ParameterType` selects `Descriptor`.
+                let d = unsafe { p.Anonymous.Descriptor };
+                key.extend([d.ShaderRegister, d.RegisterSpace, d.Flags.0 as u32]);
+            }
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                // SAFETY: `ParameterType` selects `DescriptorTable`.
+                let t = unsafe { p.Anonymous.DescriptorTable };
+                if t.NumDescriptorRanges > 0 && t.pDescriptorRanges.is_null() {
+                    return None;
+                }
+                key.push(t.NumDescriptorRanges);
+                if t.NumDescriptorRanges > 0 {
+                    // SAFETY: caller supplies `NumDescriptorRanges` live ranges.
+                    let ranges = unsafe {
+                        std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize)
+                    };
+                    for r in ranges {
+                        key.extend([
+                            r.RangeType.0 as u32,
+                            r.NumDescriptors,
+                            r.BaseShaderRegister,
+                            r.RegisterSpace,
+                            r.Flags.0 as u32,
+                            r.OffsetInDescriptorsFromTableStart,
+                        ]);
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    key.push(samplers.len() as u32);
+    for s in samplers {
+        key.extend([
+            s.Filter.0 as u32,
+            s.AddressU.0 as u32,
+            s.AddressV.0 as u32,
+            s.AddressW.0 as u32,
+            s.MipLODBias.to_bits(),
+            s.MaxAnisotropy,
+            s.ComparisonFunc.0 as u32,
+            s.BorderColor.0 as u32,
+            s.MinLOD.to_bits(),
+            s.MaxLOD.to_bits(),
+            s.ShaderRegister,
+            s.RegisterSpace,
+            s.ShaderVisibility.0 as u32,
+        ]);
+    }
+    Some(key)
+}
+
+struct CachedRootSig {
+    _device: ID3D12Device,
+    root: ID3D12RootSignature,
+    blob: Arc<[u8]>,
+}
+
+// SAFETY: D3D12 devices and root signatures are free-threaded COM objects;
+// `blob` is an immutable `Arc<[u8]>`.
+unsafe impl Send for CachedRootSig {}
+// SAFETY: as above; concurrent readers only clone `root` and `blob`.
+unsafe impl Sync for CachedRootSig {}
+
+type RootSigMap = std::collections::HashMap<Box<[u32]>, CachedRootSig>;
+
+static ROOT_SIGNATURES: std::sync::RwLock<Option<RootSigMap>> = std::sync::RwLock::new(None);
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    root_signature_in(device, params, samplers, compute, root_cache_on(), &ROOT_SIGNATURES)
+}
+
+fn root_signature_in(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    cached: bool,
+    cache: &std::sync::RwLock<Option<RootSigMap>>,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    use windows::core::Interface;
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    let flags = input
+        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    let key = cached
+        .then(|| root_sig_key_raw(device.as_raw() as usize, flags, params, samplers))
+        .flatten();
+    if let Some(key) = &key
+        && let Some(entry) = cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(key.as_slice()))
+    {
+        return Ok((entry.root.clone(), entry.blob.clone()));
+    }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1554,15 +1743,13 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let (root, blob) = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1578,8 +1765,22 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let made: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        (made, Arc::<[u8]>::from(bytes))
+    };
+    if let Some(key) = key {
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .get_or_insert_with(std::collections::HashMap::new)
+            .entry(key.into_boxed_slice())
+            .or_insert_with(|| CachedRootSig {
+                _device: device.clone(),
+                root: root.clone(),
+                blob: blob.clone(),
+            });
+        return Ok((entry.root.clone(), entry.blob.clone()));
     }
+    Ok((root, blob))
 }
 
 #[cfg(test)]
@@ -2272,5 +2473,52 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn root_sig_key_distinguishes_flags_ranges_and_samplers() {
+        let range_a = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let mut range_b = range_a;
+        range_b.RegisterSpace = 1;
+        let p_a = [D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range_a,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }];
+        let p_b = [D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range_b,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }];
+        let k1 = root_sig_key_raw(0x1000, D3D12_ROOT_SIGNATURE_FLAG_NONE, &p_a, &[]).unwrap();
+        let k2 = root_sig_key_raw(0x1000, D3D12_ROOT_SIGNATURE_FLAG_NONE, &p_a, &[]).unwrap();
+        let k3 = root_sig_key_raw(0x1000, D3D12_ROOT_SIGNATURE_FLAG_NONE, &p_b, &[]).unwrap();
+        let k4 = root_sig_key_raw(
+            0x1000,
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+            &p_a,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(k1.as_slice(), k2.as_slice());
+        assert_ne!(k1.as_slice(), k3.as_slice());
+        assert_ne!(k1.as_slice(), k4.as_slice());
     }
 }

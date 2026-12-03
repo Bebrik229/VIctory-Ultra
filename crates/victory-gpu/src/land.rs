@@ -292,8 +292,8 @@ impl Pool {
             state.running -= 1;
             self.running.fetch_sub(1, Ordering::AcqRel);
             state.panicked |= ran.is_err();
-            if state.running == 0 {
-                self.idle.notify_all();
+            if state.running == 0 && state.work.is_none() {
+                self.idle.notify_one();
             }
         }
     }
@@ -402,18 +402,15 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by_key(|&i| pieces[i].1 / BLOCK);
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());
-    let mut sorted: Vec<usize> = Vec::new();
-    for group in order.chunk_by(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
+    for group in order.chunk_by_mut(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
         let alone = group.len() > 1 && group.iter().all(|&i| pieces[i].0 == pieces[group[0]].0);
         if !alone {
             out.extend(group.iter().map(|&i| (i, pieces[i].1, pieces[i].2)));
             continue;
         }
-        sorted.clear();
-        sorted.extend_from_slice(group);
-        sorted.sort_by_key(|&i| pieces[i].1);
+        group.sort_by_key(|&i| pieces[i].1);
         let begun = out.len();
-        for &i in &sorted {
+        for &i in &*group {
             let (_, at, len) = pieces[i];
             match out[begun..].last_mut() {
                 Some(last) if at <= last.1 + last.2 => {

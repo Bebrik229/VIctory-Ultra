@@ -2116,6 +2116,127 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+pub(super) fn nvidia_card() -> bool {
+    use windows::Win32::Graphics::Dxgi::*;
+    let Ok(host) = Host::new(false) else {
+        return false;
+    };
+    // SAFETY: plain queries.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.VendorId == 0x10DE)
+    }
+}
+
+/// On a card of another kind (NVIDIA), each of [`super::host_float`]'s forms
+/// gives, to the bit, what the ones spelled out for every host give (NaNs:
+/// any NaN). A form that does not is named, with the bit to leave out.
+#[test]
+fn host_forms_give_what_the_spelled_out_ones_give() {
+    if !nvidia_card() {
+        eprintln!("not an NVIDIA card; skipped");
+        return;
+    }
+    use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let legacy = LEGACY | ZERO_SIGN;
+    let bodies: [(&str, Vec<u32>, u32); 13] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
+        ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
+        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), MED3),
+        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), MED3),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), legacy),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), legacy),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), legacy),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), legacy),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), legacy),
+        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), legacy | MAX_MIN),
+    ];
+    let numbers = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, 1e-30, -1e-30, 1e-40,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let mut wrong = Vec::new();
+    for (name, body, bits) in bodies {
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        for bits in [0, bits] {
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            got.push(all);
+        }
+        if got[0].is_empty() {
+            eprintln!("no hardware device; skipped");
+            return;
+        }
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            let underflow = bits & LEGACY != 0 && was == 0 && is == 0x8000_0000 && {
+                let [p, q, ..] = case.map(f32::from_bits);
+                p != 0.0 && q != 0.0 && p.is_finite() && q.is_finite()
+            };
+            if !(was == is || x.is_nan() && y.is_nan() || underflow) {
+                wrong.push(format!(
+                    "{name} (bits {bits}) of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
+                    case.map(f32::from_bits)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn minmax_nonzero_and_med3_clamp_match_spelled_out_on_warp() {
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let a = vgpr(1);
+    let bodies: [(&str, Vec<u32>); 3] = [
+        ("max_nonzero", vop3(0x110, 0, a, ONE, 0).to_vec()),
+        ("min_nonzero", vop3(0x10F, 0, a, MINUS_ONE, 0).to_vec()),
+        ("med3_clamp", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec()),
+    ];
+    let cases: Vec<[u32; 4]> = [
+        0.0f32, -0.0, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ]
+    .into_iter()
+    .map(|x| [x.to_bits(), 0, 0, 0])
+    .collect();
+    for (name, body) in bodies {
+        lower::TEST_RDNA.set(Some(0));
+        let spelled = build_valu_cs(&body);
+        lower::TEST_RDNA.set(None);
+        let clamped = build_valu_cs(&body);
+        assert!(clamped.dxil.len() < spelled.dxil.len(), "{name}: clamp form must shrink DXIL");
+        let (mut got0, mut got1) = (Vec::new(), Vec::new());
+        run_cases_on(&spelled, &cases, &[("hardware", false)], |_, _, _, r| got0.push(r));
+        if got0.is_empty() {
+            eprintln!("no hardware device; skipped");
+            return;
+        }
+        run_cases_on(&clamped, &cases, &[("hardware", false)], |_, _, _, r| got1.push(r));
+        assert_eq!(got0, got1, "{name}: bit-exact mismatch on hardware");
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [
@@ -2613,4 +2734,104 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
             .unwrap_or_else(|e| panic!("{backend}: dispatch failed: {e}"));
         assert_eq!(out[0][..8], bits[..], "{backend}: buffer_load_format_d16_xyzw through a halves place");
     }
+}
+
+#[test]
+fn rdna2_isa_fixes_match_hardware_semantics() {
+    // 1. v_cvt_i32_f32 & v_cvt_u32_f32 clamp out-of-range and NaN before FpToSi/FpToUi.
+    let cvt_i32 = build_valu_cs(&[vop1(0x008, 0, vgpr(1))]);
+    let i32_cases: &[(f32, i32)] = &[
+        (f32::NAN, 0),
+        (f32::INFINITY, i32::MAX),
+        (f32::NEG_INFINITY, i32::MIN),
+        (1.0e20, i32::MAX),
+        (-1.0e20, i32::MIN),
+        (42.75, 42),
+        (-42.75, -42),
+    ];
+    let i32_in: Vec<[u32; 4]> = i32_cases.iter().map(|&(f, _)| [f.to_bits(), 0, 0, 0]).collect();
+    run_cases(&cvt_i32, &i32_in, |backend, i, _, got| {
+        assert_eq!(
+            got as i32, i32_cases[i].1,
+            "{backend}: v_cvt_i32_f32({:?})",
+            i32_cases[i].0
+        );
+    });
+
+    let cvt_u32 = build_valu_cs(&[vop1(0x007, 0, vgpr(1))]);
+    let u32_cases: &[(f32, u32)] = &[
+        (f32::NAN, 0),
+        (-1.5, 0),
+        (f32::NEG_INFINITY, 0),
+        (f32::INFINITY, u32::MAX),
+        (1.0e20, u32::MAX),
+        (42.75, 42),
+    ];
+    let u32_in: Vec<[u32; 4]> = u32_cases.iter().map(|&(f, _)| [f.to_bits(), 0, 0, 0]).collect();
+    run_cases(&cvt_u32, &u32_in, |backend, i, _, got| {
+        assert_eq!(
+            got, u32_cases[i].1,
+            "{backend}: v_cvt_u32_f32({:?})",
+            u32_cases[i].0
+        );
+    });
+
+    // 2. v_div_fixup_f32(q, y, x): 0/y and x/inf resolve to signed 0 before NaN q.
+    let fixup_w = vop3(0x15f, 0, vgpr(1), vgpr(2), vgpr(3));
+    let div_fixup = build_valu_cs(&fixup_w);
+    let qnan = 0x7FC0_0000u32;
+    let div_cases: &[([u32; 4], Option<u32>)] = &[
+        ([qnan, 2.0f32.to_bits(), 0.0f32.to_bits(), 0], Some(0.0f32.to_bits())),
+        ([qnan, 2.0f32.to_bits(), (-0.0f32).to_bits(), 0], Some((-0.0f32).to_bits())),
+        ([qnan, f32::NEG_INFINITY.to_bits(), 3.0f32.to_bits(), 0], Some((-0.0f32).to_bits())),
+        ([qnan, 0.0f32.to_bits(), 0.0f32.to_bits(), 0], None),
+    ];
+    let div_in: Vec<[u32; 4]> = div_cases.iter().map(|&(inp, _)| inp).collect();
+    run_cases(&div_fixup, &div_in, |backend, i, inp, got| match div_cases[i].1 {
+        Some(want) => assert_eq!(got, want, "{backend}: v_div_fixup_f32({inp:x?})"),
+        None => assert!(f32::from_bits(got).is_nan(), "{backend}: 0/0 expected NaN, got {got:#x}"),
+    });
+
+    // 3. s_lshl2_add_u32 sets SCC to the 33-bit carry of ((s0 as u64) << 2) + (s1 as u64).
+    let lshl2_scc = build_valu_cs(&[
+        sop2(0x02f, 6, 0, 1),       // s_lshl2_add_u32 s6, s0, s1
+        sop2(0x00a, 7, 0x81, 0x80), // s_cselect_b32 s7, 1, 0
+        vop1(0x001, 0, sgpr(7)),    // v_mov_b32 v0, s7
+    ]);
+    let carry_cases: &[([u32; 4], u32)] = &[
+        ([0x4000_0000, 5, 0, 0], 1), // shift bit spills past bit 31 -> carry = 1
+        ([0x3FFF_FFFF, 8, 0, 0], 1), // addition overflows -> carry = 1
+        ([0x3FFF_FFFF, 0, 0, 0], 0), // 0xFFFF_FFFC -> carry = 0
+        ([0x1000_0000, 5, 0, 0], 0),
+    ];
+    let carry_in: Vec<[u32; 4]> = carry_cases.iter().map(|&(inp, _)| inp).collect();
+    run_cases(&lshl2_scc, &carry_in, |backend, i, inp, got| {
+        assert_eq!(got, carry_cases[i].1, "{backend}: s_lshl2_add_u32 SCC ({inp:x?})");
+    });
+
+    // 4. s_min_u32 and s_max_i32 set SCC iff src0 strictly wins.
+    let smin_scc = build_valu_cs(&[
+        sop2(0x007, 6, 0, 1),       // s_min_u32 s6, s0, s1
+        sop2(0x00a, 7, 0x81, 0x80), // s_cselect_b32 s7, 1, 0
+        vop1(0x001, 0, sgpr(7)),
+    ]);
+    let smax_scc = build_valu_cs(&[
+        sop2(0x008, 6, 0, 1),       // s_max_i32 s6, s0, s1
+        sop2(0x00a, 7, 0x81, 0x80), // s_cselect_b32 s7, 1, 0
+        vop1(0x001, 0, sgpr(7)),
+    ]);
+    run_cases(
+        &smin_scc,
+        &[[3, 5, 0, 0], [5, 5, 0, 0], [7, 5, 0, 0]],
+        |backend, i, _, got| {
+            assert_eq!(got, [1, 0, 0][i], "{backend}: s_min_u32 SCC case {i}");
+        },
+    );
+    run_cases(
+        &smax_scc,
+        &[[5, (-2i32) as u32, 0, 0], [5, 5, 0, 0], [(-5i32) as u32, 2, 0, 0]],
+        |backend, i, _, got| {
+            assert_eq!(got, [1, 0, 0][i], "{backend}: s_max_i32 SCC case {i}");
+        },
+    );
 }

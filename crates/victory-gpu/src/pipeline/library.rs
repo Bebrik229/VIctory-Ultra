@@ -508,12 +508,39 @@ unsafe impl Sync for Library {}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
+/// safety: such a load may change that pipeline's entry). Names share 4,096
+/// locks, so distinct names almost never collide across 16+ workers.
 fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    static LOADING: [Mutex<()>; 4096] = [const { Mutex::new(()) }; 4096];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a pipeline made while [`save`] writes the library out is queued in
+/// [`LATER`] and handed to waiting draws immediately (`VICTORY_LIBRARY_STORE_LATER`,
+/// default on unless `0`), instead of blocking the worker on `library.saving` for
+/// the seconds a multi-GB save takes.
+fn store_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
+}
+
+struct Later(ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Later {}
+
+static LATER: Mutex<Vec<(String, HSTRING, Later)>> = Mutex::new(Vec::new());
+
+fn store_waiting(library: &Library) {
+    let waiting = std::mem::take(&mut *LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    if waiting.is_empty() {
+        return;
+    }
+    let _all = one_call();
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    for (name, wide, Later(pso)) in &waiting {
+        store_pipeline_entry(library, name, wide, pso, Some(name));
+    }
 }
 
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
@@ -731,11 +758,36 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    let _stores = if store_later() && _all.is_none() {
+        match library.saving.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                LATER
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((name.to_owned(), wide, Later(pso.clone())));
+                return Ok(pso);
+            }
+        }
+    } else {
+        library.saving.read().unwrap_or_else(|e| e.into_inner())
+    };
+    store_pipeline_entry(library, name, &wide, &pso, None);
+    Ok(pso)
+}
+
+fn store_pipeline_entry(
+    library: &Library,
+    name: &str,
+    wide: &HSTRING,
+    pso: &ID3D12PipelineState,
+    label_override: Option<&str>,
+) {
     let _call = call("store", name);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    match unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) } {
+    match unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) } {
         Ok(()) => {
             library.added.fetch_add(1, Ordering::Relaxed);
         }
@@ -745,12 +797,14 @@ pub(crate) fn pipeline(
             NOT_STORED.fetch_add(1, Ordering::Relaxed);
             static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
             if SAID.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_default().insert(name.to_owned()) {
-                let label = LABEL.with(|l| l.borrow().clone());
+                let label = match label_override {
+                    Some(l) => l.to_owned(),
+                    None => LABEL.with(|l| l.borrow().clone()),
+                };
                 tracing::info!(pipeline = %label, name, error = %e, "pipeline library: store refused; made again by the next run");
             }
         }
     }
-    Ok(pso)
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -782,6 +836,7 @@ pub(crate) fn save(now: bool) {
     // If only the early list changed, leave the library on disk alone (a
     // title pipeline first drawn with wrote all 1,352 MB of the library
     // again: run 60's second save).
+    store_waiting(library);
     let snapshot = {
         let _all = one_call();
         // Keep StorePipeline out until the saved snapshot is published, so
@@ -795,6 +850,7 @@ pub(crate) fn save(now: bool) {
             Ok(size)
         })
     };
+    store_waiting(library);
     let bytes = match snapshot {
         Ok(0) if !history_changed => return,
         Ok(bytes) => bytes,

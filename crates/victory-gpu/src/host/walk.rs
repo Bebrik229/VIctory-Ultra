@@ -262,9 +262,11 @@ impl Batch {
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy, whether it is wanted, and its 4 KiB part
 /// bitmask (`0` when whole). Returns sorted unique `(copy, piece, part_mask)`.
-pub(super) fn flagged_pieces(flags: &[(usize, u32, bool, u32)]) -> Vec<(usize, u32, u32)> {
+pub(super) fn flagged_pieces(
+    flags: impl IntoIterator<Item = (usize, u32, bool, u32)>,
+) -> Vec<(usize, u32, u32)> {
     let mut pieces: Vec<(usize, u32, u32)> = flags
-        .iter()
+        .into_iter()
         .filter(|f| f.2)
         .map(|f| (f.0, f.1, f.3))
         .collect();
@@ -699,7 +701,7 @@ mod tests {
             (a, 7, true, 0b0010),
             (a, 7, true, 0),
         ];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags);
         assert_eq!(fetch, vec![(a, 3, 0b0101), (a, 7, 0)]);
     }
 
