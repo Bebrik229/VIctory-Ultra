@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach build artifacts to'
+        required: false
+        default: 'v1.0.0-p13'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify asset policy
+        run: cargo run --release --locked -p xtask -- policy
+
+      - name: Build victory release binary
+        run: cargo build --release --locked -p victory
+
+      - name: Fetch DirectX 12 Agility SDK 1.619.6
+        shell: pwsh
+        run: ./scripts/get-agility-sdk.ps1 -OutDir target/release/D3D12
+
+      - name: Fetch NVIDIA Streamline & AMD FidelityFX SDKs
+        shell: pwsh
+        run: |
+          try { ./scripts/get-nvidia-sdks.ps1 } catch { Write-Warning $_ }
+          try { ./scripts/get-amd-fsr.ps1 } catch { Write-Warning $_ }
+
+      - name: Package Portable Bundles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $full = Join-Path $env:RUNNER_TEMP 'VIctory-Emulator'
+          $lite = Join-Path $env:RUNNER_TEMP 'VIctory-Emulator-Lite'
+          foreach ($b in @($full, $lite)) {
+            New-Item -ItemType Directory -Path "$b/D3D12", "$b/scripts", "$b/shader-cache/pipelines", "$b/user-saves", "$b/logs", "$b/settings" -Force | Out-Null
+            Copy-Item 'target/release/victory.exe' "$b/victory.exe" -Force
+            Copy-Item 'target/release/D3D12/*' "$b/D3D12/" -Force
+            Copy-Item 'scripts/launch-victory.ps1' "$b/scripts/" -Force
+            Copy-Item 'scripts/rt_off_hashes.txt' "$b/scripts/" -Force
+            Copy-Item 'scripts/get-agility-sdk.ps1' "$b/scripts/" -Force
+            Copy-Item 'scripts/get-nvidia-sdks.ps1' "$b/scripts/" -Force
+            Copy-Item 'scripts/get-amd-fsr.ps1' "$b/scripts/" -Force
+            Copy-Item '*.bat' "$b/" -Force
+            Copy-Item 'README.md', 'LICENSE', 'CREDITS.md' "$b/" -Force
+          }
+          if (Test-Path 'nvidia-sdk/Streamline/bin/x64') {
+            New-Item -ItemType Directory -Path "$full/nvidia-sdk/Streamline/bin/x64" -Force | Out-Null
+            Copy-Item 'nvidia-sdk/Streamline/bin/x64/*' "$full/nvidia-sdk/Streamline/bin/x64/" -Force
+          }
+          if (Test-Path 'amd-sdk/FidelityFX/bin') {
+            New-Item -ItemType Directory -Path "$full/amd-sdk/FidelityFX/bin" -Force | Out-Null
+            Copy-Item 'amd-sdk/FidelityFX/bin/*' "$full/amd-sdk/FidelityFX/bin/" -Force
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipFull = Join-Path $env:GITHUB_WORKSPACE 'VIctory-Ultra-P13-Windows-x64.zip'
+          $zipLite = Join-Path $env:GITHUB_WORKSPACE 'VIctory-Ultra-P13-Portable-Lite.zip'
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($full, $zipFull, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($lite, $zipLite, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+          Get-FileHash $zipFull, $zipLite -Algorithm SHA256 | Format-List
+
+      - name: Upload to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ('${{ github.event.inputs.tag }}') { '${{ github.event.inputs.tag }}' } else { $env:GITHUB_REF_NAME }
+          $exists = $true
+          & gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+          if (-not $exists) {
+            & gh release create $tag --title "VIctory-Ultra $tag (Translator v30 - Lossless Edition)" --generate-notes
+          }
+          & gh release upload $tag 'VIctory-Ultra-P13-Windows-x64.zip' 'VIctory-Ultra-P13-Portable-Lite.zip' --clobber
