@@ -8,7 +8,10 @@ High-performance, lossless Xbox Series X/S runtime & RDNA2-to-DirectX 12 (DXIL S
 
 ## Quick Start (Players — Prebuilt Portable Release)
 
-1. Download **`VIctory-GTA6-Emulator-P13.zip`** from [**Releases**](../../releases) (bundles `victory.exe`, Microsoft DirectX 12 Agility SDK `1.619.6`, NVIDIA Streamline `2.14.16` DLSS/MFG, AMD FidelityFX DX12 FSR `3.1`/FG, and the pre-indexed `4,109` early-pipeline hash list).
+1. **Direct 1-Click Downloads (`v1.0.0-p13`):**
+   - [**Download `VIctory-GTA6-Emulator-P13.zip` (Full All-in-One Bundle — 96 MB)**](https://github.com/Bebrik229/VIctory-Ultra/raw/release-assets/VIctory-GTA6-Emulator-P13.zip) — includes `victory.exe`, DirectX 12 Agility SDK `1.619.6`, NVIDIA Streamline `2.14.16` (DLSS SR + Multi-FrameGen `2X–4X`), AMD FidelityFX DX12 (FSR `3.1` + FSR `3` FG), and `4,109` early-pipeline hashes.
+   - [**Download `VIctory-Ultra-P13-Portable.zip` (Lite Bundle — 9.35 MB)**](https://github.com/Bebrik229/VIctory-Ultra/raw/release-assets/VIctory-Ultra-P13-Portable.zip) — includes `victory.exe`, Agility SDK `1.619.6`, `4,109` early-pipeline hashes, and auto-fetch scripts for optional DLSS/FSR SDKs.
+   - *(See [**Release v1.0.0-p13**](https://github.com/Bebrik229/VIctory-Ultra/releases/tag/v1.0.0-p13) for SHA-256 checksums.)*
 2. Extract `VIctory-Emulator` **inside** or **next to** your title folder (`game_scarlett_master_nowd.exe` / `game_scarlett_master.exe`).
 3. Double-click one of the included launchers (run as a normal user, **not** Administrator):
    - **`Play-GTA6-1440p-Native.bat`** — Reference lossless `2560x1440` Series X (`Scale = 1.0`, no upscaling, no FrameGen).
