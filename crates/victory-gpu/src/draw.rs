@@ -4707,14 +4707,24 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            let record = heap.handle(index).and_then(|handle| {
+            let raw_handle = heap.handle(index);
+            let record = raw_handle.and_then(|handle| {
                 host.prepare_texture_slot(index, handle)
                     .map(|(view, key)| (handle, view, key))
             });
+            if record.is_none() {
+                if let Some(handle) = raw_handle {
+                    host.texture_slot_here(index);
+                    let _ = host.mirror(index, handle, true);
+                }
+                flush.updates.push(TexSlotUpdate::Done { index, write, again: None });
+                continue;
+            }
             let _held = match &record {
-                Some((_, View::Shader(object, _), _)) if worker => {
+                Some((handle, View::Shader(object, _), _)) if worker => {
                     let held = crate::resource::hold(*object as This);
                     if held.is_none() {
+                        host.clear_dead_resource_slot(index, *handle, *object);
                         flush.updates.push(TexSlotUpdate::Done { index, write, again: None });
                         continue;
                     }
@@ -4844,7 +4854,13 @@ impl State {
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
-                    at_once();
+                    if worker {
+                        if let Some(handle) = raw_handle {
+                            let _ = host.mirror(index, handle, true);
+                        }
+                    } else {
+                        at_once();
+                    }
                     flush.updates.push(TexSlotUpdate::Done { index, write, again: None });
                     continue;
                 }
