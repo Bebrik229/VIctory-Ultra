@@ -632,6 +632,16 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+bool probe_garbage(float3 c) {
+    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) return true;
+    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) return true;
+#ifdef CHROMA_SCRUB
+    if (c.g > 2.5 * max(c.r, c.b) && c.g > 0.02) return true;
+    if (c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) return true;
+    if (max(c.g, c.b) < 0.15 * c.r && c.r > 0.02) return true;
+#endif
+    return false;
+}
 #endif
 
 #if defined(HOLD) || defined(HOLD_INDIRECT)
@@ -667,7 +677,7 @@ void hold(uint3 at : SV_DispatchThreadID) {
         light[at.xy] = pack(min(around, top));
         return;
     }
-    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) {
+    if (probe_garbage(c)) {
         light[at.xy] = pack(min(around, top));
         return;
     }
@@ -739,7 +749,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     if (found.g < 0.5 * min(found.r, found.b)) found = dot(found, LUMA).xxx;
     float3 was = unpack(light[p]);
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    was = any((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
+    if (probe_garbage(was)) was = 0.0;
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
@@ -758,6 +769,14 @@ const FAST_RAISE: u32 = 32;
 fn fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_FAST").is_none_or(|v| v != "0"))
+}
+
+/// Scrubs violet, acid-green, electric-cyan, and monochromatic laser-red
+/// screen-probe/reflection garbage spikes (`VICTORY_AMBIENT_CHROMA_SCRUB=0` disables;
+/// on by default, ported from `trustno1-coder/darner`, GPL-3.0-or-later).
+fn chroma_scrub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CHROMA_SCRUB").is_none_or(|v| v != "0"))
 }
 
 const CELLS: u64 = 64 * 36;
@@ -795,8 +814,9 @@ fn make(
     let mut root: Option<ID3D12RootSignature> = None;
     let mut resolve_root: Option<ID3D12RootSignature> = None;
     let mut indirect_root: Option<ID3D12RootSignature> = None;
+    let scrub_def = if chroma_scrub() { "#define CHROMA_SCRUB 1\n" } else { "" };
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("{scrub_def}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         let target_root = match part {
             "PLACE" | "GATHER" | "GATHER_WIDE" | "RAISE" => &mut resolve_root,
             s if s.starts_with("RAISE\n") => &mut resolve_root,

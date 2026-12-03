@@ -175,63 +175,347 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// While a submission has it, not the spares: the bytes its request
+    /// needed, at the size made for it ([`IN_USE`]).
+    lent: Option<u64>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Some(need) = self.lent {
+            IN_USE.back(self.size, need);
+        }
+    }
+}
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
+/// The least send memory made ([`made_for`]).
+const LEAST: u64 = 8 << 20;
+/// Send memory steps by doubles up to [`STEP`], then in [`STEP`] increments up to [`BIG`].
+const STEP: u64 = 64 << 20;
+/// Above [`BIG`], buffers are allocated exact (`64 KiB` aligned) and freed asynchronously on return.
+const BIG: u64 = 256 << 20;
+const CLASSES: usize = 10;
+const HOT_FLOOR: u64 = 16 << 20;
+const ROOMY: u64 = 8 << 30;
+
+fn class(size: u64) -> usize {
+    ((size.max(LEAST).ilog2() - LEAST.ilog2()) as usize).min(CLASSES - 1)
+}
+
+/// Rolling active-send tracker ported from `trustno1-coder/darner` (`send.rs`, GPL-3.0-or-later).
+struct InUse {
+    now: [std::sync::atomic::AtomicU32; CLASSES],
+    most: [std::sync::atomic::AtomicU32; CLASSES],
+    need_now: std::sync::atomic::AtomicU64,
+    need_most: std::sync::atomic::AtomicU64,
+}
+
+impl InUse {
+    const fn new() -> Self {
+        Self {
+            now: [const { std::sync::atomic::AtomicU32::new(0) }; CLASSES],
+            most: [const { std::sync::atomic::AtomicU32::new(0) }; CLASSES],
+            need_now: std::sync::atomic::AtomicU64::new(0),
+            need_most: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn lend(&self, size: u64, need: u64) {
+        let c = class(size);
+        let now = self.now[c].fetch_add(1, Ordering::Relaxed) + 1;
+        self.most[c].fetch_max(now, Ordering::Relaxed);
+        let need = self.need_now.fetch_add(need, Ordering::Relaxed) + need;
+        self.need_most.fetch_max(need, Ordering::Relaxed);
+    }
+
+    fn back(&self, size: u64, need: u64) {
+        let _ = self.now[class(size)].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        let _ = self.need_now.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(need)));
+    }
+
+    fn roll(&self) -> Sweep {
+        let out = self.need_now.load(Ordering::Relaxed);
+        Sweep {
+            most: std::array::from_fn(|c| {
+                self.most[c].swap(self.now[c].load(Ordering::Relaxed), Ordering::Relaxed)
+            }),
+            need: self.need_most.swap(out, Ordering::Relaxed),
+            out,
+        }
+    }
+}
+
+static IN_USE: InUse = InUse::new();
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sweep {
+    most: [u32; CLASSES],
+    need: u64,
+    out: u64,
+}
+
+static SEEN: Mutex<std::collections::VecDeque<Sweep>> = Mutex::new(std::collections::VecDeque::new());
+
+fn keep_sweeps() -> usize {
+    static SWEEPS: OnceLock<usize> = OnceLock::new();
+    *SWEEPS.get_or_init(|| {
+        std::env::var("VICTORY_SEND_KEEP_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(10)
+            .min(600)
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct TrimLine {
+    wanted: [u32; CLASSES],
+    need: u64,
+    floor: u64,
+    room: u64,
+}
+
+fn remember(seen: &mut std::collections::VecDeque<Sweep>, sweep: Sweep, sweeps: usize) {
+    if sweeps == 0 {
+        seen.clear();
+        return;
+    }
+    seen.push_back(sweep);
+    while seen.len() > sweeps {
+        seen.pop_front();
+    }
+}
+
+fn wanted(seen: &std::collections::VecDeque<Sweep>) -> [u32; CLASSES] {
+    seen.iter().fold([0; CLASSES], |most, sweep| {
+        std::array::from_fn(|c| most[c].max(sweep.most[c]))
+    })
+}
+
+fn room(cap: u64, free: u64) -> u64 {
+    (u128::from(cap) * u128::from(free.min(ROOMY)) / u128::from(ROOMY)) as u64
+}
+
+fn trim_line(
+    critical: bool,
+    seen: &std::collections::VecDeque<Sweep>,
+    free: u64,
+    cap: u64,
+) -> TrimLine {
+    if critical {
+        return TrimLine { wanted: [0; CLASSES], need: 0, floor: 0, room: 0 };
+    }
+    let Some(last) = seen.back() else {
+        return TrimLine { wanted: [0; CLASSES], need: 0, floor: HOT_FLOOR, room: 0 };
+    };
+    let busiest = seen.iter().map(|s| s.need).max().unwrap_or(0);
+    TrimLine {
+        wanted: wanted(seen),
+        need: busiest.saturating_sub(last.out),
+        floor: HOT_FLOOR,
+        room: room(cap, free),
+    }
+}
+
+fn staying(sizes: &[u64], line: &TrimLine) -> Vec<bool> {
+    let mut stay = vec![false; sizes.len()];
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| (class(sizes[i]), std::cmp::Reverse(sizes[i])));
+    let mut left = line.wanted;
+    let mut kept_bytes = 0u64;
+    for &i in &order {
+        let c = class(sizes[i]);
+        if left[c] > 0 {
+            left[c] -= 1;
+            stay[i] = true;
+            kept_bytes += sizes[i];
+        }
+    }
+    order.sort_by_key(|&i| sizes[i]);
+    for &i in &order {
+        if !stay[i] && (kept_bytes < line.need || kept_bytes + sizes[i] <= line.floor) {
+            stay[i] = true;
+            kept_bytes += sizes[i];
+        }
+    }
+    let mut beyond = 0u64;
+    for &i in &order {
+        if !stay[i] && beyond + sizes[i] <= line.room {
+            stay[i] = true;
+            beyond += sizes[i];
+        }
+    }
+    stay
+}
+
+/// Drops evicted send buffers on a dedicated `BelowNormal` worker thread outside `SPARE.lock()`,
+/// so `victory-relay` and `victory-submit` never stall in WDDM unmap/destroy.
+fn let_go(going: Vec<Memory>) {
+    if going.is_empty() {
+        return;
+    }
+    static FREE: OnceLock<Option<std::sync::mpsc::Sender<Vec<Memory>>>> = OnceLock::new();
+    let free = FREE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Memory>>();
+        std::thread::Builder::new()
+            .name("victory-send-free".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: sets only this worker thread's priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                }
+                for batch in rx {
+                    drop(batch);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match free {
+        Some(tx) => {
+            if let Err(back) = tx.send(going) {
+                drop(back.0);
+            }
+        }
+        None => drop(going),
+    }
+}
+
+/// Called once per sweep (`sweep_pass`) to roll the 10-second active send window.
+pub(super) fn tick() {
+    let sweep = IN_USE.roll();
+    remember(
+        &mut SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+        sweep,
+        keep_sweeps(),
+    );
+}
+
+/// Called under host memory pressure (`trim_spare_chunks`): preserves the active
+/// 10-second send working set while releasing leftover scene spikes off-thread.
+pub(super) fn trim() {
+    let critical = crate::residency::critical_commit();
+    let free = if critical { 0 } else { crate::residency::physical_free() };
+    let line = trim_line(
+        critical,
+        &SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+        free,
+        kept(),
+    );
+    let going: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            return;
+        }
+        let sizes: Vec<u64> = spare.iter().map(|m| m.size).collect();
+        let (stay, going): (Vec<_>, Vec<_>) = std::mem::take(&mut *spare)
+            .into_iter()
+            .zip(staying(&sizes, &line))
+            .partition(|(_, stays)| *stays);
+        *spare = stay.into_iter().map(|(m, _)| m).collect();
+        going.into_iter().map(|(m, _)| m).collect()
+    };
+    let_go(going);
+}
+
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    match (on_card(), crate::residency::limited_host_ram()) {
+        (true, true) => 128 << 20,
+        (true, false) => 256 << 20,
+        (false, true) => 384 << 20,
+        (false, false) => 768 << 20,
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
-/// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
-/// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
-/// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
-/// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
+/// the bus (`VICTORY_SEND_BAR=1`).
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
+fn made_for(size: u64) -> u64 {
+    let size = size.max(LEAST);
+    if size <= STEP {
+        size.next_power_of_two()
+    } else if size <= BIG {
+        size.next_multiple_of(STEP)
+    } else {
+        size.next_multiple_of(64 << 10)
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+}
+
+fn memory(host: &Host, size: u64) -> Option<Memory> {
+    let need = made_for(size);
+    let taken = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let fit = spare
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.size >= size)
+            .min_by_key(|(_, m)| m.size)
+            .map(|(i, _)| i);
+        fit.map(|i| spare.swap_remove(i))
     };
-    name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        size,
-    })
+    let mut mem = match taken {
+        Some(mem) => mem,
+        None => {
+            let alloc_size = need;
+            let mapped = if on_card() { host.mapped_card_buffer(alloc_size, false) } else { None };
+            let (buffer, data) = match mapped {
+                Some(made) => made,
+                None => host.upload_buffer(alloc_size)?,
+            };
+            name(&buffer, || "bytes a submission sends up".into());
+            Memory {
+                buffer,
+                data: data as usize,
+                size: alloc_size,
+                lent: None,
+            }
+        }
+    };
+    if mem.size <= BIG {
+        IN_USE.lend(mem.size, need);
+        mem.lent = Some(need);
+    }
+    Some(mem)
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+pub(super) fn give_back(mut memory: Memory) {
+    if let Some(need) = memory.lent.take() {
+        IN_USE.back(memory.size, need);
     }
+    if memory.size > BIG {
+        let_go(vec![memory]);
+        return;
+    }
+    let most = kept();
+    let mut going = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let mut bytes: u64 = spare.iter().map(|m| m.size).sum();
+        while bytes > most && !spare.is_empty() {
+            let gone = spare.remove(0);
+            bytes -= gone.size;
+            going.push(gone);
+        }
+    }
+    let_go(going);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -800,5 +1084,35 @@ mod tests {
         assert_eq!(batches[1].words, 90);
         assert_eq!(batches[1].uavs[0], 9);
         assert_eq!(end_at, (batches[1].at + 90 * 8).next_multiple_of(16));
+    }
+
+    #[test]
+    fn made_for_steps_by_64mib_above_64mib_and_exact_above_256mib() {
+        assert_eq!(made_for(1), 8 << 20);
+        assert_eq!(made_for(12 << 20), 16 << 20);
+        assert_eq!(made_for(64 << 20), 64 << 20);
+        assert_eq!(made_for(130 << 20), 192 << 20);
+        assert_eq!(made_for(200 << 20), 256 << 20);
+        assert_eq!(made_for((300 << 20) + 100), (300 << 20) + (64 << 10));
+    }
+
+    #[test]
+    fn trim_line_preserves_recent_working_set_and_clears_on_critical_commit() {
+        let mut seen = std::collections::VecDeque::new();
+        let mut most = [0u32; CLASSES];
+        most[class(16 << 20)] = 2;
+        most[class(64 << 20)] = 1;
+        remember(
+            &mut seen,
+            Sweep { most, need: 96 << 20, out: 16 << 20 },
+            10,
+        );
+        let line = trim_line(false, &seen, 1 << 30, 384 << 20);
+        let sizes = [64 << 20, 64 << 20, 16 << 20, 16 << 20, 8 << 20];
+        let stay = staying(&sizes, &line);
+        // 1x64 + 2x16 = 96 MiB wanted stays; extra 64 MiB exceeds 48 MiB room so it goes; 8 MiB fits room.
+        assert_eq!(stay, vec![true, false, true, true, true]);
+        let crit = trim_line(true, &seen, 1 << 30, 384 << 20);
+        assert_eq!(staying(&sizes, &crit), vec![false; 5]);
     }
 }

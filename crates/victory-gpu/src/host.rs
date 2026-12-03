@@ -196,6 +196,14 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     vram_keep_for(budget, used, crate::resource::room_percent())
 }
 
+pub(crate) fn vram_keep_line(budget: u64, used: u64, line: u64) -> (u64, u64) {
+    if budget == 0 {
+        return vram_keep_for(0, used, 90);
+    }
+    let pct = (u128::from(line) * 100 / u128::from(budget)).clamp(40, 97) as u64;
+    vram_keep_for(budget, used, pct)
+}
+
 pub(crate) fn vram_keep_for(budget: u64, used: u64, room_pct: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
@@ -354,6 +362,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             WaitForSingleObject(a.event, INFINITE);
         }
     }
+    if reserve::own_wait(true, started) {
+        return Ok(());
+    }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
@@ -415,6 +426,9 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
+    if reserve::own_wait(false, started) {
+        return made;
+    }
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -523,23 +537,32 @@ fn sweep() {
     {
         return;
     }
-    // g6-vt4: each part timed; a sweep over 8 ms says which part took it (one
-    // of 61 ms stood in a frame's way in trace tl-v4 at 210 s).
+    if sweeper::on() && !upcheck::on() && sweeper::ask(now) {
+        return;
+    }
+    sweep_pass();
+}
+
+pub(super) fn sweep_pass() {
+    // g6-vt4: each part timed; a sweep over 8 ms says which part took it.
     let mut parts = [0u32; 8];
     let mut at = std::time::Instant::now();
-    let mut mark = |i: usize| {
+    let mut mark = |i: usize, next_step: &'static str| {
         let now = std::time::Instant::now();
         parts[i] = (now - at).as_micros() as u32;
-        at = now;
+        sweeper::slice(next_step);
+        at = std::time::Instant::now();
     };
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    mark(0);
+    mark(0, "residency and uav spare");
     crate::residency::refresh();
+    send::tick();
     uav_pool::sweep_uav_spare();
-    mark(1);
+    mark(1, "video memory");
     let memory = host().and_then(|h| h.video_memory());
-    mark(2);
+    crate::resource::commit_cut_tick(memory);
+    mark(2, "pool room");
     static BY_ROOM: OnceLock<bool> = OnceLock::new();
     let by_room = *BY_ROOM.get_or_init(|| {
         std::env::var_os("VICTORY_SWEEP_PRESS_BY_ROOM").is_none_or(|v| v != "0")
@@ -548,15 +571,15 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::pool::room(memory);
-    mark(3);
+    mark(3, "pipeline library");
     crate::pipeline::trim_library();
-    mark(4);
+    mark(4, "copies let go");
     crate::shadow::let_go_idle();
-    mark(5);
+    mark(5, "textures let go");
     crate::texture::let_go_idle();
-    mark(6);
+    mark(6, "resources let go");
     crate::resource::let_go_idle();
-    mark(7);
+    mark(7, "sweep end");
     let total: u32 = parts.iter().sum();
     crate::telemetry::note_slow_sweep_us(u64::from(total));
     if total > 8_000 {
@@ -2750,7 +2773,7 @@ mod readback_pool_tests {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// A scratch chunk of `size` bytes: one kept ([`SPARE`]), one made ahead ([`reserve`]), or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
         && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
@@ -2760,10 +2783,28 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
-    name(&buffer, || "list scratch".into());
+    if let Some(lane) = reserve::upload_chunk_lane(size) {
+        if let Some(chunk) = reserve::take_chunk(lane) {
+            ALIVE[1].fetch_add(1, Ordering::Relaxed);
+            ALIVE[2].fetch_add(size, Ordering::Relaxed);
+            return Some(chunk);
+        }
+        let started = std::time::Instant::now();
+        let chunk = new_upload_chunk(host, size)?;
+        reserve::made_by_list(started);
+        ALIVE[1].fetch_add(1, Ordering::Relaxed);
+        ALIVE[2].fetch_add(size, Ordering::Relaxed);
+        return Some(chunk);
+    }
+    let chunk = new_upload_chunk(host, size)?;
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    Some(chunk)
+}
+
+pub(super) fn new_upload_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    let (buffer, data) = host.upload_buffer(size)?;
+    name(&buffer, || "list scratch".into());
     Some(Chunk {
         buffer,
         data: data as usize,
@@ -2804,31 +2845,76 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    if !freed.is_empty() {
+        crate::reaper::dispose(freed);
+    }
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// Hot upload-scratch floor kept under non-critical pressure (`VICTORY_SPARE_FLOOR_MB`, 64 MiB default).
+fn spare_floor_bytes() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_SPARE_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(64)
+            .min(512)
+            << 20
+    })
+}
+
+/// Drops spare scratch chunks above [`spare_floor_bytes`] when host memory is pressured
+/// (down to `0` only on `critical_commit`), using a persistent `BelowNormal` worker channel.
 fn trim_spare_chunks() {
     uav_pool::trim_uav_spare_pressure();
     card_steps::trim_shared_chunks();
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        spare.low = 0;
-        std::mem::take(&mut spare.kept)
-    };
+    send::trim();
+    let critical = crate::residency::critical_commit();
+    if critical {
+        reserve::let_go_chunks();
+    }
+    let floor = if critical { 0 } else { spare_floor_bytes() };
+    let freed: Vec<(Chunk, u64)> = SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_to(floor);
+    if freed.is_empty() {
+        return;
+    }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    if std::thread::Builder::new().name("victory-trim".into()).spawn(move || drop(freed)).is_err() {
-        // (no thread: freed here, as before)
+    static TRIM_TX: OnceLock<Option<std::sync::mpsc::Sender<Vec<(Chunk, u64)>>>> = OnceLock::new();
+    let tx = TRIM_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<(Chunk, u64)>>();
+        std::thread::Builder::new()
+            .name("victory-trim".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: sets only this worker thread's priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                }
+                for batch in rx {
+                    drop(batch);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match tx {
+        Some(tx) => {
+            if let Err(back) = tx.send(freed) {
+                drop(back.0);
+            }
+        }
+        None => drop(freed),
     }
 }
 
@@ -5414,11 +5500,13 @@ mod uav_pool;
 pub(crate) use uav_pool::{allocator_trim, leave_uav_pool};
 pub(crate) mod rec;
 mod recycle;
+mod reserve;
 #[path = "host/split.rs"]
 mod send_split;
 pub(crate) use send_split::card_busy;
 pub(crate) mod send;
 pub(crate) use send::{goes_as_words, words_under};
+pub(crate) mod sweeper;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -7667,7 +7755,10 @@ impl Host {
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static RES_REFRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
-        if !behind {
+        let off_thread_sweep = sweeper::on() && !upcheck::on();
+        if off_thread_sweep {
+            sweep();
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -7703,7 +7794,9 @@ impl Host {
                 RES_REFRESH.store(swept_at, Ordering::Relaxed);
             }
         }
-        crate::shadow::rebalance_card_windows();
+        if !off_thread_sweep {
+            crate::shadow::rebalance_card_windows();
+        }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;

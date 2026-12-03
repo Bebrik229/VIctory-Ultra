@@ -80,7 +80,7 @@ pub(crate) fn leave_uav_pool() {
 }
 
 fn keeps_under_pressure() -> bool {
-    crate::residency::physical_free() >= 8 << 30
+    !crate::residency::critical_commit()
 }
 
 impl<T> Spare<T> {
@@ -261,6 +261,15 @@ pub(super) fn take_uav(host: &Host, size: u64) -> Option<ID3D12Resource> {
         return Some(buffer);
     }
     UAV_SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    if super::reserve::card_lane(size) {
+        if let Some(buffer) = super::reserve::take_card() {
+            return Some(buffer);
+        }
+        let started = std::time::Instant::now();
+        let buffer = host.uav_buffer(size)?;
+        super::reserve::made_by_list(started);
+        return Some(buffer);
+    }
     host.uav_buffer(size)
 }
 

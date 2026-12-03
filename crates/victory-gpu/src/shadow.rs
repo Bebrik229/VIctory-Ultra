@@ -4961,9 +4961,9 @@ pub(crate) fn rebalance_card_windows() {
     const COLD_CARD_IDLE_MS: u64 = 2_500;
     const COLD_CARD_IDLE_FRAMES: u64 = 8;
     const HOT_PROMOTE_MS: u64 = 500;
-    const MAX_EVICT_PER_TICK: usize = 64;
-    const MAX_PROMOTE_PER_TICK: usize = 8;
-    const MAX_PROMOTE_BYTES: u64 = 32 << 20;
+    const MAX_EVICT_PER_TICK: usize = 24;
+    const MAX_PROMOTE_PER_TICK: usize = 4;
+    const MAX_PROMOTE_BYTES: u64 = 16 << 20;
 
     if !active_card_windows() || !cards() {
         return;
@@ -5241,12 +5241,12 @@ fn rebalance_card_windows_adaptive() {
     const DWELL_MS: u64 = 10_000;
     const MIN_AGE_MS: u64 = 500;
     const HOT_IDLE_MS: u64 = 1_000;
-    const MAX_EVICT_PER_TICK: usize = 64;
-    const MAX_PINNED_EVICT_PER_TICK: usize = 8;
-    const MAX_PINNED_EVICT_BYTES: u64 = 32 << 20;
-    const MAX_PRESSURE_EVICT_BYTES: u64 = 32 << 20;
-    const MAX_PROMOTE_PER_TICK: usize = 8;
-    const MAX_PROMOTE_BYTES: u64 = 24 << 20;
+    const MAX_EVICT_PER_TICK: usize = 24;
+    const MAX_PINNED_EVICT_PER_TICK: usize = 4;
+    const MAX_PINNED_EVICT_BYTES: u64 = 16 << 20;
+    const MAX_PRESSURE_EVICT_BYTES: u64 = 24 << 20;
+    const MAX_PROMOTE_PER_TICK: usize = 4;
+    const MAX_PROMOTE_BYTES: u64 = 16 << 20;
 
     if !cards() {
         return;

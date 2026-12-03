@@ -2494,7 +2494,7 @@ fn texture_room(memory: Option<[u64; 4]>, reusable: impl FnOnce() -> u64) -> u64
                 .saturating_sub(reusable())
                 .saturating_add(crate::shadow::card_room_kept())
                 .saturating_add(targets_room_kept());
-            room_line(budget).saturating_sub(used).max(floor.saturating_sub(filled))
+            texture_line(budget).saturating_sub(used).max(floor.saturating_sub(filled))
         }
         None => WITHOUT_BUDGET.saturating_sub(filled),
     }
@@ -2661,10 +2661,135 @@ pub(crate) fn room_percent() -> u64 {
 }
 
 /// The bytes of a local VRAM budget of `budget` up to which [`room`] admits
-/// new game-filled host textures.
+/// new game-filled host textures (before host-commit step-down).
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     budget / 100 * room_percent()
+}
+
+/// Host-commit floor (`VICTORY_TEXTURE_COMMIT_FLOOR_MB`, default `4096`; `0` disables)
+/// ported from `trustno1-coder/darner` (`resource.rs`, GPL-3.0-or-later).
+/// On NVIDIA/WDDM, 64 MiB VRAM texture blocks map write-combined pages into host commit;
+/// when available commit drops below 4 GiB on 32 GiB RAM, the texture line steps down
+/// smoothly (`256 MiB/s` max, up to 25% of VRAM budget, pausing while pool holes >= 512 MiB).
+#[cfg(windows)]
+fn commit_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_COMMIT_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(COMMIT_FLOOR_MB)
+            << 20
+    })
+}
+
+#[cfg(any(windows, test))]
+const COMMIT_FLOOR_MB: u64 = 4096;
+#[cfg(any(windows, test))]
+const CUT_DOWN_STEP: u64 = 256 << 20;
+#[cfg(any(windows, test))]
+const CUT_UP_STEP: u64 = 128 << 20;
+#[cfg(any(windows, test))]
+const CUT_HYSTERESIS: u64 = 1 << 30;
+#[cfg(any(windows, test))]
+const CUT_HOLES: u64 = 2 * CUT_DOWN_STEP;
+
+#[cfg(windows)]
+static COMMIT_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static COMMIT_CUT_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[derive(Clone, Copy, Debug)]
+#[cfg(any(windows, test))]
+struct CutInputs {
+    floor: u64,
+    headroom: u64,
+    counted: u64,
+    line: u64,
+    slack: u64,
+    most: u64,
+    holes: u64,
+}
+
+#[cfg(any(windows, test))]
+fn next_cut(cut: u64, t: CutInputs) -> u64 {
+    if t.floor == 0 {
+        return 0;
+    }
+    let cut = cut.min(t.most);
+    if t.headroom >= t.floor + CUT_HYSTERESIS {
+        return cut.saturating_sub(CUT_UP_STEP);
+    }
+    if t.headroom >= t.floor
+        || t.counted > t.line.saturating_sub(cut) + t.slack
+        || t.holes >= CUT_HOLES
+    {
+        return cut;
+    }
+    (cut + (t.floor - t.headroom).min(CUT_DOWN_STEP)).min(t.most)
+}
+
+#[cfg(windows)]
+pub(crate) fn commit_cut() -> u64 {
+    COMMIT_CUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub(crate) fn texture_line(budget: u64) -> u64 {
+    room_line(budget).saturating_sub(commit_cut())
+}
+
+#[cfg(windows)]
+pub(crate) fn commit_cut_tick(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let floor = commit_floor();
+    let Some([budget, used, ..]) = memory else { return };
+    let Some((_, _, avail_commit, total_commit)) = crate::residency::memory_status_raw() else {
+        return;
+    };
+    let reusable = crate::pool::texture_room().saturating_add(crate::tiles::free_bytes());
+    let counted = used
+        .saturating_sub(reusable)
+        .saturating_add(crate::shadow::card_room_kept())
+        .saturating_add(targets_room_kept());
+    let line = room_line(budget);
+    let inputs = CutInputs {
+        floor,
+        headroom: avail_commit,
+        counted,
+        line,
+        slack: budget / 50,
+        most: (budget / 4).min(line.saturating_sub(texture_floor_bytes(Some(budget)))),
+        holes: crate::pool::texture_room(),
+    };
+    let was = COMMIT_CUT.load(Relaxed);
+    let cut = next_cut(was, inputs);
+    COMMIT_CUT.store(cut, Relaxed);
+    if cut > 0 {
+        COMMIT_CUT_SEEN[0].fetch_add(1, Relaxed);
+        COMMIT_CUT_SEEN[1].fetch_max(cut, Relaxed);
+    }
+    static SAID_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let started_or_ended = (was == 0) != (cut == 0);
+    if started_or_ended || (cut > 0 && now >= SAID_AT.load(Relaxed) + 30_000) {
+        SAID_AT.store(now, Relaxed);
+        tracing::info!(
+            "texture line under host commit (VICTORY_TEXTURE_COMMIT_FLOOR_MB={}): {} MB down ({} MB max), line {} MB; commit left {} / {} MB; card {} / {} MB ({} MB pool holes); active {} s, peak {} MB",
+            floor >> 20,
+            cut >> 20,
+            inputs.most >> 20,
+            line.saturating_sub(cut) >> 20,
+            avail_commit >> 20,
+            total_commit >> 20,
+            used >> 20,
+            budget >> 20,
+            inputs.holes >> 20,
+            COMMIT_CUT_SEEN[0].load(Relaxed),
+            COMMIT_CUT_SEEN[1].load(Relaxed) >> 20,
+        );
+    }
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -3015,14 +3140,17 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        // Under host memory pressure idle textures go without a card-budget cap
-        // (DoubleGhosty/cool_fox 2c7a83fd8, #150, GPL-3.0-or-later).
-        Some([budget, used, ..]) if keep && !crate::residency::pressured() => {
+        // Always govern mapped textures by `vram_keep_line(..., texture_line(budget))`
+        // (stepped down smoothly by `commit_cut` when host commit < 4 GiB), while
+        // `unmapped_texture_idle_ms` reclaims unmapped placed textures in 1-5 s.
+        // Removing `!residency::pressured()` stops 32 GiB RAM hosts (`physical <= 3 GiB`)
+        // from falling into `most = u64::MAX` and evicting active world/car textures every 1-2.5 s.
+        Some([budget, used, ..]) if keep => {
             let used = used
                 .saturating_sub(crate::pool::texture_room().saturating_add(crate::tiles::free_bytes()))
                 .saturating_add(crate::shadow::card_room_kept())
                 .saturating_add(targets_room_kept());
-            crate::host::vram_keep(budget, used)
+            crate::host::vram_keep_line(budget, used, texture_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -6398,6 +6526,27 @@ float4 lit() : SV_Target { return 1.0; }
             castable_e5_remove(ptr);
             assert!(!is_castable_e5_raw(ptr));
         }
+    }
+
+    #[test]
+    fn commit_cut_steps_down_under_floor_pauses_on_holes_and_recovers() {
+        let base = CutInputs {
+            floor: 4096 << 20,
+            headroom: 2048 << 20,
+            counted: 9000 << 20,
+            line: 9600 << 20,
+            slack: 200 << 20,
+            most: 2400 << 20,
+            holes: 128 << 20,
+        };
+        let c1 = next_cut(0, base);
+        assert_eq!(c1, 256 << 20);
+        // Pauses when texture-pool holes >= 512 MiB:
+        let c2 = next_cut(c1, CutInputs { holes: 512 << 20, ..base });
+        assert_eq!(c2, c1);
+        // Recovers by 128 MiB/s once headroom >= floor + 1 GiB:
+        let c3 = next_cut(c1, CutInputs { headroom: 5500 << 20, ..base });
+        assert_eq!(c3, 128 << 20);
     }
 }
 

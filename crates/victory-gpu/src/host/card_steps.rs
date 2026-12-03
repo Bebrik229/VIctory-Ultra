@@ -143,6 +143,8 @@ pub(super) enum FillTo {
 const SHARED_SCRATCH_FIRST: u64 = 256 << 10;
 const SHARED_SCRATCH_CHUNK: u64 = 2 << 20;
 const SHARED_SPARE_MOST: u64 = 64 << 20;
+const SHARED_SPARE_LIMITED: u64 = 16 << 20;
+const SHARED_SPARE_FLOOR: u64 = 8 << 20;
 static SHARED_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// Pooled `D3D12_HEAP_TYPE_CUSTOM` (`WRITE_BACK`, `L0`) scratch chunks for
@@ -171,6 +173,19 @@ fn take_shared_chunk(host: &Host, size: u64) -> Option<Chunk> {
     {
         return Some(chunk);
     }
+    if let Some(lane) = super::reserve::shared_chunk_lane(size) {
+        if let Some(chunk) = super::reserve::take_chunk(lane) {
+            return Some(chunk);
+        }
+        let started = std::time::Instant::now();
+        let chunk = new_shared_chunk(host, size)?;
+        super::reserve::made_by_list(started);
+        return Some(chunk);
+    }
+    new_shared_chunk(host, size)
+}
+
+pub(super) fn new_shared_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let (buffer, data) = host.shared_buffer(size)?;
     name(&buffer, || "list shared scratch".into());
     Some(Chunk {
@@ -186,10 +201,12 @@ fn give_shared_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SHARED_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let limit = if scratch_pool() && !crate::residency::limited_host_ram() {
-            SHARED_SPARE_MOST
-        } else {
+        let limit = if !scratch_pool() || crate::residency::critical_commit() {
             0
+        } else if crate::residency::limited_host_ram() {
+            SHARED_SPARE_LIMITED
+        } else {
+            SHARED_SPARE_MOST
         };
         for (chunk, size) in chunks {
             if let Some(c) = spare.give(chunk, size, limit) {
@@ -197,21 +214,24 @@ fn give_shared_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
-    drop(freed);
+    if !freed.is_empty() {
+        crate::reaper::dispose(freed);
+    }
 }
 
 pub(super) fn trim_shared_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SHARED_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+    let floor = if crate::residency::critical_commit() {
+        0
+    } else {
+        SHARED_SPARE_FLOOR
     };
-    let _ = std::thread::Builder::new()
-        .name("victory-trim-shared".into())
-        .spawn(move || drop(freed));
+    let freed: Vec<(Chunk, u64)> = SHARED_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_to(floor);
+    if !freed.is_empty() {
+        crate::reaper::dispose(freed);
+    }
 }
 
 impl SharedScratch {

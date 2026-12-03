@@ -26,6 +26,7 @@ pub(crate) fn on() -> bool {
 }
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static COMMIT_PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 static PHYSICAL_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -34,6 +35,12 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
+}
+
+/// Returns `(avail_phys, total_phys, avail_commit, total_commit)` in bytes.
+pub(crate) fn memory_status_raw() -> Option<(u64, u64, u64, u64)> {
+    let s = memory_status()?;
+    Some((s.ullAvailPhys, s.ullTotalPhys, s.ullAvailPageFile, s.ullTotalPageFile))
 }
 
 // The texture sweep may run for seconds inside a single submitted frame.
@@ -114,9 +121,10 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    // Under host memory pressure no new staging blocks outside the bake
-    // (DoubleGhosty/cool_fox 2c7a83fd8, #150, GPL-3.0-or-later).
-    if pressured() && !bake {
+    // Gate staging-pool growth on commit pressure (`texture_pressured`), not
+    // `physical <= 3 GiB`, so 32 GiB hosts with ample pagefile commit do not
+    // starve bindless car/world textures (`trustno1-coder/darner`, GPL-3.0-or-later).
+    if texture_pressured() && !bake {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
@@ -138,6 +146,25 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+fn next_commit_pressure(was: bool, commit: u64) -> bool {
+    if was { commit < 6 * GIB } else { commit <= 4 * GIB }
+}
+
+/// Commit-based pressure for texture prefetch and staging growth (`VICTORY_PREFETCH_PRESSURE=physical`
+/// restores the older physical-RAM coupling).
+pub(crate) fn texture_pressured() -> bool {
+    if !on() {
+        return false;
+    }
+    static PHYSICAL: OnceLock<bool> = OnceLock::new();
+    if *PHYSICAL.get_or_init(|| {
+        std::env::var("VICTORY_PREFETCH_PRESSURE").is_ok_and(|v| v.trim() == "physical")
+    }) {
+        return pressured();
+    }
+    COMMIT_PRESSURED.load(Ordering::Relaxed)
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     if !on() {
@@ -147,6 +174,16 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     PHYSICAL_FREE.store(physical, Ordering::Relaxed);
+    let commit_was = COMMIT_PRESSURED.load(Ordering::Relaxed);
+    let commit_now = next_commit_pressure(commit_was, commit);
+    if commit_now != commit_was {
+        COMMIT_PRESSURED.store(commit_now, Ordering::Relaxed);
+        tracing::info!(
+            available_commit_mib = commit >> 20,
+            "texture prefetch {} (commit headroom)",
+            if commit_now { "limited" } else { "no longer limited" }
+        );
+    }
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -303,5 +340,13 @@ mod tests {
         assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
         assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
         assert_eq!(host_texture_idle_for(1 * GIB, 0), None);
+    }
+
+    #[test]
+    fn commit_pressure_ignores_low_free_physical_ram_when_commit_is_healthy() {
+        assert!(!next_commit_pressure(false, 12 * GIB));
+        assert!(next_commit_pressure(false, 4 * GIB));
+        assert!(next_commit_pressure(true, 5 * GIB));
+        assert!(!next_commit_pressure(true, 6 * GIB));
     }
 }
