@@ -5446,6 +5446,8 @@ fn rebalance_card_windows_adaptive() {
         }
     }
 
+    crate::host::sweeper::slice("card window rebalance promote");
+
     // Phase 2: Hysteresis admission gate — only promote when strictly below `admit_line`.
     let mut promoted_any = false;
     let bar_used = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -5642,6 +5644,8 @@ fn rebalance_card_windows_adaptive() {
             }
         }
     }
+
+    crate::host::sweeper::slice("card window rebalance invalidate");
 
     // One batched descriptor-slot invalidation pass per tick across all promoted/evicted shadows.
     if !to_invalidate.is_empty() {

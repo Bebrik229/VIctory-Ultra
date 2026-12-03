@@ -696,10 +696,65 @@ void hold(uint3 at : SV_DispatchThreadID) {
 #define RAISE_X 8
 #define RAISE_Y 8
 #endif
+#if RAISE_X == 32 && RAISE_Y == 32
+groupshared float4 gs_canopy[81];
+groupshared float gs_canopy_nz[81];
+#endif
 [RootSignature(RS)]
 [numthreads(RAISE_X, RAISE_Y, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
+void raise(
+    uint3 at : SV_DispatchThreadID,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID,
+    uint gi : SV_GroupIndex
+) {
     float2 size = float2(width, height);
+#if RAISE_X == 32 && RAISE_Y == 32
+    if (gi < 81u) {
+        int gx = int(gi % 9u);
+        int gy = int(gi / 9u);
+        int2 gp = clamp(
+            int2(gid.xy) * 32 + int2(gx * 4, gy * 4),
+            int2(0, 0),
+            int2(max(int(width) - 1, 0), max(int(height) - 1, 0))
+        );
+        float g_canopy = 1.0;
+        float gz = 1e6;
+        float3 gn = float3(0.0, 0.0, -1.0);
+        if (width > 0u && height > 0u && strength > 0.0) {
+            float3 gc = seen(gp, size);
+            gz = gc.z;
+            if (gz < 400.0) {
+                float3 gl = seen(gp + int2(-1, 0), size), gr = seen(gp + int2(1, 0), size);
+                float3 gu = seen(gp + int2(0, -1), size), gd = seen(gp + int2(0, 1), size);
+                float3 gdx = abs(gl.z - gz) < abs(gr.z - gz) ? gc - gl : gr - gc;
+                float3 gdy = abs(gu.z - gz) < abs(gd.z - gz) ? gc - gu : gd - gc;
+                gn = normalize(cross(gdy, gdx) + float3(0, 0, -1e-9));
+                if (dot(gn, gc) > 0.0) gn = -gn;
+                const float wide_r = 3.0;
+                float g_wide_px = min(wide_r * size.y / (2.0 * tan_y * gz), 192.0);
+                if (g_wide_px >= 4.0) {
+                    float g_noise = frac(52.9829189 * frac(dot(float2(gp), float2(0.06711056, 0.00583715))));
+                    float gwsum = 0.0;
+                    const int GNW = 6;
+                    for (int can_j = 0; can_j < GNW; can_j++) {
+                        float ga = can_j * 2.399963 + g_noise * 6.2831853 + 1.1;
+                        float2 gdir = float2(cos(ga), -abs(sin(ga)) * 0.75 - 0.15);
+                        float2 go = gdir * (sqrt((can_j + 0.5) / GNW) * g_wide_px);
+                        float3 gv = seen(gp + int2(round(go)), size) - gc;
+                        float gvv = dot(gv, gv);
+                        float gn_over = dot(gv, gn) - 0.008 * gz - 0.02;
+                        gwsum += max(gn_over, 0.0) / sqrt(gvv + 1e-6) * saturate(1.0 - gvv / (wide_r * wide_r));
+                    }
+                    g_canopy = saturate(1.0 - strength * 1.5 * gwsum / GNW);
+                }
+            }
+        }
+        gs_canopy[gi] = float4(g_canopy, gz, gn.x, gn.y);
+        gs_canopy_nz[gi] = gn.z;
+    }
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
@@ -725,9 +780,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
-        // Wide multi-scale horizon occlusion (~3.0 m radius, upper-hemisphere biased)
-        // using pure surface-normal horizon (`dot(v, n)`) so roofs/awnings shade floors
-        // and walls underneath without false-darkening flat open walls or silhouettes.
+#if RAISE_X == 32 && RAISE_Y == 32
+        int2 lt = int2(gtid.xy);
+        int gx0 = lt.x >> 2;
+        int gy0 = lt.y >> 2;
+        float2 cf = float2(lt.x & 3, lt.y & 3) * 0.25;
+        float csum = 0.0;
+        float cwsum = 0.0;
+        for (int can_m = 0; can_m < 4; can_m++) {
+            int gxi = gx0 + (can_m & 1);
+            int gyi = gy0 + (can_m >> 1);
+            uint gidx = uint(gyi * 9 + gxi);
+            float4 g4 = gs_canopy[gidx];
+            float3 gn_k = float3(g4.zw, gs_canopy_nz[gidx]);
+            float2 cb = float2((can_m & 1) ? cf.x : 1.0 - cf.x, (can_m >> 1) ? cf.y : 1.0 - cf.y);
+            float wz = 1.0 / (0.02 + abs(g4.y - c.z) / max(c.z, 0.1));
+            float nd = saturate(dot(gn_k, n));
+            float wn = nd * nd + 0.01;
+            float cw = cb.x * cb.y * wz * wn + 1e-5;
+            csum += cw * g4.x;
+            cwsum += cw;
+        }
+        float canopy = saturate(csum / max(cwsum, 1e-5));
+        sky_open = open * lerp(0.40, 1.0, canopy);
+#else
         const float wide_r = 3.0;
         float wide_px = min(wide_r * size.y / (2.0 * tan_y * c.z), 192.0);
         if (wide_px >= 4.0) {
@@ -747,6 +823,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         } else {
             sky_open = open;
         }
+#endif
     }
     float3 found;
     if (constant > 0.0) {

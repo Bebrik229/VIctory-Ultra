@@ -135,6 +135,22 @@ fn reapers() -> Option<&'static Reapers> {
                     format!("victory-reaper-{i}")
                 };
                 match std::thread::Builder::new().name(thread_name).spawn(move || {
+                    if i > 0 {
+                        crate::cores::keep_many_on_fast_cores("victory-reaper");
+                        #[cfg(windows)]
+                        {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            // SAFETY: lowers only unordered COM-release workers (`1..`) so
+                            // `AboveNormal` render/submit/relay threads are never preempted
+                            // by bulk `ID3D12Resource` destruction storms, while worker `0`
+                            // (`HostList::recycle`) keeps normal priority.
+                            unsafe {
+                                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                            }
+                        }
+                    }
                     for Job(work) in rx {
                         work();
                     }

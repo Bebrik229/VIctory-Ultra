@@ -377,8 +377,14 @@ fn maybe_window_trim() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        let (vram_high, _) = high_vram_usage();
-        let floor = if vram_high { 0 } else { UAV_SPARE_WARM_FLOOR };
+        let (vram_high, vram_critical) = high_vram_usage();
+        let floor = if vram_critical || crate::residency::critical_commit() {
+            0
+        } else if vram_high {
+            UAV_SPARE_WARM_FLOOR
+        } else {
+            UAV_SPARE_WARM_FLOOR * 2
+        };
         let trimmed = UAV_SPARE
             .lock()
             .unwrap_or_else(|e| e.into_inner())

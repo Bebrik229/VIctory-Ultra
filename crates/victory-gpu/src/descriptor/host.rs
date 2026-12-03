@@ -980,7 +980,10 @@ pub(crate) fn page_written(at: usize, len: usize) {
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+    if end <= SPANNED[0].load(Relaxed)
+        || start >= SPANNED[1].load(Relaxed)
+        || !placed_blocks_any(start, end)
+    {
         return;
     }
     let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1097,6 +1100,92 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// Lock-free 256 KiB-per-bit presence filter (`32,768` `AtomicU64` words =
+/// `2,097,152` bits = `256 KiB` static `.bss`, `16 MiB` per `u64` word,
+/// `512 GiB` non-aliasing window modulo-wrapped across the 64-bit VA space).
+/// Every placed texture span sets its covered `256 KiB` blocks in
+/// [`HostHeap::note_buffer`], allowing [`remapped`], [`remapped_batch`], and
+/// [`page_written`] to reject CPU writes to non-texture buffers inside the
+/// `[SPANNED[0], SPANNED[1])` bounding box without locking `REMAPPED`.
+const PLACED_BLOCK_SHIFT: u32 = 18; // 256 KiB per bit
+const PLACED_BLOCK_WORDS: usize = 32_768; // 2^15 u64 words = 2^21 bits = 512 GiB window
+const PLACED_BLOCK_WORD_MASK: usize = PLACED_BLOCK_WORDS - 1;
+const PLACED_BLOCK_WINDOW_BYTES: u64 = (PLACED_BLOCK_WORDS as u64) * 64 * (1u64 << PLACED_BLOCK_SHIFT);
+static PLACED_BLOCK_BITS: [std::sync::atomic::AtomicU64; PLACED_BLOCK_WORDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PLACED_BLOCK_WORDS];
+
+fn placed_blocks_mark(start: u64, end: u64) {
+    use std::sync::atomic::Ordering::Release;
+    if start >= end {
+        return;
+    }
+    if end - start >= PLACED_BLOCK_WINDOW_BYTES {
+        for word in &PLACED_BLOCK_BITS {
+            word.store(u64::MAX, Release);
+        }
+        return;
+    }
+    let first_blk = start >> PLACED_BLOCK_SHIFT;
+    let last_blk = (end - 1) >> PLACED_BLOCK_SHIFT;
+    let mut cur = first_blk;
+    while cur <= last_blk {
+        let word_idx = ((cur >> 6) as usize) & PLACED_BLOCK_WORD_MASK;
+        let bit_lo = (cur & 63) as u32;
+        let word_end_blk = (cur | 63).min(last_blk);
+        let bit_hi = (word_end_blk & 63) as u32;
+        let width = bit_hi - bit_lo + 1;
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << width) - 1) << bit_lo
+        };
+        PLACED_BLOCK_BITS[word_idx].fetch_or(mask, Release);
+        cur = word_end_blk + 1;
+    }
+}
+
+#[inline]
+fn placed_blocks_any(start: u64, end: u64) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if start >= end {
+        return false;
+    }
+    if end - start >= PLACED_BLOCK_WINDOW_BYTES {
+        return true;
+    }
+    let first_blk = start >> PLACED_BLOCK_SHIFT;
+    let last_blk = (end - 1) >> PLACED_BLOCK_SHIFT;
+    if (first_blk >> 6) == (last_blk >> 6) {
+        let word_idx = ((first_blk >> 6) as usize) & PLACED_BLOCK_WORD_MASK;
+        let bit_lo = (first_blk & 63) as u32;
+        let width = ((last_blk & 63) as u32) - bit_lo + 1;
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << width) - 1) << bit_lo
+        };
+        return (PLACED_BLOCK_BITS[word_idx].load(Acquire) & mask) != 0;
+    }
+    let mut cur = first_blk;
+    while cur <= last_blk {
+        let word_idx = ((cur >> 6) as usize) & PLACED_BLOCK_WORD_MASK;
+        let bit_lo = (cur & 63) as u32;
+        let word_end_blk = (cur | 63).min(last_blk);
+        let bit_hi = (word_end_blk & 63) as u32;
+        let width = bit_hi - bit_lo + 1;
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << width) - 1) << bit_lo
+        };
+        if (PLACED_BLOCK_BITS[word_idx].load(Acquire) & mask) != 0 {
+            return true;
+        }
+        cur = word_end_blk + 1;
+    }
+    false
+}
+
 /// Since the start: slots whose view a newer view of other memory there
 /// made stale; ranges of memory noted as mapped, unmapped or written;
 /// ranges dropped because no pass took them; slots made due by such
@@ -1127,7 +1216,10 @@ fn stale_rule() -> Rule {
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+    if end <= SPANNED[0].load(Relaxed)
+        || start >= SPANNED[1].load(Relaxed)
+        || !placed_blocks_any(start, end)
+    {
         return;
     }
     let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1138,7 +1230,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 }
 
 /// Batched [`remapped`] taking `REMAPPED` once per landing/guard flush after
-/// pre-filtering against [`SPANNED`] and coalescing adjacent spans.
+/// pre-filtering against [`SPANNED`] and [`PLACED_BLOCK_BITS`] and coalescing adjacent spans.
 pub(crate) fn remapped_batch(spans: impl IntoIterator<Item = (usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
     let lo = SPANNED[0].load(Relaxed);
@@ -1152,7 +1244,7 @@ pub(crate) fn remapped_batch(spans: impl IntoIterator<Item = (usize, usize)>) {
             continue;
         }
         let (start, end) = (at as u64, at.saturating_add(len) as u64);
-        if end > lo && start < hi {
+        if end > lo && start < hi && placed_blocks_any(start, end) {
             filtered.push((start, end));
         }
     }
@@ -4625,6 +4717,7 @@ impl HostHeap {
             });
             match span {
                 Some((start, end, first, held)) => {
+                    placed_blocks_mark(start, end);
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
@@ -9036,6 +9129,25 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    #[test]
+    fn placed_block_filter_tracks_single_and_cross_word_spans() {
+        // Use a dedicated high-VA slice (`+0x2340_0000` inside the 512 GiB window)
+        // disjoint from `0x7fec/0x7fed/0x7fee_0000_0000` used by sibling tests.
+        let base = 0x7fef_2300_0000u64;
+        assert!(!placed_blocks_any(base, base + 0x1000));
+        // Cross a 16 MiB (`64 * 256 KiB` = `u64` word) boundary at `base + 0x0100_0000`
+        // starting on a 256 KiB (`0x4_0000`) block boundary (`63 * 0x4_0000 = 0x00fc_0000`).
+        let cross_lo = base + 0x00fc_0000;
+        let cross_hi = base + 0x0104_0000;
+        placed_blocks_mark(cross_lo, cross_hi);
+        assert!(placed_blocks_any(cross_lo, cross_lo + 0x1000));
+        assert!(placed_blocks_any(base + 0x0100_0000, base + 0x0100_1000));
+        assert!(placed_blocks_any(cross_hi - 0x1000, cross_hi));
+        // Neighbouring 256 KiB blocks outside `[cross_lo, cross_hi)` stay clear.
+        assert!(!placed_blocks_any(cross_lo - (1 << PLACED_BLOCK_SHIFT), cross_lo));
+        assert!(!placed_blocks_any(cross_hi, cross_hi + (1 << PLACED_BLOCK_SHIFT)));
     }
 
     /// A write of no placed texture view forgets the slot in the spans
