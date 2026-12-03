@@ -452,6 +452,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+        if (c.g < 0.78 * min(c.r, c.b)) c = dot(c, LUMA).xxx;
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
@@ -633,12 +634,12 @@ uint pack(float3 c) {
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
 bool probe_garbage(float3 c) {
-    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) return true;
-    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) return true;
+    if (c.g < 0.78 * min(c.r, c.b) && max(c.r, c.b) > 0.008) return true;
+    if (c.b > 2.0 * c.g && c.b > c.r && c.b > 0.01) return true;
 #ifdef CHROMA_SCRUB
-    if (c.g > 2.5 * max(c.r, c.b) && c.g > 0.02) return true;
-    if (c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) return true;
-    if (max(c.g, c.b) < 0.15 * c.r && c.r > 0.02) return true;
+    if (c.g > 2.2 * max(c.r, c.b) && c.g > 0.01) return true;
+    if (c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.015) return true;
+    if (max(c.g, c.b) < 0.18 * c.r && c.r > 0.015) return true;
 #endif
     return false;
 }
@@ -672,17 +673,15 @@ void hold(uint3 at : SV_DispatchThreadID) {
         around = lerp(around, cells[CELLS].rgb, 0.2);
     }
     float top = most * dot(around, LUMA);
+    float3 base = min(around, around * most);
     float3 c = unpack(light[at.xy]);
-    if (any((asuint(c) & 0x7f800000u) == 0x7f800000u)) {
-        light[at.xy] = pack(min(around, top));
-        return;
-    }
-    if (probe_garbage(c)) {
-        light[at.xy] = pack(min(around, top));
+    if (any((asuint(c) & 0x7f800000u) == 0x7f800000u) || probe_garbage(c)) {
+        light[at.xy] = pack(base);
         return;
     }
     float has = dot(c, LUMA);
-    if (has > top) light[at.xy] = pack(c * (top / has));
+    if (has > top) c *= top / max(has, 1e-6);
+    light[at.xy] = pack(lerp(base, max(c, 0.0), 0.20));
 }
 #endif
 
@@ -747,7 +746,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
-    if (found.g < 0.5 * min(found.r, found.b)) found = dot(found, LUMA).xxx;
+    if (found.g < 0.78 * min(found.r, found.b)) found = dot(found, LUMA).xxx;
     float3 was = unpack(light[p]);
     was = any((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
     if (probe_garbage(was)) was = 0.0;

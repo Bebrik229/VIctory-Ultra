@@ -1765,6 +1765,182 @@ pub(crate) fn make_waiting() {
     }
 }
 
+/// A title descriptor slot showing an idle texture (`skornuta/victory-memory-stack`
+/// `57fb136` + `trustno1-coder/darner`, GPL-3.0-or-later).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct EvictionSlot {
+    pub(crate) heap: usize,
+    pub(crate) heap_ptr: usize,
+    pub(crate) index: u32,
+    pub(crate) key: u64,
+}
+
+/// Finds idle textures in `raws` (`raw ID3D12Resource -> Resource address`) that
+/// are ONLY shown by cold table-bound title slots (never bindless-only slots and
+/// never active dynamic slots), untouched since `cutoff`.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn evictable_slots(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+) -> (std::collections::HashMap<usize, Vec<EvictionSlot>>, u64, u64) {
+    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let mut by_texture: std::collections::HashMap<usize, Vec<EvictionSlot>> = std::collections::HashMap::new();
+    let mut blocked = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered heap is live while `SHADER_HEAPS` read lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            let heap_ptr = host.instance_ptr();
+            for (index, raw, key, ok, lately, _indexed) in host.slots_showing(&set, frame, cutoff) {
+                if lately {
+                    seen.insert(raw);
+                }
+                if ok {
+                    by_texture.entry(raw).or_default().push(EvictionSlot {
+                        heap: at,
+                        heap_ptr,
+                        index,
+                        key,
+                    });
+                } else {
+                    blocked.insert(raw);
+                }
+            }
+        }
+    }
+    let kept = seen.iter().filter(|raw| !blocked.contains(raw)).count() as u64;
+    by_texture.retain(|raw, _| !seen.contains(raw) && !blocked.contains(raw));
+    (
+        by_texture
+            .into_iter()
+            .filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots)))
+            .collect(),
+        kept,
+        blocked.len() as u64,
+    )
+}
+
+/// Resets cold table slots of `resource` (`raw`) to null/reclaimed and puts their
+/// handles into `WAITING` so any future table bind or `texture_made` restores them.
+#[cfg(windows)]
+pub(crate) fn evict_slots(
+    resource: usize,
+    raw: usize,
+    slots: &[EvictionSlot],
+    frame: u64,
+    cutoff: u64,
+) -> (u64, bool) {
+    let (mut n, mut changed) = (0, false);
+    for slot in slots {
+        let EvictionSlot { heap: at, index, .. } = *slot;
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: registered heap is live while `SHADER_HEAPS` read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
+            continue;
+        };
+        let Some(evicted) = host.texture_slot_evicted(slot, raw, frame, cutoff) else {
+            changed = true;
+            continue;
+        };
+        if evicted {
+            drop(heaps);
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let handles = waiting.entry(resource).or_default();
+            if !handles.contains(&handle) {
+                handles.push(handle);
+            }
+            n += 1;
+        }
+    }
+    (n, changed)
+}
+
+/// Finds dead (superseded or unmapped) render-target copies in `raws` shown solely
+/// by title non-sampler slots untouched since `cutoff`.
+#[cfg(windows)]
+pub(crate) fn evictable_dead_rt_slots(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, Vec<(usize, u32)>> {
+    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut other = std::collections::HashSet::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered heap is live while `SHADER_HEAPS` read lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            for (index, raw, _key, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
+                if lately {
+                    seen.insert(raw);
+                }
+                if ok || indexed {
+                    by_texture.entry(raw).or_default().push((at, index));
+                } else {
+                    other.insert(raw);
+                }
+            }
+        }
+    }
+    by_texture.retain(|raw, _| !seen.contains(raw) && !other.contains(raw));
+    by_texture
+        .into_iter()
+        .filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots)))
+        .collect()
+}
+
+/// Resets stale title slots pinning a dead render-target host copy (`expected_raw`).
+#[cfg(windows)]
+pub(crate) fn evict_dead_rt_slots(
+    resource: usize,
+    expected_raw: usize,
+    slots: &[(usize, u32)],
+    frame: u64,
+    cutoff: u64,
+) -> (u64, bool) {
+    let (mut n, mut busy) = (0, false);
+    for &(at, index) in slots {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: registered heap is live while `SHADER_HEAPS` read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(handle), Some(Some(host))) = (heap.handle(index), heap.host.get()) else {
+            continue;
+        };
+        let Some(evicted) = host.texture_slot_evicted_raw(index, expected_raw, frame, cutoff) else {
+            busy = true;
+            continue;
+        };
+        if evicted {
+            drop(heaps);
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let handles = waiting.entry(resource).or_default();
+            if !handles.contains(&handle) {
+                handles.push(handle);
+            }
+            n += 1;
+        }
+    }
+    (n, busy)
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;

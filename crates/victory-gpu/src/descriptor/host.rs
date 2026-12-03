@@ -4147,6 +4147,167 @@ impl HostHeap {
         }
     }
 
+    pub(crate) fn instance_ptr(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    fn seen_since_table(stamp: u32, cutoff: u64, frame: u64) -> bool {
+        const MASK: u32 = !TABLED_READ;
+        let stamp = stamp & MASK;
+        if stamp == 0 {
+            return false;
+        }
+        let now = (frame as u32).wrapping_add(1) & MASK;
+        let age = u64::from(now.wrapping_sub(stamp) & MASK);
+        frame.saturating_sub(age) > cutoff
+    }
+
+    fn raw_kept_at(&self, index: u32) -> Option<usize> {
+        use windows::core::Interface;
+        let SlotTarget::Title { phys } = self.resolve_for_read(index)? else {
+            return None;
+        };
+        let slot = self.kept.get(phys as usize)?;
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|r| r.as_raw() as usize)
+    }
+
+    /// Enumerates slots currently keeping any `ID3D12Resource` in `raws` (`SLOT_REMAP`-aware).
+    pub(crate) fn slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+    ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        let mut out = Vec::new();
+        if raws.is_empty() {
+            return out;
+        }
+        // Lock-free scan of dynamic slots (`kept_raw`): any match blocks eviction.
+        for rs in &self.kept_raw {
+            let raw = rs.load(Relaxed);
+            if raw != 0 && raws.contains(&raw) {
+                out.push((u32::MAX, raw, 0, false, false, false));
+            }
+        }
+        if let Some(r) = &self.remap {
+            let scanned_cap = r.next_title_phys.load(Relaxed).min(r.title_cap) as usize;
+            if scanned_cap == 0 {
+                return out;
+            }
+            let phys_to_virt: Vec<u32> = {
+                let alloc = r.alloc.lock().unwrap_or_else(|e| e.into_inner());
+                alloc.phys_to_virt[..scanned_cap].to_vec()
+            };
+            for (phys, &virt) in phys_to_virt.iter().enumerate() {
+                if virt >= self.count || !self.made.has_kept(virt) {
+                    continue;
+                }
+                let Some(slot) = self.kept.get(phys) else {
+                    continue;
+                };
+                let raw = {
+                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(res) = guard.as_ref() else {
+                        continue;
+                    };
+                    res.as_raw() as usize
+                };
+                if !raws.contains(&raw) {
+                    continue;
+                }
+                let key = self.made.get(virt).unwrap_or(0);
+                let title = !self.sampler;
+                let stamp = self.tabled_stamp(virt);
+                let ok = title && tabled_out() && stamp != 0;
+                let lately = Self::seen_since_table(stamp, cutoff, frame);
+                out.push((virt, raw, key, ok, lately, title && !ok));
+            }
+        } else {
+            for (i, slot) in self.kept.iter().enumerate() {
+                let virt = i as u32;
+                if virt < self.count && !self.made.has_kept(virt) {
+                    continue;
+                }
+                let raw = {
+                    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(res) = guard.as_ref() else {
+                        continue;
+                    };
+                    res.as_raw() as usize
+                };
+                if !raws.contains(&raw) {
+                    continue;
+                }
+                let key = self.made.get(virt).unwrap_or(0);
+                let title = virt < self.count && !self.sampler;
+                let stamp = self.tabled_stamp(virt);
+                let ok = title && tabled_out() && stamp != 0;
+                let lately = Self::seen_since_table(stamp, cutoff, frame);
+                out.push((virt, raw, key, ok, lately, title && !ok));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn texture_slot_evicted(
+        &self,
+        slot: &super::EvictionSlot,
+        raw: usize,
+        frame: u64,
+        cutoff: u64,
+    ) -> Option<bool> {
+        if self.instance_ptr() != slot.heap_ptr {
+            return None;
+        }
+        let index = slot.index;
+        let _made = self.made.try_lock(index)?;
+        let key = self.made.get(index).unwrap_or(0);
+        if key == 0 {
+            return (self.raw_kept_at(index) != Some(raw)).then_some(false);
+        }
+        let stamp = self.tabled_stamp(index);
+        let ok = index < self.count && !self.sampler && tabled_out() && stamp != 0;
+        if key != slot.key
+            || self.raw_kept_at(index) != Some(raw)
+            || !ok
+            || Self::seen_since_table(stamp, cutoff, frame)
+        {
+            return None;
+        }
+        self.texture_slot_here(index);
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        self.make_null_with(index, None, true);
+        Some(true)
+    }
+
+    pub(crate) fn texture_slot_evicted_raw(
+        &self,
+        index: u32,
+        expected_raw: usize,
+        frame: u64,
+        cutoff: u64,
+    ) -> Option<bool> {
+        let _made = self.made.try_lock(index)?;
+        if self.made.get(index).unwrap_or(0) == 0 {
+            return Some(false);
+        }
+        if self.raw_kept_at(index) != Some(expected_raw) {
+            return Some(false);
+        }
+        if Self::seen_since_table(self.tabled_stamp(index), cutoff, frame) {
+            return None;
+        }
+        self.texture_slot_here(index);
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        self.make_null_with(index, None, true);
+        Some(true)
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
