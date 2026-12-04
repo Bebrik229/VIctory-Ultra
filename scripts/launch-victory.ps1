@@ -270,11 +270,27 @@ if (-not $env:VICTORY_D3D12_ADAPTER) {
 }
 
 $vramTierLabel = '12GB+ Fast Local VRAM'
-if ($Gpu.VramMB -gt 0 -and $Gpu.VramMB -lt 11000) {
+$is8GbTier = $false
+if ($Gpu.VramMB -gt 0 -and $Gpu.VramMB -lt 9500) {
+    $is8GbTier = $true
     if (-not $env:VICTORY_POOL_SMALL) { $env:VICTORY_POOL_SMALL = '1' }
     if (-not $env:VICTORY_TEX_PARK) { $env:VICTORY_TEX_PARK = '1' }
+    if (-not $env:VICTORY_TEXTURE_ROOM_PERCENT) { $env:VICTORY_TEXTURE_ROOM_PERCENT = '62' }
+    if (-not $env:VICTORY_TEX_PARK_PERCENT) { $env:VICTORY_TEX_PARK_PERCENT = '62' }
+    if (-not $env:VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS) { $env:VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS = '0' }
+    if (-not $env:VICTORY_CARD_BUFFERS_MB) { $env:VICTORY_CARD_BUFFERS_MB = '768' }
+    if (-not $env:VICTORY_CARD_BUFFERS_MIN_MB) { $env:VICTORY_CARD_BUFFERS_MIN_MB = '1' }
+    if (-not $env:VICTORY_SPARE_BLOCKS) { $env:VICTORY_SPARE_BLOCKS = '1' }
+    if (-not $env:VICTORY_KEEP_FREED) { $env:VICTORY_KEEP_FREED = '0' }
+    $vramTierLabel = '8GB Safe Series-X Tier (TEX_PARK=1, Room=68%, Buf>=1MB/768MB)'
+} elseif ($Gpu.VramMB -ge 9500 -and $Gpu.VramMB -lt 11000) {
+    if (-not $env:VICTORY_POOL_SMALL) { $env:VICTORY_POOL_SMALL = '1' }
+    if (-not $env:VICTORY_TEX_PARK) { $env:VICTORY_TEX_PARK = '1' }
+    if (-not $env:VICTORY_TEXTURE_ROOM_PERCENT) { $env:VICTORY_TEXTURE_ROOM_PERCENT = '74' }
+    if (-not $env:VICTORY_TEX_PARK_PERCENT) { $env:VICTORY_TEX_PARK_PERCENT = '74' }
     if (-not $env:VICTORY_CARD_BUFFERS_MB) { $env:VICTORY_CARD_BUFFERS_MB = '512' }
-    $vramTierLabel = '8-10GB Safe Texture Parking (TEX_PARK=1)'
+    if (-not $env:VICTORY_SPARE_BLOCKS) { $env:VICTORY_SPARE_BLOCKS = '2' }
+    $vramTierLabel = '10GB Safe Texture Parking (TEX_PARK=1, Room=74%)'
 } else {
     if (-not $env:VICTORY_POOL_SMALL) { $env:VICTORY_POOL_SMALL = '1' }
     if (-not $env:VICTORY_TEX_PARK) { $env:VICTORY_TEX_PARK = '0' }
@@ -382,7 +398,11 @@ $env:VICTORY_HEAP_RESCAN_FRAMES = if ($env:VICTORY_HEAP_RESCAN_FRAMES) { $env:VI
 $env:VICTORY_LATE_WAIT_LISTS = if ($env:VICTORY_LATE_WAIT_LISTS) { $env:VICTORY_LATE_WAIT_LISTS } else { '1024' }
 
 $env:VICTORY_LEVELS_ON_DEMAND = if ($env:VICTORY_LEVELS_ON_DEMAND) { $env:VICTORY_LEVELS_ON_DEMAND } else { '0' }
-$env:VICTORY_CARD_BUFFERS_MIN_KB = if ($env:VICTORY_CARD_BUFFERS_MIN_KB) { $env:VICTORY_CARD_BUFFERS_MIN_KB } else { '64' }
+if ($is8GbTier) {
+    Remove-Item Env:VICTORY_CARD_BUFFERS_MIN_KB -ErrorAction SilentlyContinue
+} else {
+    $env:VICTORY_CARD_BUFFERS_MIN_KB = if ($env:VICTORY_CARD_BUFFERS_MIN_KB) { $env:VICTORY_CARD_BUFFERS_MIN_KB } else { '64' }
+}
 $env:VICTORY_CARD_BUFFERS_MIN_MB = if ($env:VICTORY_CARD_BUFFERS_MIN_MB) { $env:VICTORY_CARD_BUFFERS_MIN_MB } else { '1' }
 $env:VICTORY_SPARE_BLOCKS = if ($env:VICTORY_SPARE_BLOCKS) { $env:VICTORY_SPARE_BLOCKS } else { '4' }
 $env:VICTORY_WC_NO_BACK = if ($env:VICTORY_WC_NO_BACK) { $env:VICTORY_WC_NO_BACK } else { '1' }

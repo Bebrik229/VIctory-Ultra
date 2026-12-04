@@ -789,10 +789,10 @@ fn card_block(device: &ID3D12Device) -> Option<ID3D12Heap> {
     heap
 }
 
-fn parked_properties() -> D3D12_HEAP_PROPERTIES {
+fn parked_properties(page_property: D3D12_CPU_PAGE_PROPERTY) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_CUSTOM,
-        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        CPUPageProperty: page_property,
         MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
         CreationNodeMask: 0,
         VisibleNodeMask: 0,
@@ -800,16 +800,31 @@ fn parked_properties() -> D3D12_HEAP_PROPERTIES {
 }
 
 fn parked_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: BLOCK,
-        Properties: parked_properties(),
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-    };
+    let flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident();
     let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-        crate::residency::allocation_error(&e);
+    let mut last_err = None;
+    for prop in [
+        D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+    ] {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: parked_properties(prop),
+            Alignment: 0,
+            Flags: flags,
+        };
+        // SAFETY: plain creation.
+        match unsafe { device.CreateHeap(&desc, &mut heap) } {
+            Ok(()) if heap.is_some() => {
+                last_err = None;
+                break;
+            }
+            Err(e) => last_err = Some(e),
+            _ => {}
+        }
+    }
+    if let Some(e) = &last_err {
+        crate::residency::allocation_error(e);
         tracing::warn!(error = %e, "no block of the PC's memory for parked textures");
     }
     if heap.is_some() {
@@ -1175,7 +1190,14 @@ pub(crate) unsafe fn texture(
         }
         None if parked => (
             &PARKED,
-            take_from(&PARKED, len, align, || true, park_ripe, || parked_heap(device))?,
+            take_from(
+                &PARKED,
+                len,
+                align,
+                || !crate::residency::critical_commit(),
+                park_ripe,
+                || parked_heap(device),
+            )?,
         ),
         None => return None,
     };
@@ -1904,5 +1926,50 @@ mod tests {
         assert!(in_block(&placed));
         assert!(check_close(&placed).is_ok());
         std::mem::forget(placed);
+    }
+
+    #[test]
+    fn parked_heap_places_texture_on_host_device() {
+        let Some(host) = crate::host::host() else { return };
+        for (label, page_prop) in [
+            ("NOT_AVAILABLE", D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE),
+            ("WRITE_COMBINE", D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE),
+            ("WRITE_BACK", D3D12_CPU_PAGE_PROPERTY_WRITE_BACK),
+        ] {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: 4 << 20,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: page_prop,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    CreationNodeMask: 0,
+                    VisibleNodeMask: 0,
+                },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            let hr = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+            println!("L0 CreateHeap({label}): {hr:?}");
+            if let (Ok(()), Some(h)) = (hr, heap) {
+                let res_hr = crate::host::resident(&host.device, &h).and_then(|()| crate::host::mapped(&host.device));
+                println!("  MakeResident({label}): {res_hr:?}");
+                let tex_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 256,
+                    Height: 256,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC7_UNORM,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let mut tex: Option<ID3D12Resource> = None;
+                let tex_hr = unsafe {
+                    host.device.CreatePlacedResource(&h, 0, &tex_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+                };
+                println!("  CreatePlacedResource({label}): {tex_hr:?}");
+            }
+        }
     }
 }

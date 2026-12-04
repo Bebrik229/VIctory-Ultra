@@ -1984,7 +1984,6 @@ pub(crate) static PARK_ADMITS: [std::sync::atomic::AtomicU64; 2] =
 /// places (`crate::pool::texture`), so that what fits no card hole is parked in
 /// L0 host memory and nothing falls back to a committed resource on the card.
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) fn park_admit(this: This) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let ok = !this.is_null() && crate::pool::on() && {
@@ -1993,6 +1992,21 @@ pub(crate) fn park_admit(this: This) -> bool {
     };
     PARK_ADMITS[usize::from(!ok)].fetch_add(1, Relaxed);
     ok
+}
+
+/// Checks whether a placed title texture at `address` with raw descriptor words
+/// `words` can be parked in `L0` when local VRAM has no room, registering its
+/// lightweight CPU `Resource` entry on first sight if needed.
+#[cfg(windows)]
+pub(crate) fn park_admit_placed(address: u64, words: &[u32; 14]) -> bool {
+    let tex = placed_known(address, words).or_else(|| texture_at(address, words));
+    match tex {
+        Some(t) => park_admit(t),
+        None => {
+            PARK_ADMITS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -3891,6 +3905,14 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some((t, None));
+    }
+    if !reserved && fills(desc) && crate::pool::park_on() && !room_lately() {
+        // Never fall back to a committed local-VRAM resource for a streamed title
+        // texture while the card is full under `VICTORY_TEX_PARK=1`; keep local
+        // VRAM headroom strictly for render targets, depth, and UAVs.
+        crate::pool::PARK[crate::pool::PARK_CARD_REFUSED]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
     }
     const R32_UINT: u32 = 42;
     if !reserved

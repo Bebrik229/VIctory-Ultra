@@ -4836,17 +4836,22 @@ impl State {
                         .as_ref()
                         .is_some_and(|&(handle, _, _)| host.texture_slot_made_from(index, handle));
                 let park_pass_open = park && park_bytes < PARK_PER_PASS;
-                if park_pass_open && !has_its_texture {
-                    if let Some((_, View::Shader(object, _), _)) = &record {
-                        let _ = crate::resource::park_admit(*object as This);
-                    } else if let Some((_, View::Placed(false, resource_words, desc), _)) = &record
-                        && resource_words[0] != 1
-                    {
-                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                        if let Some(tex) = crate::resource::placed_known(address, resource_words) {
-                            let _ = crate::resource::park_admit(tex);
+                let admitted = park_pass_open
+                    && !has_its_texture
+                    && match &record {
+                        Some((_, View::Shader(object, _), _)) => {
+                            crate::resource::park_admit(*object as This)
                         }
-                    }
+                        Some((_, View::Placed(false, resource_words, desc), _))
+                            if resource_words[0] != 1 =>
+                        {
+                            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            crate::resource::park_admit_placed(address, resource_words)
+                        }
+                        _ => false,
+                    };
+                if admitted {
+                    // Placed into an existing card hole if open, else parked in L0 (`pool::texture`).
                 } else if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
